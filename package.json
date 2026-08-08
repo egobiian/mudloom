@@ -14,7 +14,7 @@
     "dev": "tsc --build && (node --watch app/main.ts & npm run dev --workspace=@mudloom/client)",
     "build": "tsc --build && npm run build --workspace=@mudloom/client",
     "start": "node app/main.ts",
-    "typecheck": "tsc --build",
+    "typecheck": "tsc --build && tsc -p app/tsconfig.json",
     "test": "vitest run"
   },
   "devDependencies": {
