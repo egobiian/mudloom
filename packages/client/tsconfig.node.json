@@ -1,0 +1,12 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "types": ["node"],
+    // Its own build info file, separate from the app project's: two composite
+    // projects sharing this directory need distinct caches, and this one sits
+    // outside dist/ for the same reason the app project's does.
+    "tsBuildInfoFile": "./tsconfig.node.tsbuildinfo"
+  },
+  "include": ["vite.config.ts"]
+}

@@ -1,0 +1,21 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "jsx": "react-jsx",
+    "outDir": "./dist",
+    "rootDir": "./src",
+    "noEmit": true,
+    // vite/client supplies the ambient types for asset and CSS side-effect
+    // imports plus `import.meta.env`. Node's own globals do NOT belong here:
+    // vite.config.ts is typechecked separately, by tsconfig.node.json, so
+    // that Node's ambient types (which Vite's own type declarations pull in)
+    // never leak into browser code.
+    "types": ["vite/client"],
+    // Outside outDir on purpose: `vite build` empties dist/, which would delete
+    // the build info tsc had just written there and re-typecheck this project
+    // from scratch on every build.
+    "tsBuildInfoFile": "./tsconfig.tsbuildinfo"
+  },
+  "include": ["src"],
+  "references": [{ "path": "../shared" }]
+}
