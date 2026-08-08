@@ -4,7 +4,11 @@
     "jsx": "react-jsx",
     "outDir": "./dist",
     "rootDir": ".",
-    "noEmit": true
+    "noEmit": true,
+    // Outside outDir on purpose: `vite build` empties dist/, which would delete
+    // the build info tsc had just written there and re-typecheck this project
+    // from scratch on every build.
+    "tsBuildInfoFile": "./tsconfig.tsbuildinfo"
   },
   "include": ["src", "vite.config.ts"],
   "references": [{ "path": "../shared" }]

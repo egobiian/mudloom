@@ -1,6 +1,6 @@
 # Technical Analysis — Mudloom: MUD Engine/Toolkit (TypeScript)
 
-> **Last updated:** 2026-07-26
+> **Last updated:** 2026-08-08
 > **Status:** In development — this document describes the target architecture and deliberately runs ahead of what is built. To find out what actually exists, read the code.
 
 ## 1. Project Vision
@@ -130,6 +130,8 @@ That is why the count above is the *template's* budget rather than the engine's.
 ---
 
 ## 5. Monorepo Structure
+
+The tree below draws the target shape in full — every file each later section describes — not an inventory of what exists today. A tree reads as fact even where surrounding prose reads as intent, so the caveat in the header bears repeating here: to find out what is actually on disk, read the code.
 
 ```
 mudloom/
@@ -1099,12 +1101,12 @@ From the monorepo root:
 | `npm run dev` | `tsc --build` (so `node_modules` resolves fresh `dist/`), then game (`node --watch app/main.ts`) + client (vite dev) in parallel |
 | `npm run build` | Compiles the TypeScript solution + builds the client with Vite |
 | `npm run start` | Runs `node app/main.ts` (serves the client build as static files) |
-| `npm test` | Runs vitest in `tests/` |
-| `npm run typecheck` | `tsc --build` across every project in the root solution, then one `tsc -p` each for `storage/`, `app/` and `tests/`. Solution projects are `composite: true` and declare `references` to their workspace dependencies, so the build respects the `shared → server/client` order and is incremental. |
+| `npm test` | Runs `vitest run`. The suite lives in `tests/`; until that directory exists, the run reports no test files found. |
+| `npm run typecheck` | `tsc --build` across every project in the root solution, then `tsc -p` for `app/`. Solution projects are `composite: true` and declare `references` to their workspace dependencies, so the build respects the `shared → server/client` order and is incremental. `storage/` and `tests/` get their own `tsc -p` invocation the same way, once those directories exist. |
 
 In development, Vite runs on its own port (5173) with a WebSocket proxy to the server (3000). In production, the Node.js server serves the Vite build as static files.
 
-> **Every new project must be added to `references` in the root `tsconfig.json` — or to the `typecheck` script if it lives outside the solution.** `tsc --build` only visits what is listed there, so a missing entry makes `npm run typecheck` exit 0 without checking it. The solution holds four: the three packages plus `game`; `storage/`, `app/` and `tests/` are checked by their own `tsc -p` invocations, run by the same script.
+> **Every new project must be added to `references` in the root `tsconfig.json` — or to the `typecheck` script if it lives outside the solution.** `tsc --build` only visits what is listed there, so a missing entry makes `npm run typecheck` exit 0 without checking it. The solution holds four: the three packages plus `game`. `app/` is checked by its own `tsc -p` invocation, run by the same script; `storage/` and `tests/` will be, once those directories exist.
 
 **The dependency direction is what the injection buys.** `app/` imports `storage/`, and both import `@mudloom/server` through `node_modules` exactly as a creator outside this repository would; `server` references only `shared`. Nothing points back down: `storage/` depends on the engine's interfaces without the engine depending on a database, and nothing under `packages/` can import `app/` or `storage/` without a relative path no review would let stand. Inside the solution the direction is compiler-enforced, since project references reject a cycle rather than merely discouraging one.
 
