@@ -141,3 +141,15 @@ dist
 vite.config.js.timestamp-*
 vite.config.ts.timestamp-*
 .vite/
+
+# macOS
+.DS_Store
+
+# Custom
+.tasks
+# Personal Claude Code overrides. The shared .claude/settings.json IS versioned:
+# it carries project policy (commit and PR attribution), not local preference.
+.claude/settings.local.json
+
+# Runtime state (SQLite database)
+data/
