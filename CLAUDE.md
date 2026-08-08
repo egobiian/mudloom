@@ -49,8 +49,11 @@ Run from the root:
 ## The contract rule
 
 `packages/shared/` is what the server and the client both see, and nothing else:
-interfaces, types and enums, plus the occasional pure function both ends have to
-agree on. It never gains a runtime dependency.
+interfaces, types and literal unions, plus the occasional pure function both ends
+have to agree on. It never gains a runtime dependency. No `enum`: for a contract
+that crosses a socket, an enum is a runtime object both ends must import and
+agree on, while a union is erased — and the compiler rejects one anyway, in every
+project.
 
 **A type the client never sees is server-owned** and belongs in the server
 package. Configuration is the reference case: a port, a filesystem path or a
@@ -62,6 +65,12 @@ Both ends import these types. Neither redefines them.
 
 - Strict TypeScript, with unchecked indexed access and exact optional property
   types on as well. No escape hatches.
+- Only syntax Node can erase: no `enum`, no `namespace`, no parameter property,
+  and every type-only import written `import type`. The compiler enforces it
+  everywhere, because the creator's side runs as authored — Node strips types
+  but generates nothing, so anything needing emitted code would typecheck and
+  then fail at load. A set of named values is a literal union, or a `const`
+  object with `as const` when the values must exist at runtime.
 - ESM everywhere. A relative import inside `packages/` carries the `.js`
   extension, because those files compile to `dist/`. A relative import in the
   directories Node runs as authored carries the real `.ts` extension, because

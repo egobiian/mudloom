@@ -1,10 +1,13 @@
 {
   "extends": "../tsconfig.base.json",
   "compilerOptions": {
-    "outDir": "./dist",
     "rootDir": ".",
     "noEmit": true,
-    "allowImportingTsExtensions": true
+    "allowImportingTsExtensions": true,
+    // Beside the tsconfig, not under a dist/: this directory holds the world and
+    // nothing else, and `include` covers `.`, so anything written to a dist/
+    // here would end up inside the program the next build typechecks.
+    "tsBuildInfoFile": "./tsconfig.tsbuildinfo"
   },
   "include": ["."],
   "references": [{ "path": "../packages/shared" }]

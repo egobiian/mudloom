@@ -6,7 +6,14 @@ export function matchByName<T extends { name: string }>(
   candidates: readonly T[],
   input: string,
 ): T | undefined {
-  const needle = input.toLowerCase();
+  const trimmed = input.trim();
+
+  // An empty needle has to be rejected before the prefix pass, not left to
+  // fail it: ''.startsWith('') is true, so every candidate would otherwise
+  // match and the first one in the list would win by accident.
+  if (trimmed === '') return undefined;
+
+  const needle = trimmed.toLowerCase();
 
   for (const candidate of candidates) {
     if (candidate.name.toLowerCase() === needle) return candidate;

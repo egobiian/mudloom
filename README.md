@@ -24,15 +24,15 @@ This installs dependencies for the root and for every workspace under `packages/
 
 ## Commands
 
-Run from the repository root.
+Run from the repository root. `npm run start` does not build first, so run `npm run build` at least once before it — `@mudloom/server` resolves to compiled output that only `npm run build` produces.
 
 | Command | What it does |
 |---|---|
-| `npm run dev` | Builds the TypeScript solution once, then runs the engine (`node --watch app/main.ts`) and the client's Vite dev server side by side. |
+| `npm run dev` | Builds the TypeScript solution once, then runs `tsc --build --watch` alongside the engine (`node --watch app/main.ts`) and the client's Vite dev server, so an edit to a package under `packages/` is recompiled while the session runs. |
 | `npm run build` | Compiles the TypeScript solution, then bundles the client with Vite. |
-| `npm run start` | Runs `node app/main.ts` directly, with no build step. |
-| `npm test` | Runs `vitest run`. There are no tests yet, so this currently reports that no test files were found. |
-| `npm run typecheck` | Type-checks the solution — `packages/shared`, `packages/server`, `packages/client` and `game` — with `tsc --build`, then checks `app/` on its own with `tsc -p app/tsconfig.json`. |
+| `npm run start` | Runs `node app/main.ts` directly, with no build step of its own. Requires `npm run build` to have already produced `packages/server/dist`. |
+| `npm test` | Runs `vitest run --passWithNoTests`. There are no tests yet, so this currently reports that no test files were found and exits 0. |
+| `npm run typecheck` | Type-checks the solution — `packages/shared`, `packages/server`, `packages/client` (its `src/` and its `vite.config.ts`, checked as two separate projects) and `game` — with `tsc --build`, then checks `app/` on its own with `tsc -p app/tsconfig.json`. |
 
 In development the client runs on its own port (5173) and proxies `/socket.io` requests to port 3000, where the engine is expected to listen once it does.
 

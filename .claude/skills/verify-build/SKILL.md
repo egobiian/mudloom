@@ -16,15 +16,19 @@ Never report a gate as passing without having run it and read its output.
 npm run typecheck
 ```
 
-Covers every project in the root solution plus `tests/` (a separate `tsc`
-invocation, because `tests/` resolves `@mudloom/shared` to source rather than to
-built declarations).
+Covers every project in the root solution, then each project that sits outside
+it in its own `tsc -p` invocation. Read the script rather than assuming the list:
+a project outside the solution is only checked if the script names it. Today that
+is `app/`; `storage/` and `tests/` join it when those directories arrive, `tests/`
+because it resolves `@mudloom/shared` to source rather than to built
+declarations.
 
 `tsc --noEmit` is not a substitute, and not because TypeScript refuses it —
 it does not. It is not a substitute because the root `tsconfig.json` is a
 solution file with `"files": []`: pointed at it, `tsc` finds zero inputs,
 checks nothing and exits 0. Only `--build` follows `references`, and even that
-does not reach `tests/`, which is why the script runs a second invocation.
+reaches nothing outside the solution, which is why the script runs a second
+invocation per outside project.
 
 If a new project directory was added, confirm it is listed in `references` in
 the root `tsconfig.json`. Missing from there, `tsc --build` exits 0 without ever
@@ -40,12 +44,15 @@ Read the summary. Once `tests/` exists, a run reporting "no tests found" is a
 failure, not a pass: it means the runner is looking somewhere the tests are not,
 and every assertion in the suite is silently absent.
 
-**Before `tests/` exists**, that same message is the correct answer and this gate
-is that message. Confirm the run says it — rather than erroring on a missing
-config or a bad path — and record the gate as green on that basis. The moment a
-test file lands, the rule above takes over and there is no going back to this
-one. Never skip the gate on the grounds that there is nothing to test; run it
-and read what it says.
+**Before `tests/` exists**, that same message is the correct answer, and the
+script passes `--passWithNoTests` so the exit code says so too. That flag is
+there to keep the gate composable — a gate whose exit code has to be excused by
+hand is one a pipeline cannot include, and one a reader learns to ignore. So the
+gate is the message plus a zero: confirm the run reports no test files, rather
+than erroring on a missing config or a bad path. The moment a test file lands
+the rule above takes over, the flag stops having anything to forgive, and there
+is no going back to this one. Never skip the gate on the grounds that there is
+nothing to test; run it and read what it says.
 
 ## Gate 3 — Boot and exercise the server
 
@@ -99,6 +106,17 @@ The engine takes `stores` rather than a path, so a smoke script builds them and
 hands them over. There is no default — an engine constructed without `stores`
 does not typecheck, which is the intended answer rather than an obstacle: the
 one thing this gate exists to catch is a wiring that compiles and does not run.
+
+**Before persistence exists**, the two storage lines above have nothing to name:
+there is no `storage/` to import and `GameEngineConfig` declares no `stores`, so
+including them makes the script die with `ERR_MODULE_NOT_FOUND` before the engine
+is ever constructed. Drop both lines and build the engine from the options that
+exist. The rest of the gate is unchanged and still applies — boot it, drive the
+path the commit touched, read all the output, and always `await engine.stop()`.
+The moment `stores` is a required option the rule above takes over, and an engine
+built without it stops typechecking, which is the signal to put the lines back.
+As with Gate 2, this carve-out is a description of what the gate checks today,
+never a licence to skip it.
 
 Rules for this gate:
 

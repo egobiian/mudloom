@@ -54,9 +54,11 @@ export interface INPCDef extends IEntityBase {
   onInteract?: (playerId: string, engine: IEngineAPI) => void;
 }
 
-// Nothing more than the base entity: dialogue, hooks and spawn room stay
-// server-side.
-export interface INPCPublic extends IEntityBase {}
+// Dialogue, hooks and spawn room stay server-side. kind lets the client tell
+// this apart from IEnemyPublic without relying on which array it arrived in.
+export interface INPCPublic extends IEntityBase {
+  kind: 'npc';
+}
 
 // ── Enemies ──────────────────────────────────────────
 
@@ -65,6 +67,8 @@ export interface IEnemyDef extends INPCDef {
   damage?: number;
 }
 
-// Adds nothing to INPCPublic. It exists because the category itself is what
-// the client needs in order to draw a threat differently from a shopkeeper.
-export interface IEnemyPublic extends INPCPublic {}
+// Health and damage stay server-side, same as any NPC. kind is what the
+// client switches on to draw a threat differently from a shopkeeper.
+export interface IEnemyPublic extends IEntityBase {
+  kind: 'enemy';
+}

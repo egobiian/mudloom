@@ -42,7 +42,7 @@ Package versioning and npm publishing (including the scaffolding CLI) are a fina
 │     │  Interfaces     │◄──│  Engine         │   │  React UI       │     │
 │     │  Event maps     │   │  WebSocket      │   │  Hooks          │     │
 │     │  DTOs           │◄──│  World manager  │   │  Components     │     │
-│     │  Enums          │   │  Commands       │   │                 │     │
+│     │  Unions         │   │  Commands       │   │                 │     │
 │     │                 │   │  Persistence    │   │                 │     │
 │     └─────────────────┘   └────────┬────────┘   └────────┬────────┘     │
 │                                    │                     │              │
@@ -231,7 +231,8 @@ mudloom/
 │   │
 │   └── client/                   # @mudloom/client — React UI
 │       ├── package.json          # deps: react, react-dom, socket.io-client, @mudloom/shared
-│       ├── tsconfig.json
+│       ├── tsconfig.json         # src/, types: ["vite/client"]
+│       ├── tsconfig.node.json    # vite.config.ts alone, types: ["node"]
 │       ├── vite.config.ts
 │       ├── index.html
 │       ├── public/
@@ -311,7 +312,7 @@ mudloom/
 
 ## 6. Shared Type System (`@mudloom/shared`)
 
-This package is the contract between server and client. It has no npm dependencies of its own, and it holds **interfaces, types and enums, plus the occasional pure function both ends need to agree on**.
+This package is the contract between server and client. It has no npm dependencies of its own, and it holds **interfaces, types and literal unions, plus the occasional pure function both ends need to agree on**. A literal union states a closed set of cases the same way an `enum` does, but it is erased at compile time rather than carried as a runtime object both ends have to import and agree on — `OutputType` (§6.3) is written this way.
 
 `matchByName` is the only such function: it resolves a typed name against a list of named things — case-folded, then exact match, then prefix, then substring, in that order. The server calls it for characters (`world/characters.ts`) and for items; the client calls it to highlight a target or complete a half-typed name. Both ends resolve a name to the same thing.
 
@@ -374,8 +375,11 @@ export interface INPCDef extends IEntityBase {
   onInteract?: (playerId: string, engine: IEngineAPI) => void;
 }
 
-// The base entity and nothing more: dialogue, hooks and spawn room stay server-side
-export interface INPCPublic extends IEntityBase {}
+// Dialogue, hooks and spawn room stay server-side. kind is what the client
+// switches on to tell this apart from IEnemyPublic — see the prose below.
+export interface INPCPublic extends IEntityBase {
+  kind: 'npc';
+}
 
 // ── Enemies ──────────────────────────────────────────
 
@@ -387,8 +391,12 @@ export interface IEnemyDef extends INPCDef {
   // and the world writes it — see §6.5.
 }
 
-// What the client sees of an enemy: exactly what it sees of an NPC
-export interface IEnemyPublic extends INPCPublic {}
+// Health and damage stay server-side, same as any NPC. A sibling of
+// INPCPublic, not a subtype of it: the two literals conflict, so the client
+// discriminates on kind rather than on which interface a value satisfies.
+export interface IEnemyPublic extends IEntityBase {
+  kind: 'enemy';
+}
 
 // ── Items ────────────────────────────────────────────
 
@@ -424,9 +432,11 @@ Failing at load rather than picking a winner is the same rule §6.4 states for t
 
 **An item's holder is a room or a player.** Containers, chests and shops do not exist, so the schema names the two holders there are.
 
-`IRoomState` keeps `enemies` apart from `npcs` even though `Enemy` is an `NPC` on the server, so the client can render a shopkeeper and a threat differently. `IEnemyPublic extends INPCPublic` with nothing added.
+`IRoomState` keeps `enemies` apart from `npcs` even though `Enemy` is an `NPC` on the server, so the client can render a shopkeeper and a threat differently. `INPCPublic` and `IEnemyPublic` are siblings, not a hierarchy: each extends `IEntityBase` directly and carries its own `kind` literal (`'npc'` / `'enemy'`), so the two form a discriminated union the client switches on rather than two structurally identical shapes distinguished only by which array they arrived in. A value typed as one where the other is expected is a compiler error (`TS2375`), not a value quietly filed under the wrong category.
 
-**That category is the whole of what the engine claims about enemies, and the claim is about rendering.** The engine has no notion of a creature attacking, becoming hostile or noticing a player: those are the game's rules, and §6.5 shows a world writing them.
+**The `kind` discriminant is the whole of what the engine claims about enemies, and the claim is about rendering.** The engine has no notion of a creature attacking, becoming hostile or noticing a player: those are the game's rules, and §6.5 shows a world writing them.
+
+**The definition side stays a hierarchy; the projection side does not.** `IEnemyDef` still extends `INPCDef` — an enemy has a name, a room, dialogue and an `onInteract` before anything about it differs, and a definition exists to be extended. A projection exists to be told apart, which is what the discriminated union buys on the public side. No `*Def` carries a `kind`: the file's own directory (`game/npcs/` or `game/enemies/`) already says what it is, so a field repeating that would only restate it.
 
 `GameEngineConfig` does **not** live here. It is server-only — the client never sees the port, the game path, the database path or the client build path — so it is exported from `@mudloom/server` (`src/engine/GameEngine.ts`).
 
@@ -435,7 +445,7 @@ Failing at load rather than picking a winner is the same rule §6.4 states for t
 `IEngineAPI` and `ICommandDef` are mutually recursive: `execute` takes an `IEngineAPI`, and `getCommands()` returns `ICommandDef[]`. Keeping `IEngineAPI` in its own file, reached only through `import type`, keeps the cycle type-only — TypeScript erases those imports, so it never becomes a module-loading problem. Every import between these three files stays `import type`.
 
 ```typescript
-import type { INPCPublic, IItemPublic, IPlayerPublic, IRoomState } from './entities.js';
+import type { IEnemyPublic, INPCPublic, IItemPublic, IPlayerPublic, IRoomState } from './entities.js';
 import type { ChatMessage, GameOutput } from './events.js';
 import type { ICommandDef } from './commands.js';
 
@@ -453,7 +463,7 @@ export interface MoveOptions {
 
 // What became of an attempted interaction.
 export type InteractResult =
-  | { status: 'interacted'; character: INPCPublic }
+  | { status: 'interacted'; character: INPCPublic | IEnemyPublic }
   | { status: 'not-found'; present: string[] }
   | { status: 'no-player' }
   | { status: 'broken-world' };
@@ -514,7 +524,7 @@ This is the entire contact a creator's code has with the engine. It is a set of 
 
 `MoveOptions.announce` sends the destination's **name** — not its description — as `narrative` output to the mover alone, **after `room:update` and before the destination's `onEnter`**. That ordering is why the option lives here: the hook fires inside the same call, so a command narrating afterwards would always be too late. The name alone, because `room:update` has already handed the client the full state. Unset by default, which is what makes a silent teleport expressible; `go` and the eight direction commands pass `{ announce: true }`.
 
-**`interactWith`** finds the character a player meant and runs what it does. Matching is engine-side (`world/characters.ts` → `matchByName`) against display names, not ids. `not-found` carries the names present.
+**`interactWith`** finds the character a player meant and runs what it does. Matching is engine-side (`world/characters.ts` → `matchByName`) against display names, not ids, over both NPCs and enemies — `character` carries whichever `kind` matched. `not-found` carries the names present.
 
 **`takeItem` / `dropItem`** match the same way — against the room's items and the player's inventory respectively — move the instance's holder, write `item_instances`, then send `inventory:update` to the player and `room:update` to the room. `not-portable` answers for a fixed feature the player can see and name.
 
@@ -789,7 +799,7 @@ await engine.start();
 
 **Configuration comes from the environment, paths from the module.** `PORT` and `MUD_NAME` are read from `process.env` with the literals as fallbacks, because a template whose port is compiled in cannot be deployed to two environments without editing source. `PORT` keeps the unprefixed name every PaaS already sets; what belongs to this project rather than to convention takes `MUD_`. The paths stay anchored to `import.meta.dirname`: they describe the repository's shape, not its configuration.
 
-**Shutdown is the creator's to wire, and the template wires it.** `main.ts` handles `SIGTERM` and `SIGINT` by calling `engine.stop()` and exiting — idempotent, so a second signal does not start a second teardown, and with a grace timer after which it exits anyway, because a shutdown that hangs is worse than one that drops something. Nobody types Ctrl+C in production: the process is stopped by a signal from Docker, systemd or an orchestrator, and without a handler every deploy kills the queued writes §9.3 promises to drain and leaves the WAL unclosed.
+**Shutdown is the creator's to wire, and the template is meant to wire it.** `main.ts` is to handle `SIGTERM` and `SIGINT` by calling `engine.stop()` and exiting — idempotently, so a second signal does not start a second teardown, and behind a grace timer after which it exits anyway, because a shutdown that hangs is worse than one that drops something. Nobody types Ctrl+C in production: the process is stopped by a signal from Docker, systemd or an orchestrator, and without a handler a deploy kills the queued writes §9.3 promises to drain and leaves the WAL unclosed.
 
 **There is no `dbPath` here.** The engine never opens a database, so a path to one is not its option to take; it belongs to `makeSqliteStores`, which is the only code in the repository that knows SQLite exists. A creator who swaps `storage/` for Postgres passes a connection string to their own factory and this table does not change.
 
@@ -884,7 +894,7 @@ The shape is flat. A deeper hierarchy — an abstract `Entity`, a `Living` carry
 
 `Room` holds items with `addItem` / `removeItem`, and `Player` an `inventory` with the same pair. Both mirror `item_instances` in memory: loaded with the world, written through on every change (§9.4).
 
-`NPC.toPublic()` builds `INPCPublic`, and `Enemy` inherits it unchanged. Dialogue, hooks, spawn room, health and damage stay server-side.
+`NPC.toPublic()` builds `INPCPublic`, with `kind: 'npc'`. `IEnemyPublic` is a sibling shape rather than an extension of it (§6.1), so `Enemy` overrides `toPublic()` rather than inheriting it, building `IEnemyPublic` with `kind: 'enemy'` instead. Dialogue, hooks, spawn room, health and damage stay server-side either way.
 
 ### 8.1 Entity Lifecycle Hooks
 
@@ -1098,15 +1108,17 @@ From the monorepo root:
 
 | Command | What it does |
 |---|---|
-| `npm run dev` | `tsc --build` (so `node_modules` resolves fresh `dist/`), then game (`node --watch app/main.ts`) + client (vite dev) in parallel |
+| `npm run dev` | `tsc --build` once (so `node_modules` resolves fresh `dist/`), then `tsc --build --watch` alongside game (`node --watch app/main.ts`) and client (vite dev), all three exiting together. The watch build is what keeps `packages/server`'s `dist/` current while the session runs; without it, editing the engine has no effect until the next `tsc --build`. |
 | `npm run build` | Compiles the TypeScript solution + builds the client with Vite |
-| `npm run start` | Runs `node app/main.ts` (serves the client build as static files) |
-| `npm test` | Runs `vitest run`. The suite lives in `tests/`; until that directory exists, the run reports no test files found. |
+| `npm run start` | Runs `node app/main.ts` (serves the client build as static files). Builds nothing itself — `npm run build` has to have run first, or `@mudloom/server` has no `dist/` to resolve `main` to. |
+| `npm test` | Runs `vitest run --passWithNoTests`. The suite lives in `tests/`; until that directory exists, the run reports no test files found and exits 0 rather than failing the command it is chained into. |
 | `npm run typecheck` | `tsc --build` across every project in the root solution, then `tsc -p` for `app/`. Solution projects are `composite: true` and declare `references` to their workspace dependencies, so the build respects the `shared → server/client` order and is incremental. `storage/` and `tests/` get their own `tsc -p` invocation the same way, once those directories exist. |
 
 In development, Vite runs on its own port (5173) with a WebSocket proxy to the server (3000). In production, the Node.js server serves the Vite build as static files.
 
-> **Every new project must be added to `references` in the root `tsconfig.json` — or to the `typecheck` script if it lives outside the solution.** `tsc --build` only visits what is listed there, so a missing entry makes `npm run typecheck` exit 0 without checking it. The solution holds four: the three packages plus `game`. `app/` is checked by its own `tsc -p` invocation, run by the same script; `storage/` and `tests/` will be, once those directories exist.
+> **Every new project must be added to `references` in the root `tsconfig.json` — or to the `typecheck` script if it lives outside the solution.** `tsc --build` only visits what is listed there, so a missing entry makes `npm run typecheck` exit 0 without checking it. The solution holds five: `packages/shared`, `packages/server`, `packages/client`, `packages/client/tsconfig.node.json`, and `game`. `app/` is checked by its own `tsc -p` invocation, run by the same script; `storage/` and `tests/` will be, once those directories exist.
+
+**`prepare` runs on every `npm install`, and is guarded against running outside a git checkout.** `git config core.hooksPath .githooks` exits 128 when there is no `.git` — a Docker build that copies source and the lockfile but not history, a source tarball, a CI cache that drops `.git` — and an unguarded call would take the whole install down with it. The script checks for a git directory first and falls back to a no-op when there is none, so `npm install` still succeeds in a checkout that has no hooks to wire.
 
 **The dependency direction is what the injection buys.** `app/` imports `storage/`, and both import `@mudloom/server` through `node_modules` exactly as a creator outside this repository would; `server` references only `shared`. Nothing points back down: `storage/` depends on the engine's interfaces without the engine depending on a database, and nothing under `packages/` can import `app/` or `storage/` without a relative path no review would let stand. Inside the solution the direction is compiler-enforced, since project references reject a cycle rather than merely discouraging one.
 
@@ -1140,9 +1152,15 @@ Without it the suite typechecks against source and runs against the last build �
 | `game/`, `storage/`, `app/` | nothing | The creator's side is authored TypeScript, run as it stands: Node strips the types at runtime, so it is never compiled. The projects exist so a malformed `IRoomDef` or store fails the build. |
 | `tests/` | nothing | Checked against source rather than declarations, run as a separate `tsc` invocation. |
 
-**A project that reaches for a Node API declares `types: ["node"]`.** Nothing here relies on the compiler sweeping in every package under `node_modules/@types` on its own, so a project that names no typings gets none: `packages/server`, `app/`, `storage/` and `tests/` declare `node`, and `packages/shared`, `packages/client` and `game/` declare nothing because they touch no Node API. Omitting it where it is needed fails on the import of the first `node:` module — and on `import.meta.dirname`, which those typings are what supply.
+**A project declares exactly the ambient types its own code needs.** Nothing here relies on the compiler sweeping in every package under `node_modules/@types` on its own, so a project that names no typings gets none: `packages/server`, `app/`, `storage/` and `tests/` declare `node`; omitting it fails on the import of the first `node:` module, and on `import.meta.dirname`, which those typings are what supply. `packages/shared` and `game/` declare nothing, because neither touches a Node API.
 
-> **What a type-stripped file may not use** — and `game/`, `storage/` and `app/` all run stripped. Node *erases* types, it does not transform them, so anything needing generated code is out: `enum`, `namespace`, parameter properties (`constructor(private x: T)`) and decorators. Everything that only describes shapes — annotations, `interface`, `type`, `satisfies`, `import type` — is fine. Nor does Node rewrite import specifiers: a relative import between these files names the `.ts` extension the file actually has (`'../enemies/goblin.ts'`), which `allowImportingTsExtensions` admits at typecheck. This is the one place where a green `npm run typecheck` does not imply the thing runs: `tsc` accepts an `enum` in a room file and the server throws on import. Use a `const` object with `as const` instead.
+`packages/client` splits into two projects that each declare a different one. `tsconfig.json`, covering `src/`, declares `vite/client` — the ambient types for CSS side-effect imports and `import.meta.env`; without it a CSS import fails to typecheck (`TS2882`) and the env object is unavailable. `tsconfig.node.json`, covering `vite.config.ts` alone, declares `node`, because Vite's own type declarations carry a `/// <reference types="node" />` that pulls Node's globals in. The two live apart rather than in one project because a config file that runs in Node and application code that runs in a browser are different programs: merged into one `include`, `Buffer` and `process` would typecheck inside browser code that has neither at runtime.
+
+> **What a type-stripped file may not use** — and `game/`, `storage/` and `app/` all run stripped. Node *erases* types, it does not transform them, so anything needing generated code is out: `enum`, `namespace`, parameter properties (`constructor(private x: T)`) and decorators. Everything that only describes shapes — annotations, `interface`, `type`, `satisfies`, `import type` — is fine. Nor does Node rewrite import specifiers: a relative import between these files names the `.ts` extension the file actually has (`'../enemies/goblin.ts'`), which `allowImportingTsExtensions` admits at typecheck. Use a `const` object with `as const` instead of an `enum`.
+>
+> `tsconfig.base.json` enforces this restriction rather than merely stating it: `erasableSyntaxOnly` rejects `enum`, `namespace`, parameter properties and decorators at the point they are written (`TS1294`), and `verbatimModuleSyntax` rejects a type-only import that does not say `import type` (`TS1484`) — the case that would otherwise leave stripping to erase only the annotation and hand Node an import of a name that was never a value. A green `npm run typecheck` is what it looks like: `tsc` refuses an `enum` in a room file before the server ever gets a chance to import it.
+>
+> Both options sit in `tsconfig.base.json`, which every project extends, so the restriction is repo-wide rather than confined to the files that run stripped. `packages/shared`, `packages/server` and `packages/client` compile to `dist/` and never run under Node's type stripping, and the same syntax is rejected there too — which is why `@mudloom/shared`'s contract is written in literal unions rather than `enum` (§6).
 
 ---
 
