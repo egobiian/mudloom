@@ -6,7 +6,9 @@ The design this project is built toward is documented in [`docs/ARCHITECTURE.md`
 
 ## Status
 
-There is no playable game here yet. What exists is the monorepo layout, the type contract shared between server and client, a server package that exports an engine class, and a client scaffold that builds but is not wired to a server. The engine's `start`, `stop` and `loadWorld` methods are stubs: calling them boots, stops and restarts the engine cleanly, but each one currently just logs what it would do — open a port, load `game/`, serve the client — rather than doing it. `game/` itself holds one example room and empty directories for NPCs, enemies, items and commands.
+There is no playable game here yet — nothing listens on a port and no player can connect. What exists is the monorepo layout, the type contract shared between server and client, a client scaffold that builds but is not wired to a server, and an engine that reads a world.
+
+`loadWorld()` is real: it reads every room definition under `game/rooms/`, refuses a world that contradicts itself — two rooms sharing an id, two marked as the start, none marked at all, a definition that is not one — and reports what it loaded through the logger. `start()` and `stop()` are still stubs: calling them starts and stops nothing, so the engine boots, stops and restarts without opening a socket. `game/` holds one example room and empty directories for NPCs, enemies, items and commands.
 
 ## Requirements
 
@@ -31,8 +33,8 @@ Run from the repository root. `npm run start` does not build first, so run `npm 
 | `npm run dev` | Builds the TypeScript solution once, then runs `tsc --build --watch` alongside the engine (`node --watch app/main.ts`) and the client's Vite dev server, so an edit to a package under `packages/` is recompiled while the session runs. |
 | `npm run build` | Compiles the TypeScript solution, then bundles the client with Vite. |
 | `npm run start` | Runs `node app/main.ts` directly, with no build step of its own. Requires `npm run build` to have already produced `packages/server/dist`. |
-| `npm test` | Runs `vitest run --passWithNoTests`. There are no tests yet, so this currently reports that no test files were found and exits 0. |
-| `npm run typecheck` | Type-checks the solution — `packages/shared`, `packages/server`, `packages/client` (its `src/` and its `vite.config.ts`, checked as two separate projects) and `game` — with `tsc --build`, then checks `app/` on its own with `tsc -p app/tsconfig.json`. |
+| `npm test` | Runs `vitest run --passWithNoTests`. The suite lives in `tests/` and covers the room entity and world loading. It resolves `@mudloom/shared` to source rather than to a build, so it checks and runs the same code. |
+| `npm run typecheck` | Type-checks the solution — `packages/shared`, `packages/server`, `packages/client` (its `src/` and its `vite.config.ts`, checked as two separate projects) and `game` — with `tsc --build`, then checks `app/` and `tests/` with a `tsc -p` invocation each. Both sit outside the solution, so `tsc --build` cannot reach them. |
 
 In development the client runs on its own port (5173) and proxies `/socket.io` requests to port 3000, where the engine is expected to listen once it does.
 

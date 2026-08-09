@@ -202,6 +202,8 @@ mudloom/
 │   │       ├── index.ts          # Library entry: exports GameEngine and its types
 │   │       ├── engine/
 │   │       │   └── GameEngine.ts
+│   │       ├── logging/
+│   │       │   └── logger.ts             # ILogger + the console default (§9.8)
 │   │       ├── net/
 │   │       │   ├── Server.ts             # node:http + socket.io + static files
 │   │       │   └── ConnectionHandler.ts
@@ -872,6 +874,11 @@ One route is answered before the static handler: `GET /healthz` returns 200 with
 
 ## 8. Entity System (Server)
 
+Like the tree in §5, the diagram below draws the target shape rather than an
+inventory of what is on disk. It reads as fact where the surrounding prose reads
+as intent, so the caveat bears repeating: to find out which of these classes
+exist, read the code.
+
 `Room`, `Player`, `NPC` and `Item` each stand on their own: nothing mirrors `IEntityBase` with an abstract base class. The one inheritance is `Enemy extends NPC`, matching `IEnemyDef extends INPCDef` — an enemy has a name, a room, dialogue and an `onInteract` before anything about it is different.
 
 ```
@@ -888,7 +895,7 @@ One route is answered before the static handler: `GET /healthz` returns 200 with
 
 Server classes are **internal** (not exported to the client). The client only sees the `*Public` and `*State` interfaces from `@mudloom/shared`. All optional properties in the interfaces are reflected as optional in the classes.
 
-The shape is flat. A deeper hierarchy — an abstract `Entity`, a `Living` carrying health and an inventory — is where these classes go once combat exists; the diagram above is what exists today.
+The shape is flat, and stays flat: a deeper hierarchy — an abstract `Entity`, a `Living` carrying health and an inventory — is where these classes go once combat exists.
 
 `Room` places a character with **`addCharacter`, one entry point**, not an `addNPC` beside an `addEnemy`: since `Enemy extends NPC` both would accept an enemy, and sorting on `instanceof Enemy` makes a misfile unreachable. `getNPCs()` and `getEnemies()` return the categories apart for `toState()`; `getCharacters()` returns both together, which is what `interact` searches — a player typed a name, not a category.
 
@@ -1111,12 +1118,12 @@ From the monorepo root:
 | `npm run dev` | `tsc --build` once (so `node_modules` resolves fresh `dist/`), then `tsc --build --watch` alongside game (`node --watch app/main.ts`) and client (vite dev), all three exiting together. The watch build is what keeps `packages/server`'s `dist/` current while the session runs; without it, editing the engine has no effect until the next `tsc --build`. |
 | `npm run build` | Compiles the TypeScript solution + builds the client with Vite |
 | `npm run start` | Runs `node app/main.ts` (serves the client build as static files). Builds nothing itself — `npm run build` has to have run first, or `@mudloom/server` has no `dist/` to resolve `main` to. |
-| `npm test` | Runs `vitest run --passWithNoTests`. The suite lives in `tests/`; until that directory exists, the run reports no test files found and exits 0 rather than failing the command it is chained into. |
-| `npm run typecheck` | `tsc --build` across every project in the root solution, then `tsc -p` for `app/`. Solution projects are `composite: true` and declare `references` to their workspace dependencies, so the build respects the `shared → server/client` order and is incremental. `storage/` and `tests/` get their own `tsc -p` invocation the same way, once those directories exist. |
+| `npm test` | Runs `vitest run --passWithNoTests`. The suite lives in `tests/`, outside the root solution, and resolves `@mudloom/shared` to source rather than to a build (§10). The flag keeps an empty run from failing a chained command; with a suite present it has nothing to forgive. |
+| `npm run typecheck` | `tsc --build` across every project in the root solution, then `tsc -p` for `app/` and another for `tests/`. Solution projects are `composite: true` and declare `references` to their workspace dependencies, so the build respects the `shared → server/client` order and is incremental. `tests/` gets a third invocation of its own, for the reason §10 gives below; `storage/` will get a fourth once that directory exists. |
 
 In development, Vite runs on its own port (5173) with a WebSocket proxy to the server (3000). In production, the Node.js server serves the Vite build as static files.
 
-> **Every new project must be added to `references` in the root `tsconfig.json` — or to the `typecheck` script if it lives outside the solution.** `tsc --build` only visits what is listed there, so a missing entry makes `npm run typecheck` exit 0 without checking it. The solution holds five: `packages/shared`, `packages/server`, `packages/client`, `packages/client/tsconfig.node.json`, and `game`. `app/` is checked by its own `tsc -p` invocation, run by the same script; `storage/` and `tests/` will be, once those directories exist.
+> **Every new project must be added to `references` in the root `tsconfig.json` — or to the `typecheck` script if it lives outside the solution.** `tsc --build` only visits what is listed there, so a missing entry makes `npm run typecheck` exit 0 without checking it. The solution holds five: `packages/shared`, `packages/server`, `packages/client`, `packages/client/tsconfig.node.json`, and `game`. `app/` and `tests/` are each checked by their own `tsc -p` invocation, run by the same script; `storage/` will be, once that directory exists.
 
 **`prepare` runs on every `npm install`, and is guarded against running outside a git checkout.** `git config core.hooksPath .githooks` exits 128 when there is no `.git` — a Docker build that copies source and the lockfile but not history, a source tarball, a CI cache that drops `.git` — and an unguarded call would take the whole install down with it. The script checks for a git directory first and falls back to a no-op when there is none, so `npm install` still succeeds in a checkout that has no hooks to wire.
 
