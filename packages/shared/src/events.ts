@@ -2,9 +2,16 @@ import type { IPlayerPublic, IRoomState } from './entities.js';
 
 // ── Payloads ────────────────────────────────────────
 
+// Bumped only when a change to these event maps breaks compatibility —
+// never on a release.
+export const PROTOCOL_VERSION = 1;
+
 export interface WelcomePayload {
   room: IRoomState;
   playerId: string;
+  // number, not the literal 1: the whole point is that the two sides can
+  // disagree about its value.
+  protocol: number;
   message: string;
 }
 
@@ -34,10 +41,13 @@ export interface PlayerNotification {
 }
 
 // Why a join did not happen. A union rather than a message string, so the
-// client can act on the case as well as print it.
+// client can act on the case as well as print it. stale-client carries the
+// version the server expects, so the client can say what to do about it
+// rather than only that something is wrong.
 export type JoinRejection =
   | { reason: 'name-taken' }
-  | { reason: 'invalid-name'; detail: string };
+  | { reason: 'invalid-name'; detail: string }
+  | { reason: 'stale-client'; expected: number };
 
 // ── Event Maps (socket.io typed events) ─────────────
 
@@ -52,6 +62,17 @@ export interface ServerToClientEvents {
 }
 
 export interface ClientToServerEvents {
-  'player:join': (data: { username: string }) => void;
+  // protocol is a handshake, not a version banner. The maps are shared at build
+  // time, so the two ends normally agree and this field does nothing; in
+  // production a cached client bundle outlives a deploy, and without the check
+  // the mismatch surfaces as undefined fields and silent failures.
+  //
+  // resumeId is the playerId from a previous game:welcome. socket.io reconnects
+  // on its own, and a reconnecting player can arrive before their old socket has
+  // died — the name is still held, by them — so the plain rule would answer
+  // name-taken and lock them out of their own character until a timeout they
+  // cannot see. A resumeId that does not match the name in hand is ignored, so
+  // it grants nothing a plain join would not.
+  'player:join': (data: { username: string; protocol: number; resumeId?: string }) => void;
   'player:command': (data: { input: string }) => void;
 }
