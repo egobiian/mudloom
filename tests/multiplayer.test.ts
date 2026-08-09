@@ -1,0 +1,577 @@
+import { createConnection } from 'node:net';
+import { join } from 'node:path';
+
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+
+import type { JoinRejection, PlayerNotification, WelcomePayload } from '@mudloom/shared';
+import { PROTOCOL_VERSION } from '@mudloom/shared';
+import { io as ioClient } from 'socket.io-client';
+import type { Socket } from 'socket.io-client';
+
+// Not exported from @mudloom/server's public entry point on purpose — Server
+// and ConnectionHandler are internal, the way Room and WorldManager are in
+// room.test.ts and world-manager.test.ts. GameEngine happens to be exported,
+// but it is imported the same way as its collaborators here for one reason:
+// so this file never depends on packages/server having been built. Imported
+// straight from source by relative path, same as the other two suites.
+import { GameEngine } from '../packages/server/src/engine/GameEngine.ts';
+import type { ILogger } from '../packages/server/src/logging/logger.ts';
+
+// Injected so the suite never prints the engine's own output — that the
+// engine can be silenced this way is itself part of the contract under test.
+const silentLogger: ILogger = {
+  debug: () => {},
+  info: () => {},
+  warn: () => {},
+  error: () => {},
+};
+
+// Anchored to the module, not the working directory, the same reasoning
+// app/main.ts uses for gamePath: cwd differs by how the suite is launched,
+// this file's own location never does. Points at the repository's own
+// game/, never a fixture copy — this suite has no world of its own to
+// author, and the real one already has exactly one room marked start: true.
+const gamePath = join(import.meta.dirname, '..', 'game');
+
+// A socket.io-client Socket typed against the same event maps the server
+// speaks, so a correctly-shaped test reads normally. Several tests below
+// still need to send a payload that shape would reject at compile time — a
+// missing protocol, a numeric username — because that is exactly what the
+// server has to defend against from a client it does not control; those
+// calls go through emitUntyped() instead of socket.emit().
+type TestSocket = Socket;
+
+describe('multiplayer', () => {
+  let engine: GameEngine;
+  let port: number;
+  // Every socket opened by any test in this file, closed once at the very
+  // end. Not cleared between tests: one engine per file means the room and
+  // its indexes persist across tests by design, so a socket a test does not
+  // explicitly close simply keeps sitting in the room — which is why tests
+  // that assert on the occupant list below check that it contains the
+  // players they placed there rather than that it holds only those players.
+  const clients: TestSocket[] = [];
+
+  beforeAll(async () => {
+    engine = new GameEngine({
+      name: 'Multiplayer Test World',
+      port: 0,
+      gamePath,
+      logger: silentLogger,
+    });
+    await engine.loadWorld();
+    await engine.start();
+    port = engine.getPort();
+  });
+
+  afterAll(async () => {
+    // Includes sockets a test expected the server to have already closed —
+    // closing an already-closed socket.io-client connection is a no-op, and
+    // the point of the sweep is to never trust that expectation blindly.
+    for (const client of clients) {
+      client.close();
+    }
+    await engine.stop();
+  });
+
+  // Connects and resolves once socket.io has confirmed the connection, so
+  // every test starts from a socket it knows is live rather than one still
+  // mid-handshake. reconnection: false is what lets the suite exit on its
+  // own: without it, closing the server at the end leaves reconnection
+  // timers running past the last test. transports: ['websocket'] is what
+  // makes a connection one round trip rather than a polling handshake that
+  // upgrades.
+  function openClient(): Promise<TestSocket> {
+    return new Promise((resolve, reject) => {
+      const socket: TestSocket = ioClient(`http://localhost:${port}`, {
+        reconnection: false,
+        transports: ['websocket'],
+      });
+      clients.push(socket);
+      socket.once('connect', () => resolve(socket));
+      socket.once('connect_error', (error: Error) => reject(error));
+    });
+  }
+
+  // The untyped escape hatch player:join tests for invalid input need: the
+  // real ClientToServerEvents shape requires a string username and a
+  // numeric protocol, which is exactly what a client sending garbage would
+  // not have. Server-side validation is the only thing standing between
+  // that payload and a crash, so the test has to be able to send it.
+  function emitUntyped(socket: TestSocket, event: string, data: unknown): void {
+    (socket as unknown as { emit: (event: string, data: unknown) => void }).emit(event, data);
+  }
+
+  type JoinOutcome =
+    | { event: 'game:welcome'; payload: WelcomePayload }
+    | { event: 'game:rejected'; payload: JoinRejection };
+
+  // Resolves with whichever of game:welcome or game:rejected the server
+  // sends back first. A helper that waited only for the one a test expects
+  // would turn a wrong outcome into a timeout, which reports as "slow"
+  // rather than "wrong" — this is what lets a test assert on the outcome
+  // it actually got.
+  function join(socket: TestSocket, data: Record<string, unknown>): Promise<JoinOutcome> {
+    return new Promise((resolve) => {
+      const onWelcome = (payload: WelcomePayload): void => {
+        socket.off('game:rejected', onRejected);
+        resolve({ event: 'game:welcome', payload });
+      };
+      const onRejected = (payload: JoinRejection): void => {
+        socket.off('game:welcome', onWelcome);
+        resolve({ event: 'game:rejected', payload });
+      };
+      socket.once('game:welcome', onWelcome);
+      socket.once('game:rejected', onRejected);
+      emitUntyped(socket, 'player:join', data);
+    });
+  }
+
+  // A join that is expected to succeed. Most tests only care about the
+  // welcome that comes back, and asserting `event === 'game:welcome'` by
+  // hand at every call site would bury the one line that actually differs
+  // between them.
+  async function joinAndExpectWelcome(
+    socket: TestSocket,
+    data: Record<string, unknown>,
+  ): Promise<WelcomePayload> {
+    const outcome = await join(socket, data);
+    expect(outcome.event).toBe('game:welcome');
+    return outcome.payload as WelcomePayload;
+  }
+
+  async function joinAndExpectRejection(
+    socket: TestSocket,
+    data: Record<string, unknown>,
+  ): Promise<JoinRejection> {
+    const outcome = await join(socket, data);
+    expect(outcome.event).toBe('game:rejected');
+    return outcome.payload as JoinRejection;
+  }
+
+  describe('joining the world', () => {
+    it('both clients that join receive game:welcome, each carrying the room state', async () => {
+      const amara = await openClient();
+      const boris = await openClient();
+
+      const amaraWelcome = await joinAndExpectWelcome(amara, {
+        username: 'Amara',
+        protocol: PROTOCOL_VERSION,
+      });
+      const borisWelcome = await joinAndExpectWelcome(boris, {
+        username: 'Boris',
+        protocol: PROTOCOL_VERSION,
+      });
+
+      expect(amaraWelcome.room.id).toBe('town-square');
+      expect(borisWelcome.room.id).toBe('town-square');
+      expect(Array.isArray(amaraWelcome.room.exits)).toBe(true);
+      expect(Array.isArray(borisWelcome.room.exits)).toBe(true);
+    });
+
+    it("puts the second occupant in the first client's room:playerJoined, with the full IPlayerPublic and no origin key", async () => {
+      const cara = await openClient();
+      await joinAndExpectWelcome(cara, { username: 'Cara', protocol: PROTOCOL_VERSION });
+
+      const notified = new Promise<PlayerNotification>((resolve) => {
+        cara.once('room:playerJoined', resolve);
+      });
+
+      const drew = await openClient();
+      const drewWelcome = await joinAndExpectWelcome(drew, {
+        username: 'Drew',
+        protocol: PROTOCOL_VERSION,
+      });
+
+      const notification = await notified;
+
+      expect(notification.player).toEqual({ id: drewWelcome.playerId, username: 'Drew' });
+      // A player spawning into the world walked in from nowhere, so origin is
+      // absent rather than set to undefined — `in` is what tells the two
+      // apart; toBeUndefined() would pass for both.
+      expect('origin' in notification).toBe(false);
+    });
+
+    it("lists both occupants in the second client's own welcome", async () => {
+      const elle = await openClient();
+      const elleWelcome = await joinAndExpectWelcome(elle, {
+        username: 'Elle',
+        protocol: PROTOCOL_VERSION,
+      });
+
+      const finn = await openClient();
+      const finnWelcome = await joinAndExpectWelcome(finn, {
+        username: 'Finn',
+        protocol: PROTOCOL_VERSION,
+      });
+
+      expect(finnWelcome.room.players).toEqual(
+        expect.arrayContaining([
+          { id: elleWelcome.playerId, username: 'Elle' },
+          { id: finnWelcome.playerId, username: 'Finn' },
+        ]),
+      );
+    });
+
+    it('a joiner receives no room:playerJoined about itself', async () => {
+      const first = await openClient();
+      await joinAndExpectWelcome(first, { username: 'SelfCheckA', protocol: PROTOCOL_VERSION });
+
+      const second = await openClient();
+      const secondNotifications: PlayerNotification[] = [];
+      second.on('room:playerJoined', (payload: PlayerNotification) => {
+        secondNotifications.push(payload);
+      });
+
+      await joinAndExpectWelcome(second, { username: 'SelfCheckB', protocol: PROTOCOL_VERSION });
+
+      // A third join is the flush: once `second` has seen an event naming
+      // this player, any event about its own join — which the server would
+      // have sent first, being on the same connection — has already
+      // arrived or never will. That is what turns "no event so far" into a
+      // fact rather than a guess about timing.
+      const sawThird = new Promise<void>((resolve) => {
+        second.on('room:playerJoined', (payload: PlayerNotification) => {
+          if (payload.player.username === 'SelfCheckC') {
+            resolve();
+          }
+        });
+      });
+      const third = await openClient();
+      await joinAndExpectWelcome(third, { username: 'SelfCheckC', protocol: PROTOCOL_VERSION });
+      await sawThird;
+
+      expect(secondNotifications).toHaveLength(1);
+      expect(secondNotifications[0]?.player.username).toBe('SelfCheckC');
+    });
+  });
+
+  describe('disconnecting', () => {
+    it('broadcasts room:playerLeft to whoever is left, with no destination key', async () => {
+      const stayer = await openClient();
+      await joinAndExpectWelcome(stayer, { username: 'Stayer', protocol: PROTOCOL_VERSION });
+
+      const leaver = await openClient();
+      const leaverWelcome = await joinAndExpectWelcome(leaver, {
+        username: 'Leaver',
+        protocol: PROTOCOL_VERSION,
+      });
+
+      const playerLeft = new Promise<PlayerNotification>((resolve) => {
+        stayer.once('room:playerLeft', resolve);
+      });
+
+      leaver.close();
+      const notification = await playerLeft;
+
+      expect(notification.player).toEqual({ id: leaverWelcome.playerId, username: 'Leaver' });
+      // Absent exactly when a player disconnects rather than walking out
+      // through an exit, the same distinction room:playerJoined makes with
+      // origin — `in` and not toBeUndefined() for the same reason.
+      expect('destination' in notification).toBe(false);
+    });
+  });
+
+  describe('invalid usernames', () => {
+    it('rejects an empty username with invalid-name', async () => {
+      const socket = await openClient();
+      const rejection = await joinAndExpectRejection(socket, {
+        username: '',
+        protocol: PROTOCOL_VERSION,
+      });
+
+      expect(rejection.reason).toBe('invalid-name');
+    });
+
+    it('rejects a whitespace-only username with invalid-name', async () => {
+      const socket = await openClient();
+      const rejection = await joinAndExpectRejection(socket, {
+        username: '    ',
+        protocol: PROTOCOL_VERSION,
+      });
+
+      expect(rejection.reason).toBe('invalid-name');
+    });
+
+    it('rejects a username over 20 characters with invalid-name', async () => {
+      const socket = await openClient();
+      const rejection = await joinAndExpectRejection(socket, {
+        username: 'a'.repeat(21),
+        protocol: PROTOCOL_VERSION,
+      });
+
+      expect(rejection.reason).toBe('invalid-name');
+    });
+
+    it('rejects a username containing a control character with invalid-name', async () => {
+      // Built with String.fromCharCode rather than typed as a literal escape,
+      // so the source itself carries no raw control byte.
+      const bell = String.fromCharCode(7);
+      const socket = await openClient();
+      const rejection = await joinAndExpectRejection(socket, {
+        username: `Bad${bell}Name`,
+        protocol: PROTOCOL_VERSION,
+      });
+
+      expect(rejection.reason).toBe('invalid-name');
+    });
+
+    it('rejects a username that is not a string at all with invalid-name', async () => {
+      const socket = await openClient();
+      const rejection = await joinAndExpectRejection(socket, {
+        username: 12345,
+        protocol: PROTOCOL_VERSION,
+      });
+
+      expect(rejection.reason).toBe('invalid-name');
+    });
+  });
+
+  describe('name collisions', () => {
+    it('rejects User1, user1 and USER1 alike with name-taken while User1 is connected', async () => {
+      const holder = await openClient();
+      await joinAndExpectWelcome(holder, { username: 'User1', protocol: PROTOCOL_VERSION });
+
+      for (const attempt of ['User1', 'user1', 'USER1']) {
+        const socket = await openClient();
+        const rejection = await joinAndExpectRejection(socket, {
+          username: attempt,
+          protocol: PROTOCOL_VERSION,
+        });
+
+        expect(rejection.reason).toBe('name-taken');
+      }
+    });
+
+    it('frees the name once its holder disconnects, and the new session gets a different playerId', async () => {
+      const witness = await openClient();
+      await joinAndExpectWelcome(witness, { username: 'Witness', protocol: PROTOCOL_VERSION });
+
+      const first = await openClient();
+      const firstWelcome = await joinAndExpectWelcome(first, {
+        username: 'Freeable',
+        protocol: PROTOCOL_VERSION,
+      });
+
+      // Waiting for the witness's own room:playerLeft is what proves the
+      // server has already cleared its name index: ConnectionHandler.leave
+      // removes the player from that index in the same synchronous call
+      // that emits this broadcast, so seeing the broadcast means the
+      // cleanup already happened.
+      const left = new Promise<void>((resolve) => {
+        witness.once('room:playerLeft', () => resolve());
+      });
+      first.close();
+      await left;
+
+      const second = await openClient();
+      const secondWelcome = await joinAndExpectWelcome(second, {
+        username: 'Freeable',
+        protocol: PROTOCOL_VERSION,
+      });
+
+      expect(secondWelcome.playerId).not.toBe(firstWelcome.playerId);
+    });
+  });
+
+  describe('session takeover', () => {
+    it('a correct resumeId takes over the session: same playerId, old socket closed, room told nothing', async () => {
+      const original = await openClient();
+      const originalWelcome = await joinAndExpectWelcome(original, {
+        username: 'Resumer',
+        protocol: PROTOCOL_VERSION,
+      });
+
+      const bystander = await openClient();
+      await joinAndExpectWelcome(bystander, {
+        username: 'Bystander',
+        protocol: PROTOCOL_VERSION,
+      });
+
+      // Recorded rather than asserted against a single expected count,
+      // because the room already holds occupants from earlier tests in
+      // this file: what matters is that a takeover adds nothing to it.
+      const bystanderEvents: string[] = [];
+      bystander.on('room:playerJoined', () => bystanderEvents.push('room:playerJoined'));
+      bystander.on('room:playerLeft', () => bystanderEvents.push('room:playerLeft'));
+
+      const originalClosed = new Promise<void>((resolve) => {
+        original.once('disconnect', () => resolve());
+      });
+
+      const resumer = await openClient();
+      const resumeWelcome = await joinAndExpectWelcome(resumer, {
+        username: 'Resumer',
+        protocol: PROTOCOL_VERSION,
+        resumeId: originalWelcome.playerId,
+      });
+      await originalClosed;
+
+      expect(resumeWelcome.playerId).toBe(originalWelcome.playerId);
+      expect(original.connected).toBe(false);
+
+      // The flush: once the bystander has seen the event this join must
+      // produce, any event the takeover itself should have produced — and
+      // did not — has already failed to arrive. That turns "still zero
+      // recorded events" into a fact instead of a race against a timeout.
+      const sawFlush = new Promise<void>((resolve) => {
+        bystander.on('room:playerJoined', (payload: PlayerNotification) => {
+          if (payload.player.username === 'TakeoverFlush') {
+            resolve();
+          }
+        });
+      });
+      const flusher = await openClient();
+      await joinAndExpectWelcome(flusher, {
+        username: 'TakeoverFlush',
+        protocol: PROTOCOL_VERSION,
+      });
+      await sawFlush;
+
+      expect(bystanderEvents).toEqual(['room:playerJoined']);
+    });
+
+    it('ignores a resumeId that belongs to a different player, still answering name-taken', async () => {
+      const holder = await openClient();
+      await joinAndExpectWelcome(holder, {
+        username: 'ResumeHolderA',
+        protocol: PROTOCOL_VERSION,
+      });
+
+      const other = await openClient();
+      const otherWelcome = await joinAndExpectWelcome(other, {
+        username: 'ResumeOtherA',
+        protocol: PROTOCOL_VERSION,
+      });
+
+      const impostor = await openClient();
+      const rejection = await joinAndExpectRejection(impostor, {
+        username: 'ResumeHolderA',
+        protocol: PROTOCOL_VERSION,
+        resumeId: otherWelcome.playerId,
+      });
+
+      expect(rejection.reason).toBe('name-taken');
+    });
+
+    it('ignores a resumeId that matches no player at all, still answering name-taken', async () => {
+      const holder = await openClient();
+      await joinAndExpectWelcome(holder, {
+        username: 'ResumeHolderB',
+        protocol: PROTOCOL_VERSION,
+      });
+
+      const impostor = await openClient();
+      const rejection = await joinAndExpectRejection(impostor, {
+        username: 'ResumeHolderB',
+        protocol: PROTOCOL_VERSION,
+        resumeId: 'no-such-player-id',
+      });
+
+      expect(rejection.reason).toBe('name-taken');
+    });
+  });
+
+  describe('protocol handshake', () => {
+    it('rejects a mismatched protocol with stale-client, carrying the expected version', async () => {
+      const socket = await openClient();
+      const rejection = await joinAndExpectRejection(socket, {
+        username: 'StaleClientA',
+        protocol: PROTOCOL_VERSION + 1,
+      });
+
+      expect(rejection).toEqual({ reason: 'stale-client', expected: PROTOCOL_VERSION });
+    });
+
+    it('rejects a join with no protocol field at all, carrying the expected version', async () => {
+      const socket = await openClient();
+      const rejection = await joinAndExpectRejection(socket, { username: 'StaleClientB' });
+
+      expect(rejection).toEqual({ reason: 'stale-client', expected: PROTOCOL_VERSION });
+    });
+  });
+
+  describe('GET /healthz', () => {
+    it('answers 200 with status, uptime, players and rooms, and players reflects a real join', async () => {
+      const before = await fetch(`http://localhost:${port}/healthz`);
+      expect(before.status).toBe(200);
+      const beforeBody = (await before.json()) as {
+        status: string;
+        uptime: number;
+        players: number;
+        rooms: number;
+      };
+      expect(beforeBody.status).toBe('ok');
+      expect(typeof beforeBody.uptime).toBe('number');
+      expect(beforeBody.rooms).toBeGreaterThan(0);
+
+      const socket = await openClient();
+      await joinAndExpectWelcome(socket, { username: 'HealthCheck', protocol: PROTOCOL_VERSION });
+
+      const after = await fetch(`http://localhost:${port}/healthz`);
+      const afterBody = (await after.json()) as { players: number; rooms: number };
+
+      expect(afterBody.players).toBe(beforeBody.players + 1);
+      expect(afterBody.rooms).toBe(beforeBody.rooms);
+    });
+  });
+
+  describe('path traversal guard', () => {
+    // A raw TCP write, deliberately not fetch: every HTTP client normalises
+    // `..` out of a request target before the request ever reaches the
+    // wire, so a fetch-based test would prove the client's own URL handling
+    // rather than the server's containment check. This sends the literal
+    // request line the guard has to defend against.
+    function rawGet(requestTarget: string): Promise<{ status: number }> {
+      return new Promise((resolve, reject) => {
+        const socket = createConnection({ port, host: '127.0.0.1' }, () => {
+          socket.write(
+            `GET ${requestTarget} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n`,
+          );
+        });
+
+        let raw = '';
+        socket.on('data', (chunk: Buffer) => {
+          raw += chunk.toString('utf8');
+        });
+        socket.on('error', reject);
+        socket.on('end', () => {
+          socket.destroy();
+          const statusLine = raw.split('\r\n')[0] ?? '';
+          const match = /^HTTP\/1\.\d (\d{3})/.exec(statusLine);
+          if (match === null) {
+            reject(new Error(`No status line in response: ${JSON.stringify(statusLine)}`));
+            return;
+          }
+          resolve({ status: Number(match[1]) });
+        });
+      });
+    }
+
+    it('answers 404 to a literal ../ path traversal request', async () => {
+      const response = await rawGet('/../../etc/passwd');
+      expect(response.status).toBe(404);
+    });
+
+    it('answers 404 to a percent-encoded path traversal request', async () => {
+      const response = await rawGet('/%2e%2e/%2e%2e/etc/passwd');
+      expect(response.status).toBe(404);
+    });
+
+    // The two above would pass without a guard at all: they escape towards
+    // paths that do not exist, so readFile fails and the answer is 404
+    // either way. This one climbs to a file that is certainly there — the
+    // repository's own package.json, three levels above the default static
+    // root of packages/client/dist — so a 200 here is the guard being
+    // absent rather than the filesystem being lucky.
+    it('answers 404 when the escaped path names a file that really exists', async () => {
+      const response = await rawGet('/../../../package.json');
+      expect(response.status).toBe(404);
+    });
+
+    it('answers 404 to the percent-encoded form of that same real file', async () => {
+      const response = await rawGet('/%2e%2e/%2e%2e/%2e%2e/package.json');
+      expect(response.status).toBe(404);
+    });
+  });
+});

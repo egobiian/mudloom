@@ -843,7 +843,19 @@ function serveStatic(root: string) {
     // path, and a cache-busting `?v=2` would otherwise become part of the
     // filename and 404 a file that is sitting right there.
     const rawUrl = (req.url ?? '/').split('?')[0] || '/';
-    const pathname = decodeURIComponent(rawUrl === '/' ? '/index.html' : rawUrl);
+
+    let pathname: string;
+    try {
+      // decodeURIComponent throws URIError on a malformed escape such as
+      // /%zz. The input is attacker-controlled, so a throw here is answered
+      // like any other bad path rather than left to escape the handler.
+      pathname = decodeURIComponent(rawUrl === '/' ? '/index.html' : rawUrl);
+    } catch {
+      res.writeHead(404);
+      res.end('Not found');
+      return;
+    }
+
     const filePath = join(staticRoot, pathname);
 
     // join() normalises `..` segments, so this is the only place that can
@@ -856,7 +868,13 @@ function serveStatic(root: string) {
 
     try {
       const data = await readFile(filePath);
-      res.writeHead(200, { 'Content-Type': MIME[extname(filePath)] ?? 'application/octet-stream' });
+      // A Content-Length, because without one Node frames the body as
+      // chunked — legal HTTP, and something no cache, proxy or progress bar
+      // can do anything with for a static asset.
+      res.writeHead(200, {
+        'Content-Type': MIME[extname(filePath)] ?? 'application/octet-stream',
+        'Content-Length': data.byteLength,
+      });
       res.end(data);
     } catch {
       res.writeHead(404);
@@ -866,9 +884,9 @@ function serveStatic(root: string) {
 }
 ```
 
-The URL is attacker-controlled. `join()` normalises `/../../etc/passwd` into a valid location outside `root`, so containment is verified **after** the join, and percent-encoding is decoded **before** that check — otherwise `%2e%2e%2f` slips past.
+The URL is attacker-controlled. `join()` normalises `/../../etc/passwd` into a valid location outside `root`, so containment is verified **after** the join, and percent-encoding is decoded **before** that check — otherwise `%2e%2e%2f` slips past. The comparison is against the root plus a path separator, not a bare prefix: a sibling directory whose name merely starts with the root's would pass a bare `startsWith`.
 
-One route is answered before the static handler: `GET /healthz` returns 200 with uptime and the connected-player and room counts as JSON. Counts and uptime, nothing else — no names, no paths, no configuration — and unauthenticated, because an orchestrator has to reach it before anything else is up (§13.3).
+One route is answered before the static handler: `GET /healthz` answers a JSON body carrying a `status`, an uptime, and the connected-player and room counts — 200 once the world has loaded, 503 before that, which is the distinction a readiness probe exists to make. Counts, status and uptime, nothing else — no names, no paths, no configuration — and unauthenticated, because an orchestrator has to reach it before anything else is up (§13.3).
 
 ---
 
