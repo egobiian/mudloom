@@ -6,9 +6,15 @@ The design this project is built toward is documented in [`docs/ARCHITECTURE.md`
 
 ## Status
 
-There is no playable game here yet — nothing listens on a port and no player can connect. What exists is the monorepo layout, the type contract shared between server and client, a client scaffold that builds but is not wired to a server, and an engine that reads a world.
+The engine listens. `start()` binds a `node:http` server, with socket.io attached, and resolves only once the port accepts connections; `stop()` closes it and leaves the engine startable again. `port: 0` asks the operating system for a free port, and `getPort()` reports which one it got. Two players can really be in the same room at once: each joins with a username, receives the room's full state in return, and is told when the other arrives or leaves.
 
-`loadWorld()` is real: it reads every room definition under `game/rooms/`, refuses a world that contradicts itself — two rooms sharing an id, two marked as the start, none marked at all, a definition that is not one — and reports what it loaded through the logger. `start()` and `stop()` are still stubs: calling them starts and stops nothing, so the engine boots, stops and restarts without opening a socket. `game/` holds one example room and empty directories for NPCs, enemies, items and commands.
+None of this is reachable through the client yet. The React client is still the placeholder page it was — it opens no socket to the engine. What works today is reached only by a socket.io client speaking the protocol directly, which is what the test suite does; there is no game yet that a person can sit down and play through the browser.
+
+A username is validated on the server: trimmed, and refused when it is empty, over 20 characters, holding a control character, or not text at all. A name already in use is refused too, compared case-folded, so `User1` and `user1` count as one name. Every refusal is answered rather than dropped in silence. A reconnecting player can reclaim their own session by presenting the `playerId` from their previous welcome: the old socket is closed, the new one inherits the player, and the room is told nothing, because from its side nothing happened. `player:join` also carries a protocol number, and a client whose number disagrees with the server's is refused and told the version it should be at.
+
+`GET /healthz` answers with a JSON body carrying a status, an uptime and the connected-player and room counts — 200 once the world has loaded, 503 before that. The static file server refuses any request path that resolves outside the client build, whether the escape is written plainly or percent-encoded. `SIGTERM` and `SIGINT`, Ctrl+C included, shut the process down through `engine.stop()` — once, no matter how many signals arrive — with a grace period after which it exits anyway.
+
+`loadWorld()` reads every room definition under `game/rooms/`, refuses a world that contradicts itself — two rooms sharing an id, two marked as the start, none marked at all, a definition that is not one — and reports what it loaded through the logger. There are no commands yet: a connected player can do nothing but stand in the room and watch others arrive and leave — no chat, no movement, no `look`. `game/` holds one example room and empty directories for NPCs, enemies, items and commands.
 
 ## Requirements
 
@@ -33,20 +39,20 @@ Run from the repository root. `npm run start` does not build first, so run `npm 
 | `npm run dev` | Builds the TypeScript solution once, then runs `tsc --build --watch` alongside the engine (`node --watch app/main.ts`) and the client's Vite dev server, so an edit to a package under `packages/` is recompiled while the session runs. |
 | `npm run build` | Compiles the TypeScript solution, then bundles the client with Vite. |
 | `npm run start` | Runs `node app/main.ts` directly, with no build step of its own. Requires `npm run build` to have already produced `packages/server/dist`. |
-| `npm test` | Runs `vitest run --passWithNoTests`. The suite lives in `tests/` and covers the room entity and world loading. It resolves `@mudloom/shared` to source rather than to a build, so it checks and runs the same code. |
+| `npm test` | Runs `vitest run --passWithNoTests`. The suite lives in `tests/` and covers the room entity, world loading, and the multiplayer session lifecycle — joining and disconnecting, username validation, name collisions, session takeover, the protocol handshake, `GET /healthz`, and the static file server's path-traversal guard. It resolves `@mudloom/shared` to source rather than to a build, so it checks and runs the same code. |
 | `npm run typecheck` | Type-checks the solution — `packages/shared`, `packages/server`, `packages/client` (its `src/` and its `vite.config.ts`, checked as two separate projects) and `game` — with `tsc --build`, then checks `app/` and `tests/` with a `tsc -p` invocation each. Both sit outside the solution, so `tsc --build` cannot reach them. |
 
-In development the client runs on its own port (5173) and proxies `/socket.io` requests to port 3000, where the engine is expected to listen once it does.
+In development the client runs on its own port (5173) and proxies `/socket.io` requests to port 3000, where the engine listens.
 
 ## Packages
 
 | Package | Contents |
 |---|---|
 | `packages/shared` | The type contract shared between server and client: entity interfaces, the engine API, socket event maps, command interfaces, and `matchByName`, the one function both ends need to agree on. |
-| `packages/server` | The engine, as a library. Exports a `GameEngine` class and its config type. Its declared dependency is `socket.io`, not yet used. |
+| `packages/server` | The engine, as a library. Exports a `GameEngine` class and its config type. Depends on `socket.io`, which its transport uses for the connection, per-room broadcast, and reconnection. |
 | `packages/client` | A Vite + React scaffold for the game UI: an entry point and a placeholder page. |
 
-`app/` is the creator's entry point: it builds a `GameEngine` with the configured name, port and game path, and starts it. `MUD_NAME` and `PORT` are read from the environment, falling back to `Mudloom` and `3000`. `game/` is where the world lives: presently one room, `Town Square`, and empty `npcs/`, `enemies/`, `items/` and `commands/` directories waiting for content.
+`app/` is the creator's entry point: it builds a `GameEngine` with the configured name, port and game path, starts it, and installs `SIGTERM` and `SIGINT` handlers that shut it down through `engine.stop()`, with a grace period after which the process exits anyway. `MUD_NAME` and `PORT` are read from the environment, falling back to `Mudloom` and `3000`. `game/` is where the world lives: presently one room, `Town Square`, and empty `npcs/`, `enemies/`, `items/` and `commands/` directories waiting for content.
 
 ## License
 
