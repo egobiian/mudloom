@@ -41,5 +41,56 @@ const engine = new GameEngine({
   gamePath: join(root, 'game'),
 });
 
+// How long the teardown gets before the process leaves anyway: enough for open
+// sockets to close and, from Phase 9, a write queue to drain, and well inside
+// the 10 seconds Docker and Kubernetes both wait before sending SIGKILL.
+const GRACE_MS = 5000;
+
+// Wired here and not inside the engine: which signals a process answers, and
+// with what exit code, is the entry point's decision to make.
+let stopping = false;
+
+function shutdown(signal: string): void {
+  // An orchestrator that sends SIGTERM and then loses patience sends another. The
+  // first signal owns the shutdown and the rest are noted and dropped: a second
+  // teardown would close what the first is still closing.
+  if (stopping) {
+    console.warn(`Received ${signal} while already shutting down; ignoring`);
+    return;
+  }
+  stopping = true;
+
+  console.info(`Received ${signal}; shutting down`);
+
+  // Deliberately not unref()'d: its whole job is to still be there when nothing
+  // else is holding the loop open. A shutdown that hangs is worse than one that
+  // loses something, because the next step is somebody else's SIGKILL.
+  const grace = setTimeout(() => {
+    console.error(`Shutdown did not finish within ${GRACE_MS}ms; exiting anyway`);
+    process.exit(1);
+  }, GRACE_MS);
+
+  void engine
+    .stop()
+    .then(() => {
+      // Cleared first, so the clean path is not overtaken by the timer that
+      // would report it as a hang.
+      clearTimeout(grace);
+      process.exit(0);
+    })
+    .catch((error: unknown) => {
+      clearTimeout(grace);
+      // Reported and non-zero rather than left hanging: whoever sent the signal
+      // is owed an answer, and a teardown that failed is not a clean exit.
+      console.error('Shutdown failed', error);
+      process.exit(1);
+    });
+}
+
+// Registered before the world loads, because a signal can arrive during it:
+// stop() is safe on an engine that never started.
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGINT', () => shutdown('SIGINT'));
+
 await engine.loadWorld();
 await engine.start();
