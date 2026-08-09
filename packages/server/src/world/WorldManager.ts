@@ -114,6 +114,13 @@ export class WorldManager {
   getAllRooms(): ReadonlyMap<string, Room> {
     return new Map(this.rooms);
   }
+
+  // How many rooms are loaded, without the map. /healthz reports the count on
+  // every probe, and getAllRooms() answers that question by allocating a copy of
+  // the whole world — a copy that exists to be measured and thrown away.
+  getRoomCount(): number {
+    return this.rooms.size;
+  }
 }
 
 async function importRoomDef(file: string): Promise<IRoomDef> {

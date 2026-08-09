@@ -4,6 +4,8 @@ import type { GameOutput, IEngineAPI } from '@mudloom/shared';
 
 import type { ILogger } from '../logging/logger.js';
 import { consoleLogger } from '../logging/logger.js';
+import { ConnectionHandler } from '../net/ConnectionHandler.js';
+import { Server } from '../net/Server.js';
 import { WorldManager } from '../world/WorldManager.js';
 
 const DEFAULT_PORT = 3000;
@@ -37,6 +39,14 @@ export class GameEngine implements IEngineAPI {
   // Built empty and filled by loadWorld(), so an engine that has not loaded
   // holds a world with no rooms rather than no world at all.
   private readonly world = new WorldManager();
+  // What a running engine has and a stopped one does not. Absent until start()
+  // and absent again after stop(), because a stopped engine has to be startable:
+  // a transport left behind is the one the next start() would orphan.
+  private transport: Server | undefined = undefined;
+  private connections: ConnectionHandler | undefined = undefined;
+  // A fact about the world rather than about the transport, which is why stop()
+  // leaves it alone: closing a port does not unload the rooms.
+  private worldLoaded = false;
 
   constructor(config: GameEngineConfig) {
     this.name = config.name;
@@ -53,6 +63,15 @@ export class GameEngine implements IEngineAPI {
     const roomsPath = join(this.gamePath, 'rooms');
     await this.world.loadRooms(roomsPath);
 
+    // Asked once and the answer thrown away, for the throw: from here every
+    // player:join needs a start room, and a throw inside a socket handler has
+    // nobody to answer. A world with nowhere to begin fails here instead.
+    this.world.getStartRoom();
+
+    // Set only once nothing above threw: a world that failed to load is not one
+    // a player can be let into, and this is what /healthz answers with.
+    this.worldLoaded = true;
+
     // The count and the path are fields rather than prose, so a caller with an
     // aggregator can read them. `world` is one of them for the same reason: as a
     // prefix on the message it is unfilterable, and formatted by the default
@@ -64,26 +83,96 @@ export class GameEngine implements IEngineAPI {
     });
   }
 
-  // Nothing binds a port yet, and it logs nothing: a line announcing a stub is a
-  // note to whoever is building the engine, not output for whoever runs it. It
-  // still resolves, so a creator's startup sequence is written once.
-  async start(): Promise<void> {}
+  // Resolves once the port is accepting connections, which Server.listen
+  // guarantees: whoever holds the resolved promise may connect immediately.
+  async start(): Promise<void> {
+    if (this.transport !== undefined) {
+      // A programming error, not a state to absorb: a second transport would bind
+      // its own port and leave the first serving nobody.
+      throw new Error(
+        `Engine '${this.name}' is already started on port ${this.getPort()}. ` +
+          'Call stop() before starting it again.',
+      );
+    }
 
-  // Nothing is open, so there is nothing to close. It still resolves, so the
-  // shutdown a creator wires around it is written once and stays written.
-  async stop(): Promise<void> {}
+    const transport = new Server({
+      clientPath: this.clientPath,
+      // The engine's own logger, so a caller who silenced the engine does not
+      // find the transport writing to the stream they silenced.
+      logger: this.logger,
+      // A closure and not a snapshot, so the probe reads its answer at the moment
+      // it is asked. It is what makes start() before loadWorld() a supported
+      // order that reports itself honestly: the port accepts and /healthz says
+      // 503, which is the entire distinction a readiness probe exists to make.
+      health: () => ({
+        ready: this.worldLoaded,
+        players: this.connections?.getPlayerCount() ?? 0,
+        rooms: this.world.getRoomCount(),
+      }),
+    });
 
-  // The configured port, which is all there is to report while nothing is
-  // bound. Once a listener exists this answers with the port it actually got,
-  // which is what makes asking the OS for a free one usable.
-  getPort(): number {
-    return this.port;
+    // Wired on while nothing is listening yet: a connection arriving before the
+    // handler existed would hang on the login screen.
+    this.connections = new ConnectionHandler({
+      io: transport.getIO(),
+      world: this.world,
+      logger: this.logger,
+      // Only for the greeting; the world's name stays the engine's.
+      worldName: this.name,
+    });
+
+    // Held before listen() rather than after, so a bind that fails leaves both
+    // pieces reachable and stop() unwinds them through the one shutdown path.
+    this.transport = transport;
+
+    await transport.listen(this.port);
   }
 
-  // No transport yet, so there is nowhere to send and nobody to send to.
-  // Dropping the output is the honest stub; nothing calls either method until
-  // connections exist.
-  sendTo(_playerId: string, _output: GameOutput): void {}
+  // Safe and quiet on an engine that never started, so a startup that failed
+  // halfway and a signal that arrived before start() both unwind through here.
+  async stop(): Promise<void> {
+    // The transport first: it disconnects the clients, so nothing new reaches
+    // the handler after the indexes below have been emptied.
+    await this.transport?.close();
 
-  broadcastToRoom(_roomId: string, _output: GameOutput): void {}
+    // The rooms outlive the transport — they are the loaded world, not the
+    // session — so the occupants come out by hand, or the next start() greets
+    // its first player with a crowd of ghosts.
+    this.connections?.clear();
+
+    this.transport = undefined;
+    this.connections = undefined;
+    // worldLoaded is deliberately not cleared: the rooms are still loaded, and a
+    // probe answering 503 while joins succeed is a probe that lies. From Phase 9
+    // stop() closes the stores too, and then it becomes a fact stop() undoes.
+  }
+
+  // The port actually bound when something is listening, the configured one
+  // otherwise. That first half is what makes `port: 0` usable: the OS picks, and
+  // the caller has to be able to find out what it picked.
+  getPort(): number {
+    return this.transport?.getPort() ?? this.port;
+  }
+
+  sendTo(playerId: string, output: GameOutput): void {
+    const player = this.connections?.getPlayer(playerId);
+
+    // Not worth a throw: a player can disconnect between whatever decided to
+    // write to them and this line, which is ordinary rather than wrong.
+    if (player === undefined) {
+      this.logger.debug('Dropped output for a player who is not connected', {
+        player: playerId,
+      });
+      return;
+    }
+
+    player.socket.emit('game:output', output);
+  }
+
+  // A socket.io room is named by the room id, which is what ConnectionHandler
+  // joins players by, so there is no room to look up here. A no-op before
+  // start(), when there is nobody to reach.
+  broadcastToRoom(roomId: string, output: GameOutput): void {
+    this.transport?.getIO().to(roomId).emit('game:output', output);
+  }
 }
