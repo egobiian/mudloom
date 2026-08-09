@@ -14,7 +14,7 @@
     "dev": "tsc --build && (trap 'kill 0' EXIT; tsc --build --watch --preserveWatchOutput & node --watch app/main.ts & npm run dev --workspace=@mudloom/client & wait)",
     "build": "tsc --build && npm run build --workspace=@mudloom/client",
     "start": "node app/main.ts",
-    "typecheck": "tsc --build && tsc -p app/tsconfig.json",
+    "typecheck": "tsc --build && tsc -p app/tsconfig.json && tsc -p tests/tsconfig.json",
     "test": "vitest run --passWithNoTests"
   },
   "devDependencies": {

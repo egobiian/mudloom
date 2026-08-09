@@ -1,0 +1,22 @@
+{
+  "extends": "../tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "allowImportingTsExtensions": true,
+    "types": ["node"],
+    "composite": false,
+    "declaration": false,
+    "declarationMap": false,
+    // Outside the root solution and never added to its `references`: under a
+    // project reference, importing @mudloom/shared would redirect to
+    // dist/*.d.ts, so the suite would check stale or missing declarations
+    // instead of the source Vitest actually runs. `paths` has no effect at
+    // runtime — the matching resolve.alias in the root vitest.config.ts is
+    // what makes the runner land on the same file this points tsc at.
+    "paths": {
+      "@mudloom/shared": ["../packages/shared/src/index.ts"]
+    }
+  },
+  // vitest.config.ts is included here because no other project reaches it.
+  "include": ["**/*.ts", "../vitest.config.ts"]
+}

@@ -78,8 +78,10 @@ Both ends import these types. Neither redefines them.
 - Native APIs before dependencies. A dependency has to earn its place by doing
   something a built-in does not.
 - Single quotes, semicolons, two-space indentation.
-- Files in kebab-case, classes in PascalCase, functions and variables in
-  camelCase. Data interfaces take an `I` prefix.
+- A file whose subject is one class or one React component is named after it,
+  in PascalCase; every other file is kebab-case. Classes and components in
+  PascalCase, functions and variables in camelCase. Data interfaces take an `I`
+  prefix.
 - Entity interfaces require only what the engine reads. Everything else is
   optional and the world creator adds it when needed.
 - An operation with more than one way to fail returns a discriminated union,
