@@ -290,7 +290,10 @@ export class ConnectionHandler {
     return roomId === undefined ? undefined : this.world.getRoom(roomId);
   }
 
-  private stateOf(room: Room): IRoomState {
+  // Public because GameEngine.getRoom answers with the same projection: a room's
+  // occupants are only nameable from here, so anything handing an IRoomState out
+  // has to come through this class to build one.
+  stateOf(room: Room): IRoomState {
     // Room.toState() leaves players empty on purpose, and its own comment says
     // why: a room tracks ids, and a username invented from an id would put a
     // wrong name on somebody's screen. Whoever holds the usernames projects

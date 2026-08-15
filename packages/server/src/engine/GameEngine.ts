@@ -1,6 +1,13 @@
 import { join } from 'node:path';
 
-import type { GameOutput, IEngineAPI } from '@mudloom/shared';
+import type {
+  ChatMessage,
+  GameOutput,
+  ICommandDef,
+  IEngineAPI,
+  IPlayerPublic,
+  IRoomState,
+} from '@mudloom/shared';
 
 import type { ILogger } from '../logging/logger.js';
 import { consoleLogger } from '../logging/logger.js';
@@ -175,4 +182,42 @@ export class GameEngine implements IEngineAPI {
   broadcastToRoom(roomId: string, output: GameOutput): void {
     this.transport?.getIO().to(roomId).emit('game:output', output);
   }
+
+  // The three readers below answer undefined rather than throwing, and the
+  // reason is the caller: a world-authored command runs an unknown time after
+  // the input that asked for it, and the player who typed it may already be
+  // gone. That is ordinary, so it is answered rather than raised.
+  getPlayer(playerId: string): IPlayerPublic | undefined {
+    return this.connections?.getPlayer(playerId)?.toPublic();
+  }
+
+  getPlayerRoomId(playerId: string): string | undefined {
+    return this.connections?.getPlayer(playerId)?.currentRoomId;
+  }
+
+  getRoom(roomId: string): IRoomState | undefined {
+    const room = this.world.getRoom(roomId);
+    if (room === undefined) {
+      return undefined;
+    }
+
+    // Projected through the connection handler, the only thing that can put
+    // usernames on the occupant ids a room holds. Without one there is nobody
+    // connected to name, and Room's own empty list is already that answer.
+    return this.connections?.stateOf(room) ?? room.toState();
+  }
+
+  broadcastChat(roomId: string, chat: ChatMessage): void {
+    this.transport?.getIO().to(roomId).emit('room:chat', chat);
+  }
+
+  // Empty until the registry exists, which is the honest answer while nothing is
+  // registered. Frozen and shared rather than a fresh [] each call: the contract
+  // promises a command cannot register anything through the API it was handed,
+  // and a plain array would let it try and silently succeed against a copy.
+  getCommands(): readonly ICommandDef[] {
+    return NO_COMMANDS;
+  }
 }
+
+const NO_COMMANDS: readonly ICommandDef[] = Object.freeze([]);
