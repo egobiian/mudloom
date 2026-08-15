@@ -1,6 +1,6 @@
 # Technical Analysis — Mudloom: MUD Engine/Toolkit (TypeScript)
 
-> **Last updated:** 2026-08-08
+> **Last updated:** 2026-08-15
 > **Status:** In development — this document describes the target architecture and deliberately runs ahead of what is built. To find out what actually exists, read the code.
 
 ## 1. Project Vision
@@ -637,6 +637,17 @@ export interface ICommandDef {
 
 **No prefix.** A player types `look`, `north`, `say hello`. There is no `/` and no chat fallback: input matching no command is an error — `Unknown command 'lok'. Type help to see what you can do.` — never something the player accidentally said out loud. Speech carries the verb: `say hello`.
 
+**`CommandParser.parse()` answers one of three outcomes, not a nullable.**
+
+```typescript
+export type ParseResult =
+  | { status: 'ok'; command: ICommandDef; args: string[] }
+  | { status: 'unknown'; word: string }
+  | { status: 'empty' };
+```
+
+A nullable would collapse two outcomes that are owed different answers: `unknown` is input naming no registered command — a mistake the player can fix, and the `Unknown command '…'` line above is what shows them the word — while `empty` is a player pressing Enter, and is owed no output at all. `execute()` returns from `empty` in silence and produces the unknown-command error only from `unknown`.
+
 **Commands are synchronous.** `execute` returns `void` and `runCommand` never awaits what it hands back, so an `async` execute — which typechecks, `void` being bivariant as a return type — has its output arrive after that of every command issued behind it, reversing what the player reads as cause and effect. The rejection handler `runCommand` attaches to the returned promise (§8.1) is containment, not support: it keeps an unhandled rejection from taking the process down.
 
 **Where each command lives.** A command belongs to the engine when its subject is the engine, and to the world when its subject is the world.
@@ -645,6 +656,8 @@ export interface ICommandDef {
 |---|---|---|
 | Engine | `help`, `who`, `quit` | `packages/server/src/commands/session/` |
 | World | `look`, `say`, `go`, the eight compass directions, `interact`, `take`, `drop`, `inventory`, `dance` | `game/commands/` |
+
+Only `say`, `look` and `dance` are written today; the rest of the world row names the vocabulary this template is building toward, one phase at a time (§14).
 
 None of the three engine commands touches world state or assumes what kind of world this is. `look` presumes rooms read as prose, `go` presumes a compass, `take` presumes items — each is a design decision belonging to whoever designs the game.
 
@@ -663,6 +676,8 @@ Direction *resolution* is engine-side, as part of validating the exit: the direc
 `aliases` are **declared, never derived by prefix matching**. Commands load in sorted order so that load order never depends on the filesystem, which leaves `s` ambiguous between `say` and `south` under prefix matching. `north.ts` declares `aliases: ['n']` and `northeast.ts` declares `['ne']`; an alias claimed twice fails at load.
 
 The diagonals are the second argument for that rule, and a stronger one than `s`. Under prefix matching `n` is ambiguous between three commands rather than two, and no rule about shortest match or first registered resolves it in a way a player would predict — the abbreviation for `north` would depend on which other directions the world happened to ship. Declared aliases make `n` and `ne` two unrelated words that a file claims outright, so adding `northeast.ts` to a world takes nothing away from `north`.
+
+**A command name or alias containing whitespace is refused at load, naming the file.** The parser reads the first word of a line as the verb, so `sit down` as a name would register and print in `help`, and never match anything a player can type — the vocabulary would advertise a command that cannot run.
 
 ### 6.5 Authoring Examples
 
@@ -923,7 +938,7 @@ The shape is flat, and stays flat: a deeper hierarchy — an abstract `Entity`, 
 
 ### 8.1 Entity Lifecycle Hooks
 
-Three hooks exist — `onEnter` and `onLeave` on `Room`, `onInteract` on `NPC` — and all three share one containment: `runHook`, in `packages/server/src/entities/entity-hooks.ts`. `GameEngine.movePlayer` and `ConnectionHandler` never invoke a definition's hook directly; they call `room.runEnterHook` / `room.runLeaveHook`, and `NPC.interact()` reaches `runHook` the same way. One shared function is what stops any call site, present or future, from forgetting to contain world-authored code.
+Three hooks are planned — `onEnter` and `onLeave` on `Room`, `onInteract` on `NPC` — and all three will share one containment: `runHook`, beside the `runCommand` that already lives in `packages/server/src/entities/entity-hooks.ts`. `GameEngine.movePlayer` and `ConnectionHandler` are designed never to invoke a definition's hook directly; they would call `room.runEnterHook` / `room.runLeaveHook`, and `NPC.interact()` would reach `runHook` the same way. One shared function is meant to stop any call site, present or future, from forgetting to contain world-authored code.
 
 **Each hook fires at the point that leaves it looking at a settled world.**
 
@@ -1360,7 +1375,7 @@ The criterion for creating a new agent is that a task repeats with the same inst
 | **1 — Setup** | TS monorepo, shared types, working compilation |
 | **2 — Core Room** | Room entity, WorldManager, world loading |
 | **3 — Multiplayer** | WebSocket, two players connected simultaneously |
-| **4 — Chat** | CommandParser, registry, loader; `help`/`who`/`quit` in the engine, `say`/`look` authored in `game/` |
+| **4 — Chat** | CommandParser, registry, loader; `help`/`who`/`quit` in the engine, `say`/`look`/`dance` authored in `game/` |
 | **5 — React UI** | Vite + React: header, stats bar, room panel, chat log, minimap, sidebar, command input |
 | **6 — Navigation** | Multiple rooms, `movePlayer` primitive, movement commands authored in `game/` |
 | **7 — Notifications** | Enter/leave broadcasts, onEnter/onLeave hooks |
