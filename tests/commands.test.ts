@@ -192,17 +192,17 @@ async function captureError(promise: Promise<unknown>): Promise<Error> {
 // ── CommandParser: parsing ─────────────────────────────
 
 describe('CommandParser', () => {
-  it('parses "say hola" to the say command with exactly one argument, "hola"', () => {
+  it('parses "say hello" to the say command with exactly one argument, "hello"', () => {
     const registry = new CommandRegistry();
     const say = makeCommand('say');
     registry.register(say);
     const parser = new CommandParser(registry, createRecordingLogger());
 
-    const result = parser.parse('say hola');
+    const result = parser.parse('say hello');
 
     expectOk(result);
     expect(result.command).toBe(say);
-    expect(result.args).toEqual(['hola']);
+    expect(result.args).toEqual(['hello']);
   });
 
   it('parses empty input to the empty status, not an unknown-command error', () => {
@@ -282,7 +282,7 @@ describe('CommandParser', () => {
   // command is always an error, never speech, even though `say` exists in the
   // vocabulary and could plausibly have swallowed it. A `say`-like command is
   // registered here specifically so a regression that added a fallback would
-  // have somewhere to route "hola" to — and this asserts it never does.
+  // have somewhere to route "hello" to — and this asserts it never does.
   it('treats input matching no command as an error, never as chat', () => {
     const registry = new CommandRegistry();
     const say = makeCommand('say', {
@@ -298,12 +298,12 @@ describe('CommandParser', () => {
     const engine = createFakeEngine();
     const parser = new CommandParser(registry, createRecordingLogger());
 
-    parser.execute('player-1', 'hola', engine);
+    parser.execute('player-1', 'hello', engine);
 
     expect(engine.broadcastChatCalls).toEqual([]);
     expect(engine.sentTo).toHaveLength(1);
     expect(engine.sentTo[0]?.output.type).toBe('error');
-    expect(engine.sentTo[0]?.output.content).toContain('hola');
+    expect(engine.sentTo[0]?.output.content).toContain('hello');
   });
 });
 

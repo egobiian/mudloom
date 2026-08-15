@@ -19,7 +19,7 @@ export type ParseResult =
 //
 // No prefix and no chat fallback: the first word is the verb, always, and
 // speech carries its own — `say hello`. That removes a whole class of
-// collision, because a world command named `hola` can no longer swallow a
+// collision, because a world command named `hello` can no longer swallow a
 // greeting, and it keeps a typo a typo: with a fallback, `lok` became
 // "User1 says: lok" — noise for the room and bewilderment for whoever wrote it.
 export class CommandParser {
