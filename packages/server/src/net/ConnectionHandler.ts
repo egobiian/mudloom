@@ -90,6 +90,20 @@ export class ConnectionHandler {
     return this.byPlayerId.size;
   }
 
+  // What the session `who` reads. Public projections and not the Player
+  // objects: a command reaching a socket through the list it was handed would
+  // be a way around every rule about who may write to whom, and the whole of
+  // what `who` has to say is already in IPlayerPublic.
+  listPlayers(): IPlayerPublic[] {
+    const players: IPlayerPublic[] = [];
+
+    for (const player of this.byPlayerId.values()) {
+      players.push(player.toPublic());
+    }
+
+    return players;
+  }
+
   // Called when the engine stops, so it can be started again against the same
   // world: the rooms outlive the transport, and a room still holding yesterday's
   // occupants would greet the next session with a crowd of ghosts.

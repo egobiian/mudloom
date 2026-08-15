@@ -9,6 +9,10 @@ import type {
   IRoomState,
 } from '@mudloom/shared';
 
+import { CommandRegistry } from '../commands/CommandRegistry.js';
+import { createHelp } from '../commands/session/help.js';
+import { createQuit } from '../commands/session/quit.js';
+import { createWho } from '../commands/session/who.js';
 import type { ILogger } from '../logging/logger.js';
 import { consoleLogger } from '../logging/logger.js';
 import { ConnectionHandler } from '../net/ConnectionHandler.js';
@@ -46,6 +50,11 @@ export class GameEngine implements IEngineAPI {
   // Built empty and filled by loadWorld(), so an engine that has not loaded
   // holds a world with no rooms rather than no world at all.
   private readonly world = new WorldManager();
+  // The whole vocabulary of this engine, the three defaults registered into it
+  // below and the world's added by the loader during loadWorld(). It outlives
+  // stop(): what a world can be told to do is a fact about the world, not about
+  // whether a port is open, exactly as the rooms are.
+  private readonly commands = new CommandRegistry();
   // What a running engine has and a stopped one does not. Absent until start()
   // and absent again after stop(), because a stopped engine has to be startable:
   // a transport left behind is the one the next start() would orphan.
@@ -61,6 +70,26 @@ export class GameEngine implements IEngineAPI {
     this.gamePath = config.gamePath;
     this.clientPath = config.clientPath ?? DEFAULT_CLIENT_PATH;
     this.logger = config.logger ?? consoleLogger;
+
+    // Here and not in loadWorld(), so the engine's three are in before anything
+    // reads game/. That order is the whole of the replacement rule: the loader
+    // registers the world's afterwards, and a world command taking one of these
+    // names replaces it rather than colliding with it (§6.4).
+    this.commands.registerDefaults(
+      // The registry itself: help's correctness depends on knowing the complete
+      // set, and getCommands() below cannot say which half is the engine's.
+      createHelp(this.commands),
+      // Both closures read this.connections when they are called, never a value
+      // captured now. The handler does not exist until start(), so a field read
+      // in the constructor would be undefined for the life of the engine.
+      createWho(() => this.connections?.listPlayers() ?? []),
+      // Closing the socket and nothing else. The teardown belongs to the
+      // disconnect handler this close arrives at, which is the one path a
+      // player leaving cannot avoid (§8.1).
+      createQuit((playerId) => {
+        this.connections?.getPlayer(playerId)?.socket.disconnect(true);
+      }),
+    );
   }
 
   // The subdirectory is the engine's to name, not the creator's to configure:
@@ -211,13 +240,12 @@ export class GameEngine implements IEngineAPI {
     this.transport?.getIO().to(roomId).emit('room:chat', chat);
   }
 
-  // Empty until the registry exists, which is the honest answer while nothing is
-  // registered. Frozen and shared rather than a fresh [] each call: the contract
-  // promises a command cannot register anything through the API it was handed,
-  // and a plain array would let it try and silently succeed against a copy.
+  // The registry's own frozen list, rebuilt on registration rather than per
+  // call: the contract promises a command cannot register anything through the
+  // API it was handed, and a fresh mutable copy would let one push onto it,
+  // succeed, and be misled. The engine's help does not come through here — it
+  // holds the registry, and this exists for the help a world writes.
   getCommands(): readonly ICommandDef[] {
-    return NO_COMMANDS;
+    return this.commands.getAll();
   }
 }
-
-const NO_COMMANDS: readonly ICommandDef[] = Object.freeze([]);
