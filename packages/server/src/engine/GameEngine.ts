@@ -9,6 +9,7 @@ import type {
   IRoomState,
 } from '@mudloom/shared';
 
+import { CommandParser } from '../commands/CommandParser.js';
 import { CommandRegistry } from '../commands/CommandRegistry.js';
 import { createHelp } from '../commands/session/help.js';
 import { createQuit } from '../commands/session/quit.js';
@@ -55,6 +56,10 @@ export class GameEngine implements IEngineAPI {
   // stop(): what a world can be told to do is a fact about the world, not about
   // whether a port is open, exactly as the rooms are.
   private readonly commands = new CommandRegistry();
+  // Built in the constructor because it needs the logger. It reads the registry
+  // above rather than a copy, so being built before a single command registers
+  // costs nothing: it resolves every one the loader adds later just the same.
+  private readonly parser: CommandParser;
   // What a running engine has and a stopped one does not. Absent until start()
   // and absent again after stop(), because a stopped engine has to be startable:
   // a transport left behind is the one the next start() would orphan.
@@ -70,6 +75,7 @@ export class GameEngine implements IEngineAPI {
     this.gamePath = config.gamePath;
     this.clientPath = config.clientPath ?? DEFAULT_CLIENT_PATH;
     this.logger = config.logger ?? consoleLogger;
+    this.parser = new CommandParser(this.commands, this.logger);
 
     // Here and not in loadWorld(), so the engine's three are in before anything
     // reads game/. That order is the whole of the replacement rule: the loader
@@ -155,6 +161,12 @@ export class GameEngine implements IEngineAPI {
       logger: this.logger,
       // Only for the greeting; the world's name stays the engine's.
       worldName: this.name,
+      // Closed over the two things the handler is never given: the parser that
+      // turns a line into a command, and the IEngineAPI it runs against — which
+      // is this engine, and none of the transport layer's business to hold.
+      onCommand: (playerId, input) => {
+        this.parser.execute(playerId, input, this);
+      },
     });
 
     // Held before listen() rather than after, so a bind that fails leaves both

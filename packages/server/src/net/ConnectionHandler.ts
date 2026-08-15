@@ -30,6 +30,14 @@ export interface ConnectionHandlerOptions {
   logger: ILogger;
   // Only for the greeting. The engine holds the name; the handler prints it.
   worldName: string;
+  // One call, and deliberately nothing larger. This class needs a command run;
+  // it does not need the parser that resolves one, and it certainly does not
+  // need the engine that command runs against — GameEngine holds both and
+  // closes over them, the same way `who` and `quit` were each handed the single
+  // operation they needed. Not named runCommand: that is the containment in
+  // entity-hooks.ts, and one name over two things in one call graph is a trap
+  // for whoever reads it next.
+  onCommand: (playerId: string, input: string) => void;
 }
 
 // The session lifecycle: who is connected, who they are, and where they stand.
@@ -41,6 +49,7 @@ export class ConnectionHandler {
   private readonly world: WorldManager;
   private readonly logger: ILogger;
   private readonly worldName: string;
+  private readonly onCommand: (playerId: string, input: string) => void;
   // Three views of the same players, each answering a question the others
   // cannot. socket.id is the teardown key, player.id is what the engine sends
   // to, and the folded name is what answers `name-taken` and what a resumeId is
@@ -55,12 +64,13 @@ export class ConnectionHandler {
     this.world = options.world;
     this.logger = options.logger;
     this.worldName = options.worldName;
+    this.onCommand = options.onCommand;
 
     this.io.on('connection', (socket) => {
       // An exception thrown out of a socket.io listener is not caught by
       // socket.io: it surfaces as an uncaught exception and takes the process
-      // down with every player in it. Both handlers are wrapped so one
-      // malformed join costs one player rather than the world.
+      // down with every player in it. All three listeners are wrapped so one
+      // malformed message costs one player rather than the world.
       socket.on('player:join', (data) => {
         void this.join(socket, data).catch((error: unknown) => {
           this.logger.error('Join failed', { socket: socket.id, error: messageOf(error) });
@@ -68,6 +78,23 @@ export class ConnectionHandler {
           // that is no longer coming, and it holds no session to protect.
           socket.disconnect(true);
         });
+      });
+
+      // The third door into the same building. runCommand already contains the
+      // world-authored execute, so what this catches is everything around it —
+      // the checks below, the parse, the lookup in the registry — none of which
+      // should ever throw, which is exactly why nothing downstream is watching
+      // for it. The socket is left open, unlike a failed join: it holds a live
+      // session, and one command lost to an engine bug is no reason to end it.
+      socket.on('player:command', (data) => {
+        try {
+          this.command(socket, data);
+        } catch (error) {
+          this.logger.error('Command dispatch failed', {
+            socket: socket.id,
+            error: messageOf(error),
+          });
+        }
       });
 
       socket.on('disconnect', () => {
@@ -265,6 +292,54 @@ export class ConnectionHandler {
     });
 
     this.logger.info('Player resumed a session', { player: player.username, room: room.id });
+  }
+
+  // Everything a player:command has to survive before there is a line to parse.
+  // The payload is typed at build time and the client can still send anything at
+  // all, so each of the two things that type asserts is checked here (§13.3).
+  private command(socket: PlayerSocket, data: unknown): void {
+    const player = this.bySocketId.get(socket.id);
+
+    // A command from a socket that never joined has no player to attribute it
+    // to and no session to run it against. Logged and dropped, exactly like the
+    // second join above: this client is still on the login screen, where a
+    // game:output has nowhere to be printed.
+    if (player === undefined) {
+      this.logger.warn('Ignoring a command from a socket that never joined', {
+        socket: socket.id,
+      });
+      return;
+    }
+
+    // Two ways one payload is malformed — not an object at all, or an `input`
+    // that is not a string — and one answer for both, because there is nothing
+    // the player could do differently about either.
+    const input =
+      typeof data === 'object' && data !== null && 'input' in data ? data.input : undefined;
+
+    if (typeof input !== 'string') {
+      // Answered, where the second join is not, and the difference is the
+      // player: this one has joined, so they have a log to print into and they
+      // typed something they are waiting on. Dropped in silence it would look
+      // exactly like a command that ran and did nothing, so they would type it
+      // again and again. The line names the client rather than the input,
+      // because a malformed payload is a client bug and no word they could pick
+      // instead would fix it.
+      socket.emit('game:output', {
+        type: 'error',
+        content: 'Your client sent a command this server could not read.',
+      });
+      this.logger.warn('Ignoring a malformed command payload', {
+        socket: socket.id,
+        player: player.username,
+      });
+      return;
+    }
+
+    // Handed over as typed, whitespace and all. The parser already reads a blank
+    // line as a player pressing Enter and answers nothing; a second rule about
+    // it here is the one that goes stale when that one changes.
+    this.onCommand(player.id, input);
   }
 
   // The one teardown, and it lives on the path that cannot be designed away: a
