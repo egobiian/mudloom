@@ -9,6 +9,7 @@ import type {
   IRoomState,
 } from '@mudloom/shared';
 
+import { CommandLoader } from '../commands/CommandLoader.js';
 import { CommandParser } from '../commands/CommandParser.js';
 import { CommandRegistry } from '../commands/CommandRegistry.js';
 import { createHelp } from '../commands/session/help.js';
@@ -98,12 +99,28 @@ export class GameEngine implements IEngineAPI {
     );
   }
 
-  // The subdirectory is the engine's to name, not the creator's to configure:
-  // the loaders walk game/ by fixed names, so the only path a world declares is
-  // its own root. A missing rooms/ throws from the loader naming the path.
+  // The subdirectories are the engine's to name, not the creator's to
+  // configure: the loaders walk game/ by fixed names, so the only path a world
+  // declares is its own root. A missing rooms/ or commands/ throws from the
+  // loader that went looking, naming the path it looked in.
   async loadWorld(): Promise<void> {
     const roomsPath = join(this.gamePath, 'rooms');
     await this.world.loadRooms(roomsPath);
+
+    // Both directories read before anything is asked of what they hold, and
+    // that is the order on purpose. A load failure names a path or a file the
+    // creator can open; getStartRoom() is a question about the assembled world
+    // and can only be asked once it is assembled. Asking it between the two
+    // reads would tell a creator who has no commands/ directory at all that
+    // their rooms lack a start flag — the smaller mistake reported first, and
+    // the larger one still waiting after they fix it.
+    //
+    // A fresh loader per load rather than a field: it remembers which file
+    // claimed which word only for the length of this read, so a second
+    // loadWorld() starts from an empty record instead of colliding with itself.
+    const commandsPath = join(this.gamePath, 'commands');
+    const loader = new CommandLoader(this.commands);
+    await loader.loadCommands(commandsPath);
 
     // Asked once and the answer thrown away, for the throw: from here every
     // player:join needs a start room, and a throw inside a socket handler has
@@ -114,14 +131,21 @@ export class GameEngine implements IEngineAPI {
     // a player can be let into, and this is what /healthz answers with.
     this.worldLoaded = true;
 
-    // The count and the path are fields rather than prose, so a caller with an
+    // The counts and the path are fields rather than prose, so a caller with an
     // aggregator can read them. `world` is one of them for the same reason: as a
     // prefix on the message it is unfilterable, and formatted by the default
     // logger it would be information a replacement logger could never reach.
+    //
+    // Both counts, because the argument for reporting one is the argument for
+    // the other: a world loading the rooms it expects and half the commands is
+    // a world that will misbehave once somebody types the missing verb. `from`
+    // is the root now that two directories were read — the subdirectory names
+    // are the engine's own, so the root is the only path carrying information.
     this.logger.info('World loaded', {
       world: this.name,
-      rooms: this.world.getAllRooms().size,
-      from: roomsPath,
+      rooms: this.world.getRoomCount(),
+      commands: loader.getCommandCount(),
+      from: this.gamePath,
     });
   }
 
