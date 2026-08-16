@@ -31,6 +31,59 @@ export function offsetOf(direction: string): { x: number; y: number } | undefine
   return OFFSETS[direction.toLowerCase()];
 }
 
+// The first word of a line, when it is a step the map can follow. `go north`
+// and a bare `north` are the same move to a player, so both are read. Here and
+// not in App because it is the offsets table above that decides what counts as
+// a direction, and two lists of the eight would disagree the day a world adds
+// `up`.
+export function directionOf(input: string): string | undefined {
+  const words = input.trim().toLowerCase().split(/\s+/);
+  const candidate = words[0] === 'go' ? words[1] : words[0];
+  if (candidate === undefined || OFFSETS[candidate] === undefined) {
+    return undefined;
+  }
+  return candidate;
+}
+
+// Where a room goes on the map, as a pure function of what was already known.
+// Pulled out of the socket handler that calls it because it is the one piece of
+// this component's logic with branches worth being sure about, and a function
+// taking a Map and returning a Map can be checked without a browser.
+export function placeRoom(
+  known: ReadonlyMap<string, VisitedRoom>,
+  next: { id: string; name: string },
+  from: string | undefined,
+  direction: string | undefined,
+): ReadonlyMap<string, VisitedRoom> {
+  if (known.has(next.id)) {
+    // Kept where it was first seen. Re-placing it would let a room drift around
+    // the grid depending on which way it was walked into.
+    return known;
+  }
+
+  // The first room seen anchors the grid; there is nothing yet to be relative to.
+  if (known.size === 0) {
+    return new Map(known).set(next.id, { x: 0, y: 0, name: next.name });
+  }
+
+  const origin = from === undefined ? undefined : known.get(from);
+  const offset = direction === undefined ? undefined : offsetOf(direction);
+
+  if (origin === undefined || offset === undefined) {
+    // Arrived at without a step: the world moved the player. Every coordinate
+    // already held was relative to somewhere they are no longer connected to,
+    // so the map starts again here rather than drawing a neighbourhood that
+    // does not exist.
+    return new Map([[next.id, { x: 0, y: 0, name: next.name }]]);
+  }
+
+  return new Map(known).set(next.id, {
+    x: origin.x + offset.x,
+    y: origin.y + offset.y,
+    name: next.name,
+  });
+}
+
 function directionBetween(from: VisitedRoom, to: VisitedRoom): string | undefined {
   const dx = to.x - from.x;
   const dy = to.y - from.y;
