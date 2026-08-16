@@ -1,10 +1,253 @@
-function App() {
+import { useCallback, useEffect, useRef, useState } from 'react';
+
+import type {
+  ChatMessage,
+  GameOutput,
+  IPlayerPublic,
+  IRoomState,
+  JoinRejection,
+  PlayerNotification,
+  WelcomePayload,
+} from '@mudloom/shared';
+import { PROTOCOL_VERSION } from '@mudloom/shared';
+
+import { CharacterPanel } from './components/CharacterPanel.js';
+import { ChatLog, chatEntry, outputEntry } from './components/ChatLog.js';
+import type { LogEntry } from './components/ChatLog.js';
+import { CommandInput } from './components/CommandInput.js';
+import { GameLayout } from './components/GameLayout.js';
+import { Header } from './components/Header.js';
+import { describeRejection, LoginScreen } from './components/LoginScreen.js';
+import { directionOf, Minimap, placeRoom } from './components/Minimap.js';
+import type { VisitedRoom } from './components/Minimap.js';
+import { RoomPanel } from './components/RoomPanel.js';
+import { Sidebar } from './components/Sidebar.js';
+import { useSocket } from './hooks/useSocket.js';
+
+export default function App() {
+  const { socket, connected } = useSocket();
+
+  const [playerId, setPlayerId] = useState<string | undefined>(undefined);
+  const [room, setRoom] = useState<IRoomState | undefined>(undefined);
+  const [entries, setEntries] = useState<readonly LogEntry[]>([]);
+  const [visited, setVisited] = useState<ReadonlyMap<string, VisitedRoom>>(new Map());
+  const [rejection, setRejection] = useState<string | undefined>(undefined);
+
+  // What a reconnection needs to reclaim the player's own character. A ref and
+  // not state: it is read inside socket handlers to decide what to emit, and it
+  // never decides what renders.
+  const sessionRef = useRef<{ username: string; playerId: string } | undefined>(undefined);
+  // The name behind whichever join is in flight, so the welcome can be paired
+  // with it. Set immediately before every emit, manual or automatic.
+  const pendingNameRef = useRef<string | undefined>(undefined);
+  // The direction of the last step asked for, so the room that comes back can
+  // be placed on the map relative to the one just left. Cleared as it is used:
+  // a stale direction would place the next room in the wrong square.
+  const pendingDirectionRef = useRef<string | undefined>(undefined);
+  const currentRoomIdRef = useRef<string | undefined>(undefined);
+
+  const append = useCallback((entry: LogEntry): void => {
+    setEntries((previous) => [...previous, entry]);
+  }, []);
+
+  const sendCommand = useCallback(
+    (input: string): void => {
+      const direction = directionOf(input);
+      if (direction !== undefined) {
+        pendingDirectionRef.current = direction;
+      }
+      socket.emit('player:command', { input });
+    },
+    [socket],
+  );
+
+  const join = useCallback(
+    (username: string): void => {
+      setRejection(undefined);
+      pendingNameRef.current = username;
+      socket.emit('player:join', { username, protocol: PROTOCOL_VERSION });
+    },
+    [socket],
+  );
+
+  useEffect(() => {
+    // Where a room goes on the map. The placement itself is pure and lives in
+    // Minimap; this only supplies what it cannot know — which room was left and
+    // which way — and clears the pending step so a stale direction cannot place
+    // the room after next in the wrong square.
+    const remember = (next: IRoomState): void => {
+      const from = currentRoomIdRef.current;
+      const direction = pendingDirectionRef.current;
+      pendingDirectionRef.current = undefined;
+      currentRoomIdRef.current = next.id;
+      setVisited((previous) => placeRoom(previous, next, from, direction));
+    };
+
+    const handleWelcome = (payload: WelcomePayload): void => {
+      const name = pendingNameRef.current;
+      if (name !== undefined) {
+        sessionRef.current = { username: name, playerId: payload.playerId };
+      }
+
+      setRejection(undefined);
+      setPlayerId(payload.playerId);
+      setRoom(payload.room);
+      remember(payload.room);
+      append(outputEntry({ type: 'system', content: payload.message }));
+    };
+
+    const handleRejected = (data: JoinRejection): void => {
+      setRejection(describeRejection(data));
+    };
+
+    // socket.io fires this for the first connection and for every reconnection
+    // after it, and the two are told apart by whether a session exists. A phone
+    // moving from wifi to mobile data comes back before its old socket has
+    // timed out; without resending the name and the resumeId here the server
+    // would answer name-taken and lock the player out of their own character.
+    const handleConnect = (): void => {
+      const session = sessionRef.current;
+      if (session === undefined) {
+        return;
+      }
+      pendingNameRef.current = session.username;
+      socket.emit('player:join', {
+        username: session.username,
+        protocol: PROTOCOL_VERSION,
+        resumeId: session.playerId,
+      });
+    };
+
+    // Two very different endings arrive on one event, and telling them apart is
+    // the whole of it. 'io server disconnect' is the server having closed the
+    // socket on purpose — which is what `quit` and the Disconnect button do —
+    // and socket.io deliberately does not reconnect from it. Everything else is
+    // the network, and socket.io comes back on its own; bouncing the player to
+    // the login screen for a lost signal would throw away the session that
+    // handleConnect above exists to reclaim.
+    //
+    // 'io client disconnect' is deliberately not treated as an ending either:
+    // nothing in this app closes its own socket except useSocket tearing down
+    // on unmount, and under StrictMode that happens on a mount React then
+    // replays.
+    const handleDisconnect = (reason: string): void => {
+      if (reason !== 'io server disconnect') {
+        return;
+      }
+
+      // The session is over, so everything that described it goes. sessionRef
+      // above all: left behind, the reconnection below would quietly sign the
+      // player straight back in and the Disconnect button would do nothing.
+      sessionRef.current = undefined;
+      pendingNameRef.current = undefined;
+      pendingDirectionRef.current = undefined;
+      currentRoomIdRef.current = undefined;
+      setPlayerId(undefined);
+      setRoom(undefined);
+      setEntries([]);
+      setVisited(new Map());
+      setRejection(undefined);
+
+      // Reopened by hand, because socket.io will not: a server-ordered close is
+      // taken as final. Without this the login screen would come back with its
+      // button disabled and nothing to wait for.
+      socket.connect();
+    };
+
+    const handleOutput = (output: GameOutput): void => {
+      append(outputEntry(output));
+    };
+
+    const handleChat = (chat: ChatMessage): void => {
+      append(chatEntry(chat));
+    };
+
+    // room:update is authoritative: the list it carries replaces the one held
+    // rather than merging into it (§6.3).
+    const handleRoomUpdate = (next: IRoomState): void => {
+      setRoom(next);
+      remember(next);
+    };
+
+    // The other half of §6.3: everybody who did not move patches their own
+    // occupant list from a notification. No log line here — announcing arrivals
+    // in the log is Phase 7's, and inventing the sentence now would mean
+    // writing it twice.
+    const patchPlayers = (change: (players: IPlayerPublic[]) => IPlayerPublic[]) => {
+      setRoom((previous) =>
+        previous === undefined ? previous : { ...previous, players: change([...previous.players]) },
+      );
+    };
+
+    const handleJoined = (notification: PlayerNotification): void => {
+      patchPlayers((players) =>
+        players.some((player) => player.id === notification.player.id)
+          ? players
+          : [...players, notification.player],
+      );
+    };
+
+    const handleLeft = (notification: PlayerNotification): void => {
+      patchPlayers((players) => players.filter((player) => player.id !== notification.player.id));
+    };
+
+    socket.on('connect', handleConnect);
+    socket.on('disconnect', handleDisconnect);
+    socket.on('game:welcome', handleWelcome);
+    socket.on('game:rejected', handleRejected);
+    socket.on('game:output', handleOutput);
+    socket.on('room:chat', handleChat);
+    socket.on('room:update', handleRoomUpdate);
+    socket.on('room:playerJoined', handleJoined);
+    socket.on('room:playerLeft', handleLeft);
+
+    return () => {
+      socket.off('connect', handleConnect);
+      socket.off('disconnect', handleDisconnect);
+      socket.off('game:welcome', handleWelcome);
+      socket.off('game:rejected', handleRejected);
+      socket.off('game:output', handleOutput);
+      socket.off('room:chat', handleChat);
+      socket.off('room:update', handleRoomUpdate);
+      socket.off('room:playerJoined', handleJoined);
+      socket.off('room:playerLeft', handleLeft);
+    };
+  }, [socket, append]);
+
+  if (playerId === undefined || room === undefined) {
+    return <LoginScreen onSubmit={join} ready={connected} {...(rejection !== undefined ? { error: rejection } : {})} />;
+  }
+
+  // The welcome's room already lists the player who just joined — the server
+  // indexes and places them before it builds that state — so the fallback is
+  // here to satisfy the type rather than to cover a case that happens.
+  const me = room.players.find((player) => player.id === playerId) ?? {
+    id: playerId,
+    username: sessionRef.current?.username ?? 'You',
+  };
+
   return (
-    <div>
-      <h1>Mudloom</h1>
-      <p>The client is not wired to the server yet.</p>
-    </div>
+    <GameLayout
+      header={<Header onCommand={sendCommand} />}
+      left={
+        <>
+          <CharacterPanel player={me} />
+          <RoomPanel room={room} onCommand={sendCommand} />
+          <Minimap
+            visited={visited}
+            currentRoomId={room.id}
+            currentExits={room.exits}
+            onCommand={sendCommand}
+          />
+        </>
+      }
+      centre={
+        <>
+          <ChatLog entries={entries} roomName={room.name} />
+          <CommandInput onCommand={sendCommand} disabled={!connected} />
+        </>
+      }
+      right={<Sidebar room={room} onCommand={sendCommand} />}
+    />
   );
 }
-
-export default App;

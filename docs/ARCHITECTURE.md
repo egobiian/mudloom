@@ -1,6 +1,6 @@
 # Technical Analysis — Mudloom: MUD Engine/Toolkit (TypeScript)
 
-> **Last updated:** 2026-08-15
+> **Last updated:** 2026-08-16
 > **Status:** In development — this document describes the target architecture and deliberately runs ahead of what is built. To find out what actually exists, read the code.
 
 ## 1. Project Vision
@@ -251,7 +251,7 @@ mudloom/
 │           │   ├── LoginScreen.tsx
 │           │   ├── GameLayout.tsx
 │           │   ├── Header.tsx
-│           │   ├── StatsBar.tsx
+│           │   ├── CharacterPanel.tsx
 │           │   ├── RoomPanel.tsx
 │           │   ├── ChatLog.tsx
 │           │   ├── Minimap.tsx
@@ -309,6 +309,8 @@ mudloom/
     ├── store-contract.ts        # parameterised suite any store must pass (§9.9)
     └── items.test.ts
 ```
+
+**The client's appearance follows a design reference the creator maintains outside this repository, titled "Interfaz MUD en React".** Every colour token in `global.css`, both typefaces (IBM Plex Sans, IBM Plex Mono), the three-column layout, and the minimap's grid of glyphs come from it rather than from decisions made while writing the components. The layout is three columns — the character, room and minimap panels on the left, the chat log and the command line together in the centre, who else is present on the right — and the minimap renders visited rooms as a grid of cells rather than as a diagram with drawn connections between them. The reference itself is written in Spanish; the interface it describes stays English regardless (§13.2).
 
 ---
 
@@ -1376,7 +1378,7 @@ The criterion for creating a new agent is that a task repeats with the same inst
 | **2 — Core Room** | Room entity, WorldManager, world loading |
 | **3 — Multiplayer** | WebSocket, two players connected simultaneously |
 | **4 — Chat** | CommandParser, registry, loader; `help`/`who`/`quit` in the engine, `say`/`look`/`dance` authored in `game/` |
-| **5 — React UI** | Vite + React: header, stats bar, room panel, chat log, minimap, sidebar, command input |
+| **5 — React UI** | Vite + React: login screen, header, character panel, room panel, chat log, minimap, sidebar, command input |
 | **6 — Navigation** | Multiple rooms, `movePlayer` primitive, movement commands authored in `game/` |
 | **7 — Notifications** | Enter/leave broadcasts, onEnter/onLeave hooks |
 | **8 — NPCs and Enemies** | NPC, Enemy, `interact`, world-authored reactions |
