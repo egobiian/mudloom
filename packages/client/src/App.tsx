@@ -118,6 +118,42 @@ export default function App() {
       });
     };
 
+    // Two very different endings arrive on one event, and telling them apart is
+    // the whole of it. 'io server disconnect' is the server having closed the
+    // socket on purpose — which is what `quit` and the Disconnect button do —
+    // and socket.io deliberately does not reconnect from it. Everything else is
+    // the network, and socket.io comes back on its own; bouncing the player to
+    // the login screen for a lost signal would throw away the session that
+    // handleConnect above exists to reclaim.
+    //
+    // 'io client disconnect' is deliberately not treated as an ending either:
+    // nothing in this app closes its own socket except useSocket tearing down
+    // on unmount, and under StrictMode that happens on a mount React then
+    // replays.
+    const handleDisconnect = (reason: string): void => {
+      if (reason !== 'io server disconnect') {
+        return;
+      }
+
+      // The session is over, so everything that described it goes. sessionRef
+      // above all: left behind, the reconnection below would quietly sign the
+      // player straight back in and the Disconnect button would do nothing.
+      sessionRef.current = undefined;
+      pendingNameRef.current = undefined;
+      pendingDirectionRef.current = undefined;
+      currentRoomIdRef.current = undefined;
+      setPlayerId(undefined);
+      setRoom(undefined);
+      setEntries([]);
+      setVisited(new Map());
+      setRejection(undefined);
+
+      // Reopened by hand, because socket.io will not: a server-ordered close is
+      // taken as final. Without this the login screen would come back with its
+      // button disabled and nothing to wait for.
+      socket.connect();
+    };
+
     const handleOutput = (output: GameOutput): void => {
       append(outputEntry(output));
     };
@@ -156,6 +192,7 @@ export default function App() {
     };
 
     socket.on('connect', handleConnect);
+    socket.on('disconnect', handleDisconnect);
     socket.on('game:welcome', handleWelcome);
     socket.on('game:rejected', handleRejected);
     socket.on('game:output', handleOutput);
@@ -166,6 +203,7 @@ export default function App() {
 
     return () => {
       socket.off('connect', handleConnect);
+      socket.off('disconnect', handleDisconnect);
       socket.off('game:welcome', handleWelcome);
       socket.off('game:rejected', handleRejected);
       socket.off('game:output', handleOutput);
