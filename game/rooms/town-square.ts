@@ -1,8 +1,8 @@
 import type { IRoomDef } from '@mudloom/shared';
 
-// The room a new player wakes up in, and for now the whole of the world.
-// It declares only what it needs: no hooks, because nothing runs them yet, and
-// no exits, because there is nowhere to walk to until more rooms land.
+// The room a new player wakes up in, and the hub the rest of the world hangs
+// off: north to the tavern, east to the forest path. It declares only what it
+// needs, with no hooks, because nothing runs them yet.
 const townSquare: IRoomDef = {
   id: 'town-square',
   name: 'Town Square',
@@ -16,7 +16,7 @@ const townSquare: IRoomDef = {
     'stalls lean against the surrounding walls, their awnings still sagging ' +
     "with last night's rain. The square keeps the quiet of a place that is " +
     'usually busier than this.',
-  exits: {},
+  exits: { north: 'tavern', east: 'forest-path' },
 };
 
 export default townSquare;
