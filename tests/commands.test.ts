@@ -80,6 +80,11 @@ function createFakeEngine(overrides: Partial<IEngineAPI> = {}): FakeEngine {
     broadcastChat(roomId, chat) {
       broadcastChatCalls.push({ roomId, chat });
     },
+    // The same answer the three readers above give, and for the same reason:
+    // this fake has no world and nobody standing in one, so every player it is
+    // asked about is a player it does not have. A test that needs a move to
+    // succeed overrides it.
+    movePlayer: () => ({ status: 'no-player' }),
     getCommands: () => [],
     ...overrides,
   };

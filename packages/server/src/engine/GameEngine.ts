@@ -7,6 +7,8 @@ import type {
   IEngineAPI,
   IPlayerPublic,
   IRoomState,
+  MoveOptions,
+  MoveResult,
 } from '@mudloom/shared';
 
 import { CommandLoader } from '../commands/CommandLoader.js';
@@ -19,6 +21,7 @@ import type { ILogger } from '../logging/logger.js';
 import { consoleLogger } from '../logging/logger.js';
 import { ConnectionHandler } from '../net/ConnectionHandler.js';
 import { Server } from '../net/Server.js';
+import { resolveDirection } from '../world/directions.js';
 import { WorldManager } from '../world/WorldManager.js';
 
 const DEFAULT_PORT = 3000;
@@ -274,6 +277,149 @@ export class GameEngine implements IEngineAPI {
 
   broadcastChat(roomId: string, chat: ChatMessage): void {
     this.transport?.getIO().to(roomId).emit('room:chat', chat);
+  }
+
+  // The whole move, so that a command only asks for one and reacts to what came
+  // back. Everything below either touches a socket or edits a room's occupant
+  // list, and both are exactly what world-authored code is kept away from —
+  // nine direction commands re-deriving these steps is nine chances to get one
+  // of them wrong.
+  //
+  // Synchronous by contract, and it can be: every piece of state it changes is
+  // in memory, and the one call that is allowed to answer with a promise is
+  // contained below rather than awaited.
+  movePlayer(playerId: string, direction: string, options?: MoveOptions): MoveResult {
+    const connections = this.connections;
+
+    // A player who disconnected between typing a direction and this running,
+    // and a move attempted on an engine that is not started, are one answer:
+    // there is no socket to move and none to answer on. Returned rather than
+    // thrown, because the first of those is ordinary operation.
+    const player = connections?.getPlayer(playerId);
+    if (connections === undefined || player === undefined) {
+      return { status: 'no-player' };
+    }
+
+    const originId = player.currentRoomId;
+    const origin = originId === undefined ? undefined : this.world.getRoom(originId);
+    if (origin === undefined) {
+      // Tracked as connected and standing nowhere the world declares — either
+      // never placed, or placed in a room whose file has since been renamed.
+      // Logged here because the contract says the engine has already logged it
+      // and the caller only reports that something is broken: the creator needs
+      // the room id, and the player's screen is not where it belongs.
+      this.logger.error('Cannot move a player who is not in a room this world declares', {
+        player: player.username,
+        room: originId,
+      });
+      return { status: 'broken-world' };
+    }
+
+    const exit = resolveDirection(direction, origin.exits);
+    if (exit === undefined) {
+      // The room's actual exit names, which is the whole reason this is a union
+      // and not a nullable room: it is what lets a command tell the player
+      // where they can go rather than only that they cannot go there.
+      return { status: 'no-exit', exits: Object.keys(origin.exits) };
+    }
+
+    const targetId = origin.exits[exit];
+    const destination = targetId === undefined ? undefined : this.world.getRoom(targetId);
+    if (destination === undefined) {
+      // WorldManager checks at load that every exit names something, and
+      // deliberately not that the something exists — its own comment says that
+      // check "belongs with the code that walks an exit", and this is that
+      // code. All three of the room, the direction and the target are named,
+      // because the creator has to find one file out of a world.
+      //
+      // Not a throw: a dangling exit costs the player one failed step, never
+      // the process and everyone else connected to it. (targetId is undefined
+      // only to noUncheckedIndexedAccess — resolveDirection returned a key of
+      // this very map — and a missing target reads the same way to a creator.)
+      this.logger.error('An exit leads to a room this world does not declare', {
+        room: origin.id,
+        direction: exit,
+        target: targetId,
+      });
+      return { status: 'broken-world' };
+    }
+
+    // Phase 7 runs the origin's onLeave here, before anything below moves the
+    // player, so the hook still sees them standing in the room they are leaving
+    // (§8.1).
+
+    origin.removePlayer(player.id);
+    destination.addPlayer(player.id);
+    player.currentRoomId = destination.id;
+
+    // The broadcast groups follow the occupant lists, so from this line
+    // everything addressed to a room reaches the right set of people.
+    const socket = player.socket;
+    this.changeGroup(socket.leave(origin.id), player.username, origin.id);
+    this.changeGroup(socket.join(destination.id), player.username, destination.id);
+
+    // The two rooms are told, each about the room on the other side, so that
+    // every client but the mover's can patch the occupant list it already holds
+    // (§6.3). Names and not ids on both: these fields exist to be printed.
+    //
+    // socket.to() rather than io.to(), and on the arrival that is load-bearing:
+    // the socket joined the destination's group two lines above, so the
+    // non-excluding form would announce this player's arrival to this player.
+    // ConnectionHandler.leave uses io.to() for the opposite reason — there the
+    // socket is already out of every group, so there is nothing left to exclude.
+    // The mover's own view of all this is the room:update below, which carries
+    // the destination's whole state rather than a patch to it.
+    //
+    // Departure before arrival. They reach disjoint sets of sockets, so nothing
+    // depends on the order, but it is the order the two events happened in, and
+    // reversed they read in a log as a player arriving before they left.
+    const mover = player.toPublic();
+    socket.to(origin.id).emit('room:playerLeft', { player: mover, destination: destination.name });
+    socket.to(destination.id).emit('room:playerJoined', { player: mover, origin: origin.name });
+
+    // Through the connection handler, the only thing that can put usernames on
+    // the occupant ids a room holds: Room.toState() leaves the list empty on
+    // purpose. Built once and both emitted and returned, so what the command
+    // sees is the state the client was sent rather than a second reading of it.
+    const room = connections.stateOf(destination);
+    socket.emit('room:update', room);
+
+    if (options?.announce === true) {
+      // The name and not the description: room:update above has already handed
+      // the client the full state, so sending the prose too prints the room
+      // twice on any client that draws it. Left out, the move is silent, which
+      // is what a teleport or a trapdoor needs.
+      //
+      // On the same socket the state just went out on, so the client can never
+      // read the name before the room it names.
+      socket.emit('game:output', { type: 'narrative', content: destination.name });
+    }
+
+    // Phase 7 runs the destination's onEnter here, last of everything above:
+    // the player already belongs to exactly one room, and whatever the hook
+    // prints arrives behind the room it happens in (§8.1).
+
+    return { status: 'moved', room };
+  }
+
+  // socket.io types join and leave as `void | Promise<void>`: the default
+  // in-memory adapter changes membership before it returns, and a clustered one
+  // answers with a promise. movePlayer is synchronous by contract, so the
+  // promise is contained rather than awaited — and that is safe because nothing
+  // this engine does in the same call depends on group membership. The mover's
+  // own room:update and narrative go straight to their socket, which needs no
+  // group at all; every message that does address a group is sent later, by
+  // somebody else. What must not be left to chance is a rejection with nobody
+  // watching, which takes the process down with every player in it, so anything
+  // thenable gets a catch that logs and stops there.
+  private changeGroup(pending: void | Promise<void>, player: string, room: string): void {
+    void Promise.resolve(pending).catch((error: unknown) => {
+      this.logger.error('Could not move a player between room broadcast groups', {
+        player,
+        room,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    });
   }
 
   // The registry's own frozen list, rebuilt on registration rather than per

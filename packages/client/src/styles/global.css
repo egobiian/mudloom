@@ -483,6 +483,10 @@ input:focus-visible {
   margin-right: 6px;
 }
 
+.log-glyph {
+  margin-right: 6px;
+}
+
 /* One rule per OutputType, so a player scanning a busy log spots the moment
    something turned on them before reading a single word. */
 .log-line-narrative .log-text {
@@ -511,6 +515,20 @@ input:focus-visible {
 
 .log-line-chat .log-text {
   color: var(--out-chat);
+}
+
+/* Arrival and departure are the room reporting who came and went, not the
+   world speaking or the engine erroring, so neither reaches for an output
+   colour: both stay in the muted family already used for the log's own
+   chrome (timestamps, the room label). Arrival takes the brighter of the two
+   and departure the dimmer, so a step in and a step out read apart from each
+   other without either drawing the eye the way narrative or combat do. */
+.log-line-arrival .log-text {
+  color: var(--muted);
+}
+
+.log-line-departure .log-text {
+  color: var(--muted-dim);
 }
 
 /* ── Command bar ────────────────────────────────────── */

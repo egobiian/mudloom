@@ -2,6 +2,25 @@ import type { ICommandDef } from './commands.js';
 import type { IPlayerPublic, IRoomState } from './entities.js';
 import type { ChatMessage, GameOutput } from './events.js';
 
+// What became of an attempted move. Three failures, not one boolean or a
+// nullable room, because each needs a different answer: no-exit carries the
+// room's real exits, so a command can tell the player where they can go
+// instead of only that they can't; no-player means they disconnected before
+// the move ran; broken-world means the world contradicts itself.
+export type MoveResult =
+  | { status: 'moved'; room: IRoomState }
+  | { status: 'no-exit'; exits: string[] }
+  | { status: 'no-player' }
+  | { status: 'broken-world' };
+
+// How a move should be carried out, beyond the move itself. announce sends
+// the destination's name — not its description, which room:update has
+// already delivered in full — as narrative output to the mover alone.
+// Unset, the move is silent, which is what a teleport or a trapdoor needs.
+export interface MoveOptions {
+  announce?: boolean;
+}
+
 // IEngineAPI is a surface of capabilities, not one method per shipped
 // command. It grows one phase at a time as the engine gains more to offer
 // the world, and this is the phase that gives a world-authored command
@@ -24,6 +43,13 @@ export interface IEngineAPI {
   // Chat transport, not a clock: the caller builds the ChatMessage,
   // timestamp included, and owns when the message happened.
   broadcastChat(roomId: string, chat: ChatMessage): void;
+
+  // The whole move: validating the exit, updating both rooms' occupant
+  // lists, moving the socket between broadcast groups, and pushing the new
+  // room state to the mover. A command that performed one piece of this
+  // would have to touch the socket, and keeping the socket out of
+  // world-authored code is what this interface is for.
+  movePlayer(playerId: string, direction: string, options?: MoveOptions): MoveResult;
 
   // readonly so a command handed this API cannot register or remove
   // commands through it. The engine's own help reads the registry directly;

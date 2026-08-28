@@ -12,7 +12,7 @@ import type {
 import { PROTOCOL_VERSION } from '@mudloom/shared';
 
 import { CharacterPanel } from './components/CharacterPanel.js';
-import { ChatLog, chatEntry, outputEntry } from './components/ChatLog.js';
+import { ChatLog, arrivalEntry, chatEntry, departureEntry, outputEntry } from './components/ChatLog.js';
 import type { LogEntry } from './components/ChatLog.js';
 import { CommandInput } from './components/CommandInput.js';
 import { GameLayout } from './components/GameLayout.js';
@@ -45,6 +45,10 @@ export default function App() {
   // a stale direction would place the next room in the wrong square.
   const pendingDirectionRef = useRef<string | undefined>(undefined);
   const currentRoomIdRef = useRef<string | undefined>(undefined);
+  // The exits of the room the player is currently standing in, so sendCommand
+  // can read a direction the way the engine does — against those names first —
+  // without depending on room and being rebuilt on every arrival.
+  const currentExitsRef = useRef<readonly string[]>([]);
 
   const append = useCallback((entry: LogEntry): void => {
     setEntries((previous) => [...previous, entry]);
@@ -52,7 +56,7 @@ export default function App() {
 
   const sendCommand = useCallback(
     (input: string): void => {
-      const direction = directionOf(input);
+      const direction = directionOf(input, currentExitsRef.current);
       if (direction !== undefined) {
         pendingDirectionRef.current = direction;
       }
@@ -80,6 +84,7 @@ export default function App() {
       const direction = pendingDirectionRef.current;
       pendingDirectionRef.current = undefined;
       currentRoomIdRef.current = next.id;
+      currentExitsRef.current = next.exits;
       setVisited((previous) => placeRoom(previous, next, from, direction));
     };
 
@@ -142,6 +147,7 @@ export default function App() {
       pendingNameRef.current = undefined;
       pendingDirectionRef.current = undefined;
       currentRoomIdRef.current = undefined;
+      currentExitsRef.current = [];
       setPlayerId(undefined);
       setRoom(undefined);
       setEntries([]);
@@ -170,9 +176,9 @@ export default function App() {
     };
 
     // The other half of §6.3: everybody who did not move patches their own
-    // occupant list from a notification. No log line here — announcing arrivals
-    // in the log is Phase 7's, and inventing the sentence now would mean
-    // writing it twice.
+    // occupant list from a notification. The same notification also becomes a
+    // log line, built in ChatLog rather than here — turning it into a sentence
+    // is presentation, and this hook only routes events to state.
     const patchPlayers = (change: (players: IPlayerPublic[]) => IPlayerPublic[]) => {
       setRoom((previous) =>
         previous === undefined ? previous : { ...previous, players: change([...previous.players]) },
@@ -185,10 +191,12 @@ export default function App() {
           ? players
           : [...players, notification.player],
       );
+      append(arrivalEntry(notification));
     };
 
     const handleLeft = (notification: PlayerNotification): void => {
       patchPlayers((players) => players.filter((player) => player.id !== notification.player.id));
+      append(departureEntry(notification));
     };
 
     socket.on('connect', handleConnect);

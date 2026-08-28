@@ -22,6 +22,21 @@ const OFFSETS: Record<string, { x: number; y: number }> = {
   southwest: { x: -1, y: 1 },
 };
 
+// The abbreviations the engine also accepts, kept beside OFFSETS because the
+// two lists have to agree on the same eight directions: a client copy of this
+// table drifting from the server's would draw a neighbourhood that does not
+// exist.
+const ABBREVIATIONS: Record<string, string> = {
+  n: 'north',
+  s: 'south',
+  e: 'east',
+  w: 'west',
+  ne: 'northeast',
+  nw: 'northwest',
+  se: 'southeast',
+  sw: 'southwest',
+};
+
 // Exported because App does the walking: it is the only thing that sees both
 // the command that was sent and the room:update that came back, so it is the
 // only thing that can say a step happened. The arithmetic lives here beside the
@@ -36,13 +51,40 @@ export function offsetOf(direction: string): { x: number; y: number } | undefine
 // not in App because it is the offsets table above that decides what counts as
 // a direction, and two lists of the eight would disagree the day a world adds
 // `up`.
-export function directionOf(input: string): string | undefined {
+//
+// The current room's own exit names are checked before the abbreviations,
+// matching how the engine itself resolves a move: a world that names an exit
+// `n` keeps it rather than being redirected to `north`. That also means a
+// name that is not a compass point at all — `portal`, `up` — is returned as
+// honestly unmappable: offsetOf cannot place it, and placeRoom already knows
+// what to do with a step it cannot offset.
+export function directionOf(input: string, exits: readonly string[]): string | undefined {
   const words = input.trim().toLowerCase().split(/\s+/);
   const candidate = words[0] === 'go' ? words[1] : words[0];
-  if (candidate === undefined || OFFSETS[candidate] === undefined) {
+  if (candidate === undefined) {
     return undefined;
   }
-  return candidate;
+
+  const own = findExit(exits, candidate);
+  if (own !== undefined) {
+    return own;
+  }
+
+  const expanded = ABBREVIATIONS[candidate];
+  if (expanded === undefined) {
+    return undefined;
+  }
+
+  // The expansion is matched against the exit names too, rather than returned
+  // on its own. `n` in a room with no north exit is a move the engine refuses,
+  // so no room:update follows it — and a direction remembered for a step that
+  // never happened is one that would place whatever arrives next in the wrong
+  // square.
+  return findExit(exits, expanded);
+}
+
+function findExit(exits: readonly string[], folded: string): string | undefined {
+  return exits.find((exit) => exit.toLowerCase() === folded);
 }
 
 // Where a room goes on the map, as a pure function of what was already known.
