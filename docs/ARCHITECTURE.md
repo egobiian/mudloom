@@ -276,6 +276,7 @@ mudloom/
 │   │   ├── rusty-sword.ts
 │   │   └── fountain.ts           #   portable: false
 │   ├── behaviour/                # world source the loader never reads
+│   │   ├── movement.ts           #   refusal wording shared by the nine movement commands — see §6.4
 │   │   └── provoke.ts            #   game rules the world composes — see §6.5
 │   └── commands/                 # every word about the world itself
 │       ├── say.ts
@@ -659,7 +660,7 @@ A nullable would collapse two outcomes that are owed different answers: `unknown
 | Engine | `help`, `who`, `quit` | `packages/server/src/commands/session/` |
 | World | `look`, `say`, `go`, the eight compass directions, `interact`, `take`, `drop`, `inventory`, `dance` | `game/commands/` |
 
-Only `say`, `look` and `dance` are written today; the rest of the world row names the vocabulary this template is building toward, one phase at a time (§14).
+`say`, `look`, `dance`, `go` and the eight compass commands are written today; `interact`, `take`, `drop` and `inventory` are the rest of the world row, naming vocabulary this template is still building toward (§14).
 
 None of the three engine commands touches world state or assumes what kind of world this is. `look` presumes rooms read as prose, `go` presumes a compass, `take` presumes items — each is a design decision belonging to whoever designs the game.
 
@@ -669,7 +670,7 @@ None of the three engine commands touches world state or assumes what kind of wo
 
 **Registration and loading.** `loadWorld()` reads `game/commands/` through the same `content-files.ts` helper as every other `game/` subdirectory: dotfiles and `.d.ts` declarations are skipped, `.ts` and `.js` are accepted, and names come back sorted, so load order never depends on the filesystem. `game/rooms/` and `game/commands/` are the two directories whose absence is a startup failure — a world with no rooms cannot be entered, and a world whose only verbs are `help`, `who` and `quit` cannot be played. `game/npcs/`, `game/enemies/` and `game/items/` are optional.
 
-**Navigation and abbreviation.** `movePlayer` is the engine primitive; which words reach it is the world's business. The template ships `go <direction>` plus the eight compass points — `north`, `south`, `east`, `west` and the four diagonals `northeast`, `northwest`, `southeast` and `southwest` — as nine files. Each is the same three lines around one `movePlayer` call, and each declares its abbreviation: `n`, `s`, `e`, `w`, `ne`, `nw`, `se`, `sw`.
+**Navigation and abbreviation.** `movePlayer` is the engine primitive; which words reach it is the world's business. The template ships `go <direction>` plus the eight compass points — `north`, `south`, `east`, `west` and the four diagonals `northeast`, `northwest`, `southeast` and `southwest` — as nine files. Each is the same three lines around one `movePlayer` call, and each declares its abbreviation: `n`, `s`, `e`, `w`, `ne`, `nw`, `se`, `sw`. What a failed step tells the player is written once, in `game/behaviour/movement.ts`, and shared by all nine rather than copied into each — kept outside `game/commands/` because the loader requires every file there to default-export one `ICommandDef`.
 
 **Eight commands do not oblige a world to eight exits.** `IRoomDef.exits` is a map the room fills in, so a world laid out on four directions never names `northeast` and the command answers `no-exit` with the exits that room actually has — the same answer a player walking into a wall has always had. The diagonals cost such a world four files it never reaches; they save a world that wants them from discovering, one room at a time, that the template only ships half a compass. The client already draws all eight: `Minimap.tsx` walks every direction and every abbreviation into a coordinate, so a diagonal exit maps as a diagonal step with nothing further to add.
 
