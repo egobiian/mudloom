@@ -358,10 +358,24 @@ export class GameEngine implements IEngineAPI {
     this.changeGroup(socket.leave(origin.id), player.username, origin.id);
     this.changeGroup(socket.join(destination.id), player.username, destination.id);
 
-    // Phase 7 emits room:playerLeft to the origin and room:playerJoined to the
-    // destination here, each carrying the other room's name, and runs the
-    // destination's onEnter after the room:update below — so the hook fires on
-    // a player who already belongs to exactly one room (§8.1).
+    // The two rooms are told, each about the room on the other side, so that
+    // every client but the mover's can patch the occupant list it already holds
+    // (§6.3). Names and not ids on both: these fields exist to be printed.
+    //
+    // socket.to() rather than io.to(), and on the arrival that is load-bearing:
+    // the socket joined the destination's group two lines above, so the
+    // non-excluding form would announce this player's arrival to this player.
+    // ConnectionHandler.leave uses io.to() for the opposite reason — there the
+    // socket is already out of every group, so there is nothing left to exclude.
+    // The mover's own view of all this is the room:update below, which carries
+    // the destination's whole state rather than a patch to it.
+    //
+    // Departure before arrival. They reach disjoint sets of sockets, so nothing
+    // depends on the order, but it is the order the two events happened in, and
+    // reversed they read in a log as a player arriving before they left.
+    const mover = player.toPublic();
+    socket.to(origin.id).emit('room:playerLeft', { player: mover, destination: destination.name });
+    socket.to(destination.id).emit('room:playerJoined', { player: mover, origin: origin.name });
 
     // Through the connection handler, the only thing that can put usernames on
     // the occupant ids a room holds: Room.toState() leaves the list empty on
@@ -380,6 +394,10 @@ export class GameEngine implements IEngineAPI {
       // read the name before the room it names.
       socket.emit('game:output', { type: 'narrative', content: destination.name });
     }
+
+    // Phase 7 runs the destination's onEnter here, last of everything above:
+    // the player already belongs to exactly one room, and whatever the hook
+    // prints arrives behind the room it happens in (§8.1).
 
     return { status: 'moved', room };
   }
