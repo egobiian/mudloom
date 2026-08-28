@@ -12,7 +12,7 @@ import type {
 import { PROTOCOL_VERSION } from '@mudloom/shared';
 
 import { CharacterPanel } from './components/CharacterPanel.js';
-import { ChatLog, chatEntry, outputEntry } from './components/ChatLog.js';
+import { ChatLog, arrivalEntry, chatEntry, departureEntry, outputEntry } from './components/ChatLog.js';
 import type { LogEntry } from './components/ChatLog.js';
 import { CommandInput } from './components/CommandInput.js';
 import { GameLayout } from './components/GameLayout.js';
@@ -176,9 +176,9 @@ export default function App() {
     };
 
     // The other half of §6.3: everybody who did not move patches their own
-    // occupant list from a notification. No log line here — announcing arrivals
-    // in the log is Phase 7's, and inventing the sentence now would mean
-    // writing it twice.
+    // occupant list from a notification. The same notification also becomes a
+    // log line, built in ChatLog rather than here — turning it into a sentence
+    // is presentation, and this hook only routes events to state.
     const patchPlayers = (change: (players: IPlayerPublic[]) => IPlayerPublic[]) => {
       setRoom((previous) =>
         previous === undefined ? previous : { ...previous, players: change([...previous.players]) },
@@ -191,10 +191,12 @@ export default function App() {
           ? players
           : [...players, notification.player],
       );
+      append(arrivalEntry(notification));
     };
 
     const handleLeft = (notification: PlayerNotification): void => {
       patchPlayers((players) => players.filter((player) => player.id !== notification.player.id));
+      append(departureEntry(notification));
     };
 
     socket.on('connect', handleConnect);
