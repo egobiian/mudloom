@@ -194,6 +194,18 @@ export class GameEngine implements IEngineAPI {
       onCommand: (playerId, input) => {
         this.parser.execute(playerId, input, this);
       },
+      // The handler fires a hook at login and at disconnect, and holds two of
+      // the three arguments one takes: the player, and a logger that is this
+      // one. The third is an IEngineAPI, which is this engine — so it is
+      // supplied here rather than handed over, for the same reason as the
+      // parser above. Both still call Room's own method, so there is one route
+      // to the containment and movePlayer below takes it too (§8.1).
+      runEnterHook: (room, playerId) => {
+        room.runEnterHook(playerId, this, this.logger);
+      },
+      runLeaveHook: (room, playerId) => {
+        room.runLeaveHook(playerId, this, this.logger);
+      },
     });
 
     // Held before listen() rather than after, so a bind that fails leaves both
@@ -344,9 +356,12 @@ export class GameEngine implements IEngineAPI {
       return { status: 'broken-world' };
     }
 
-    // Phase 7 runs the origin's onLeave here, before anything below moves the
-    // player, so the hook still sees them standing in the room they are leaving
-    // (§8.1).
+    // Below every failure above and above every change below, which is both
+    // halves of when a farewell is owed: the move is certain from here, so a
+    // no-exit or a dangling exit never says goodbye for a player who did not
+    // go, and nothing has moved yet, so the hook still finds them in the
+    // origin's occupant list and in its broadcast group (§8.1).
+    origin.runLeaveHook(player.id, this, this.logger);
 
     origin.removePlayer(player.id);
     destination.addPlayer(player.id);
@@ -395,9 +410,12 @@ export class GameEngine implements IEngineAPI {
       socket.emit('game:output', { type: 'narrative', content: destination.name });
     }
 
-    // Phase 7 runs the destination's onEnter here, last of everything above:
-    // the player already belongs to exactly one room, and whatever the hook
-    // prints arrives behind the room it happens in (§8.1).
+    // Last of everything above, the announce included, so the hook looks at a
+    // player who belongs to exactly one room and speaks behind the name of the
+    // room they are in (§8.1). That order is what MoveOptions.announce is on
+    // the engine for: a command narrating after movePlayer returned would be
+    // narrating after this line, and no command could put itself in front of it.
+    destination.runEnterHook(player.id, this, this.logger);
 
     return { status: 'moved', room };
   }
