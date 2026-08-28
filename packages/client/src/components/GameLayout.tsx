@@ -1,9 +1,9 @@
 import type { ReactNode } from 'react';
 
 // Takes the four regions as props rather than composing them itself: what
-// renders inside each column is Task 5.6's decision, not this component's,
-// and a layout that imports its own children could never be looked at, or
-// tested, on its own.
+// renders inside each column is App's decision, not this component's, and a
+// layout that imports its own children could never be looked at, or tested,
+// on its own.
 export interface GameLayoutProps {
   header: ReactNode;
   left: ReactNode;
@@ -20,8 +20,8 @@ export interface GameLayoutProps {
 //
 // The class names below are the only thing this component owns; every rule
 // that makes them look like the design — including the centre column's
-// `overflow: hidden` and `min-height: 0`, both load-bearing for the log that
-// lands in Task 5.4 — belongs to the stylesheet Task 5.7 writes.
+// `overflow: hidden` and `min-height: 0`, both load-bearing for the chat log
+// the centre column holds — belongs to the stylesheet.
 export function GameLayout({ header, left, centre, right }: GameLayoutProps) {
   return (
     <div className="game-layout">
