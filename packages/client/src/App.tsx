@@ -45,6 +45,10 @@ export default function App() {
   // a stale direction would place the next room in the wrong square.
   const pendingDirectionRef = useRef<string | undefined>(undefined);
   const currentRoomIdRef = useRef<string | undefined>(undefined);
+  // The exits of the room the player is currently standing in, so sendCommand
+  // can read a direction the way the engine does — against those names first —
+  // without depending on room and being rebuilt on every arrival.
+  const currentExitsRef = useRef<readonly string[]>([]);
 
   const append = useCallback((entry: LogEntry): void => {
     setEntries((previous) => [...previous, entry]);
@@ -52,7 +56,7 @@ export default function App() {
 
   const sendCommand = useCallback(
     (input: string): void => {
-      const direction = directionOf(input);
+      const direction = directionOf(input, currentExitsRef.current);
       if (direction !== undefined) {
         pendingDirectionRef.current = direction;
       }
@@ -80,6 +84,7 @@ export default function App() {
       const direction = pendingDirectionRef.current;
       pendingDirectionRef.current = undefined;
       currentRoomIdRef.current = next.id;
+      currentExitsRef.current = next.exits;
       setVisited((previous) => placeRoom(previous, next, from, direction));
     };
 
@@ -142,6 +147,7 @@ export default function App() {
       pendingNameRef.current = undefined;
       pendingDirectionRef.current = undefined;
       currentRoomIdRef.current = undefined;
+      currentExitsRef.current = [];
       setPlayerId(undefined);
       setRoom(undefined);
       setEntries([]);
