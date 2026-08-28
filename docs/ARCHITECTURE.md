@@ -1380,7 +1380,7 @@ The criterion for creating a new agent is that a task repeats with the same inst
 | **3 — Multiplayer** | WebSocket, two players connected simultaneously |
 | **4 — Chat** | CommandParser, registry, loader; `help`/`who`/`quit` in the engine, `say`/`look`/`dance` authored in `game/` |
 | **5 — React UI** | Vite + React: login screen, header, character panel, room panel, chat log, minimap, sidebar, command input |
-| **6 — Navigation** | Multiple rooms, `movePlayer` primitive, movement commands authored in `game/` |
-| **7 — Notifications** | Enter/leave broadcasts, onEnter/onLeave hooks |
+| **6 — Navigation** | Multiple rooms, `movePlayer` primitive, movement commands authored in `game/`, enter/leave broadcasts on every move |
+| **7 — Lifecycle hooks** | onEnter/onLeave on rooms, behind one shared containment |
 | **8 — NPCs and Enemies** | NPC, Enemy, `interact`, world-authored reactions |
 | **9 — Persistence and Items** | SQLite store, stored players resuming where they left, item prototypes and instances, `take`/`drop`/`inventory`, inventory panel |
