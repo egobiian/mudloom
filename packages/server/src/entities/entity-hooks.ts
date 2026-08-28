@@ -1,13 +1,13 @@
-import type { ICommandDef, IEngineAPI } from '@mudloom/shared';
+import type { ICommandDef, IEngineAPI, IRoomDef } from '@mudloom/shared';
 
 import type { ILogger } from '../logging/logger.js';
 
-// The one place that runs code the world creator wrote: runCommand here for
-// every verb a world ships, and from Phase 7 runHook beside it for the three
-// lifecycle hooks. They share a file because a call site able to reach authored
-// code without the containment will eventually be written — one function to go
-// through is what stops the next one from rolling its own try/catch and
-// forgetting the half of the problem this one already learned.
+// The one place that runs code the world creator wrote: runCommand for every
+// verb a world ships, and runHook for the lifecycle hooks its entities declare.
+// They share a file because a call site able to reach authored code without the
+// containment will eventually be written — one function to go through is what
+// stops the next one from rolling its own try/catch and forgetting the half of
+// the problem this one already learned.
 
 // Named fields and not positional arguments: playerId and input are both
 // strings the player produced, and swapped they would log the wrong line and
@@ -72,9 +72,83 @@ export function runCommand(options: RunCommandOptions): void {
   }
 }
 
-// Any thenable, not `instanceof Promise`: a command reaching for a library that
-// hands back its own promise-like would fail the instanceof and go uncontained,
-// which is the single outcome this exists to prevent.
+// The shape every lifecycle hook shares, derived from the contract instead of
+// written out a second time: IRoomDef.onEnter, IRoomDef.onLeave and
+// INPCDef.onInteract are one signature today, and a copy declared here would go
+// on compiling for exactly as long as it took the contract to move off it.
+export type EntityHook = NonNullable<IRoomDef['onEnter']>;
+
+// Named fields for the reason above, with more of them at stake: hookName,
+// entity, entityId and playerId are four strings in a row, any two of them swap
+// without the compiler noticing, and a report naming the wrong room or the
+// wrong property is worse than none — it reads as certain, and it sends the
+// creator to a file that is fine.
+export interface RunHookOptions {
+  hook: EntityHook;
+  // The property as written in the definition — 'onEnter'. Passed rather than
+  // read off the function, which carries whatever name it was declared under:
+  // an arrow assigned to the property has the property's, and one handed back
+  // by a factory in game/behaviour/ has the factory's, or none.
+  hookName: string;
+  // Identity in two fields rather than one composed `Room 'dark-cave'` string,
+  // and the entity label is the half that composes (§8.1): NPC and Enemy pass
+  // their own, and Enemy passing 'Enemy' is what blames a failure on the enemy
+  // instead of on the NPC class it extends. Apart rather than joined because a
+  // structured logger can filter on entity=Room and cannot on prose.
+  entity: string;
+  entityId: string;
+  playerId: string;
+  engine: IEngineAPI;
+  logger: ILogger;
+}
+
+export function runHook(options: RunHookOptions): void {
+  const { hook, hookName, entity, entityId, playerId, engine, logger } = options;
+
+  // Logged, and nothing else — the one place this parts company with a failed
+  // command. A command is an answer somebody is waiting on; a hook is not. The
+  // player walked into a room, which is not a request, so there is nothing they
+  // are owed an error about, and an error anyway would report the creator's
+  // mistake as though it were theirs.
+  const fail = (error: unknown): void => {
+    logger.error('Hook failed', {
+      // Between them these name a file and a property in it: entity=Room
+      // id=dark-cave hook=onEnter is something a creator can act on, and "a
+      // hook failed" is something they can only go looking for.
+      entity,
+      id: entityId,
+      hook: hookName,
+      player: playerId,
+      error: messageOf(error),
+    });
+  };
+
+  let result: unknown;
+
+  try {
+    result = hook(playerId, engine);
+  } catch (error) {
+    // Whatever the hook belonged to — a move, a login, a disconnect — carries
+    // on from here exactly as if it had returned normally (§8.1). A room that
+    // greets badly is still a room a player can be standing in.
+    fail(error);
+    return;
+  }
+
+  // The same bivariant void as execute above, and the same consequence: an
+  // async hook, or one that merely forgot an await, typechecks against a
+  // signature promising void and hands back a promise regardless. One unhandled
+  // rejection terminates the process, long after and far from the entity that
+  // caused it, which is precisely the failure nobody would trace back to a
+  // property in a room file.
+  if (isThenable(result)) {
+    void Promise.resolve(result).catch(fail);
+  }
+}
+
+// Any thenable, not `instanceof Promise`: a command or a hook reaching for a
+// library that hands back its own promise-like would fail the instanceof and go
+// uncontained, which is the single outcome this exists to prevent.
 function isThenable(value: unknown): value is PromiseLike<unknown> {
   return (
     typeof value === 'object' &&
