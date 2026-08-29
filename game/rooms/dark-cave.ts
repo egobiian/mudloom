@@ -1,5 +1,7 @@
 import type { IRoomDef } from '@mudloom/shared';
 
+import { completesPeriod, TICK_PULSES } from '../behaviour/rhythm.ts';
+
 // The far end of the world as it stands: one exit, back down the slope the
 // way it was entered.
 const darkCave: IRoomDef = {
@@ -13,8 +15,8 @@ const darkCave: IRoomDef = {
     'each one counted back by the echo. The floor slopes down and away, past ' +
     'anything the light reaches.',
   exits: { southwest: 'forest-path' },
-  // The only hook in this world, and it deliberately says none of what detail
-  // says. detail is the cave standing there, as true of it empty as occupied,
+  // The arrival hook, and it deliberately says none of what detail says.
+  // detail is the cave standing there, as true of it empty as occupied,
   // and any player can ask for it again with `look`. This is the few seconds
   // of walking in: eyes that have not adjusted, and ground read by foot
   // before it is read by sight. A description could not hold that — it
@@ -36,6 +38,32 @@ const darkCave: IRoomDef = {
         'the cave is only cold on your face and grit turning under your ' +
         'boots. Then the shape of it settles around you, closer than you had ' +
         'guessed.',
+    });
+  },
+
+  // The cave beats with the rest of the world, on the tick game/behaviour/
+  // declares rather than on a number invented here: a second room wanting to
+  // keep time with this one only has to count the same period.
+  //
+  // Every pulse would be four lines a second scrolling past a player who is
+  // standing still, which is how a room stops being a place and becomes a feed.
+  // One line every tick is the opposite reading — long enough that a player who
+  // waits is rewarded rather than buried, and the sentence lands as something
+  // the cave did while they were there.
+  onPulse(pulse, engine) {
+    if (!completesPeriod(pulse, TICK_PULSES)) {
+      return;
+    }
+
+    // broadcastToRoom and not sendTo: the water falls whether or not there is
+    // anybody to hear it, and this is the room speaking rather than an answer
+    // owed to one player. An empty cave broadcasts to nobody, which costs
+    // nothing and is exactly right.
+    engine.broadcastToRoom('dark-cave', {
+      type: 'narrative',
+      content:
+        'Somewhere past the light a drop lets go, strikes water, and comes ' +
+        'back to you a moment later, thinner.',
     });
   },
 };
