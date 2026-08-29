@@ -377,10 +377,10 @@ export default {
 };
 `;
 
-const TICKING_ROOM_SOURCE = `
+const BEATING_ROOM_SOURCE = `
 export default {
-  id: 'ticking-room',
-  name: 'Ticking Room',
+  id: 'beating-room',
+  name: 'Beating Room',
   exits: {},
   onPulse(pulse, engine) {},
 };
@@ -391,17 +391,17 @@ describe('a room with no onPulse hook', () => {
     const dir = await mkdtemp(join(tmpdir(), 'mudloom-pulse-worldmanager-'));
     try {
       await writeFile(join(dir, 'quiet-room.ts'), QUIET_ROOM_SOURCE, 'utf8');
-      await writeFile(join(dir, 'ticking-room.ts'), TICKING_ROOM_SOURCE, 'utf8');
+      await writeFile(join(dir, 'beating-room.ts'), BEATING_ROOM_SOURCE, 'utf8');
 
       const world = new WorldManager();
       await world.loadRooms(dir);
 
       expect(world.getRoom('quiet-room')?.hasPulseHook()).toBe(false);
-      expect(world.getRoom('ticking-room')?.hasPulseHook()).toBe(true);
+      expect(world.getRoom('beating-room')?.hasPulseHook()).toBe(true);
       // The world's own answer to "which rooms pulse", read the way the
       // engine's loop reads it — a list, not a re-derived guess — so the
       // quiet room's absence is checked exactly where the loop would look.
-      expect(world.getPulsingRooms().map((room) => room.id)).toEqual(['ticking-room']);
+      expect(world.getPulsingRooms().map((room) => room.id)).toEqual(['beating-room']);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
@@ -640,7 +640,7 @@ describe("a room's onPulse hook", () => {
     expect(reportsA.every((report) => report.playersHere === 0)).toBe(true);
   });
 
-  it('shares one pulse count across every room declaring the hook, tick for tick', async () => {
+  it('shares one pulse count across every room declaring the hook, pulse for pulse', async () => {
     await waitUntil(
       () => reportsA.length >= 5 && reportsB.length >= 5,
       'at least five pulses reported by both reporter-a and reporter-b',
@@ -667,7 +667,7 @@ describe("a room's onPulse hook", () => {
     expect(failure?.data?.hook).toBe('onPulse');
 
     // reporter-b loads after thrower and runs after it in the loop's own
-    // order on every tick, so it kept reporting while the throws piled up —
+    // order on every pulse, so it kept reporting while the throws piled up —
     // waited for separately, rather than read back immediately, because its
     // report has to cross the socket to this test, a delay the synchronous
     // log line above never has even though both happen on the same pulse.
