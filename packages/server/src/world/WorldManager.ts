@@ -18,6 +18,14 @@ export class WorldManager {
   // files rather than only the one that arrived second, which on its own tells
   // the creator nothing about where the other half of the mistake lives.
   private readonly sources = new Map<string, string>();
+  // The rooms that declared an onPulse, in the order they loaded. Held apart
+  // rather than found again on every beat: the engine pulses several times a
+  // second, and walking the whole world each time to pick out the two rooms
+  // that do something is work that grows with the world and produces nothing.
+  // An array and not a Set because what the engine wants is to walk it in a
+  // fixed order — content-files sorts the filenames, so the order rooms load in
+  // is the order they pulse in, and it does not depend on the filesystem.
+  private readonly pulsing: Room[] = [];
   private startRoom: { room: Room; file: string } | undefined = undefined;
   // Read back only into an error message: getStartRoom fails after loading, and
   // by then "which directory did you read?" is the creator's first question.
@@ -68,7 +76,20 @@ export class WorldManager {
 
       this.rooms.set(room.id, room);
       this.sources.set(room.id, file);
+      if (room.hasPulseHook()) {
+        this.pulsing.push(room);
+      }
     }
+  }
+
+  // The rooms with something to do on a pulse, for the engine's loop. The array
+  // itself is handed out rather than copied: it is read on every beat and never
+  // written after loading, and a fresh copy several times a second would be
+  // garbage produced for an answer that cannot have changed. Readonly is what
+  // says so; unlike getAllRooms(), nothing here is worth defending with a copy,
+  // because an emptied list costs a world its rhythm rather than its rooms.
+  getPulsingRooms(): readonly Room[] {
+    return this.pulsing;
   }
 
   getRoom(id: string): Room | undefined {

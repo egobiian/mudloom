@@ -7,11 +7,26 @@ import type { ChatMessage, GameOutput } from './events.js';
 // room's real exits, so a command can tell the player where they can go
 // instead of only that they can't; no-player means they disconnected before
 // the move ran; broken-world means the world contradicts itself.
+//
+// scheduled is a fourth answer, and a different kind: not a failure but a
+// deferral, seen only by a hook, because only a hook runs inside a move
+// already in progress. A hook that moves the player is a feature — a
+// trapdoor, a current, a guard throwing somebody out — so calling
+// movePlayer from inside one does not nest a second move inside the first;
+// it is carried out on the next pulse instead, and the answer is "not
+// yet", not "no". A command never receives scheduled, since a command is
+// never itself running inside a move — which is why the exhaustive switch
+// a world command writes has to handle a case it can never see, and
+// should say so rather than look like an oversight. scheduled carries
+// nothing, because nothing has moved yet: there is no room to report, and
+// pretending otherwise is exactly what let a moved result go stale before
+// the caller read it.
 export type MoveResult =
   | { status: 'moved'; room: IRoomState }
   | { status: 'no-exit'; exits: string[] }
   | { status: 'no-player' }
-  | { status: 'broken-world' };
+  | { status: 'broken-world' }
+  | { status: 'scheduled' };
 
 // How a move should be carried out, beyond the move itself. announce sends
 // the destination's name — not its description, which room:update has

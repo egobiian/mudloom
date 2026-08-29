@@ -1,0 +1,765 @@
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+
+import type { GameOutput, WelcomePayload } from '@mudloom/shared';
+import { PROTOCOL_VERSION } from '@mudloom/shared';
+import { io as ioClient } from 'socket.io-client';
+import type { Socket } from 'socket.io-client';
+
+// Not exported from @mudloom/server's public entry point on purpose, the same
+// reasoning every other suite in this repository gives for its own imports:
+// straight from source by relative .ts path, so this file never depends on
+// packages/server having been built.
+import { GameEngine } from '../packages/server/src/engine/GameEngine.ts';
+import type { ILogger } from '../packages/server/src/logging/logger.ts';
+import { WorldManager } from '../packages/server/src/world/WorldManager.ts';
+
+// This file owns the engine's heartbeat: pulseMs, the loop start() runs and
+// stop() tears down, getPulseCount(), and what a room's onPulse hook is and
+// is not handed. What a move does, and who a room tells about it, are
+// tests/navigation.test.ts's and tests/notifications.test.ts's own subjects —
+// this file's fixture rooms never declare an exit that leads anywhere, on
+// purpose, so a move is never once the thing under test here.
+
+const silentLogger: ILogger = {
+  debug: () => {},
+  info: () => {},
+  warn: () => {},
+  error: () => {},
+};
+
+// Duplicated rather than imported, the same reasoning tests/notifications.test.ts
+// gives for its own copy: each suite in this repository builds its own
+// doubles, and this file's log-content cases only ever need the one level.
+interface LogCall {
+  message: string;
+  data: Record<string, unknown> | undefined;
+}
+
+interface RecordingLogger extends ILogger {
+  readonly errorCalls: LogCall[];
+}
+
+function createRecordingLogger(): RecordingLogger {
+  const errorCalls: LogCall[] = [];
+
+  return {
+    debug: () => {},
+    info: () => {},
+    warn: () => {},
+    errorCalls,
+    error: (message, data) => errorCalls.push({ message, data }),
+  };
+}
+
+type TestSocket = Socket;
+
+// Connects and resolves once socket.io has confirmed the connection, the same
+// reasoning and the same shape as tests/navigation.test.ts's own helper.
+function openClientOn(port: number, clients: TestSocket[]): Promise<TestSocket> {
+  return new Promise((resolve, reject) => {
+    const socket: TestSocket = ioClient(`http://localhost:${port}`, {
+      reconnection: false,
+      transports: ['websocket'],
+    });
+    clients.push(socket);
+    socket.once('connect', () => resolve(socket));
+    socket.once('connect_error', (error: Error) => reject(error));
+  });
+}
+
+function joinAndAwaitWelcome(socket: TestSocket, username: string): Promise<WelcomePayload> {
+  return new Promise((resolve) => {
+    socket.once('game:welcome', (payload: WelcomePayload) => resolve(payload));
+    socket.emit('player:join', { username, protocol: PROTOCOL_VERSION });
+  });
+}
+
+// How often a wait below re-reads the condition it is waiting on, and the
+// point past which it decides a condition will never come true rather than
+// that it merely hasn't yet — the same two numbers and the same reasoning
+// tests/notifications.test.ts gives for its own waitUntil: small against the
+// short pulse rates this file configures its fixture engines with, and
+// comfortably under Vitest's own per-test timeout.
+const POLL_INTERVAL_MS = 2;
+const WAIT_TIMEOUT_MS = 3_000;
+
+// Waits on state an engine or a recording logger itself reports, never on a
+// duration guessed in advance. Resolves the instant predicate() is true;
+// rejects, naming what it was waiting for, if it never is within
+// WAIT_TIMEOUT_MS.
+function waitUntil(predicate: () => boolean, description: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const startedAt = Date.now();
+
+    const poll = (): void => {
+      if (predicate()) {
+        resolve();
+        return;
+      }
+      if (Date.now() - startedAt > WAIT_TIMEOUT_MS) {
+        reject(new Error(`Timed out waiting for: ${description}`));
+        return;
+      }
+      setTimeout(poll, POLL_INTERVAL_MS);
+    };
+
+    poll();
+  });
+}
+
+// The same wait, specialised to the one condition most of this file is
+// really waiting on, and returning how long it took: a claim about a rate is
+// only checkable against the real time an observable count took to arrive,
+// never against a duration this file chose in advance.
+function waitForPulseCount(engine: GameEngine, target: number, description: string): Promise<number> {
+  const startedAt = Date.now();
+  return waitUntil(() => engine.getPulseCount() >= target, description).then(() => Date.now() - startedAt);
+}
+
+// The one in-process signal a timer GameEngine.stop() failed to clear would
+// actually leave behind: Node counts a live setInterval as an active
+// 'Timeout' resource, and clearInterval removes it from that count the
+// instant it runs — synchronously, with nothing to await — which is what
+// makes a before/after reading of this exact figure a structural proof that
+// nothing remains able to call the pulse body again, rather than a guess
+// dressed up as one bought by sleeping and hoping nothing happened meanwhile.
+function countActiveTimeouts(): number {
+  return process.getActiveResourcesInfo().filter((resource) => resource === 'Timeout').length;
+}
+
+// The ceiling a Node timer's delay holds — a signed 32-bit integer of
+// milliseconds — restated here rather than imported: GameEngine.ts's own
+// MAX_PULSE_MS is not exported, on purpose, since nothing outside that module
+// needs the exact figure to use the engine. This suite needs it once, to
+// prove the one number the engine actually enforces is this one and not some
+// other, so it is written out with the same reasoning GameEngine.ts gives for
+// picking it in the first place.
+const NODE_TIMER_MS_CEILING = 2_147_483_647;
+
+// A minimal, single-room world with no onPulse anywhere in it — what every
+// test about the loop's own mechanics needs and nothing about a room's own
+// hook should. A fresh temporary directory each call, since several describe
+// blocks below each want their own copy to remove independently rather than
+// sharing one whose lifetime would have to span all of them.
+const MINIMAL_START_ROOM_SOURCE = `
+export default {
+  id: 'start-room',
+  name: 'Start Room',
+  start: true,
+  exits: {},
+};
+`;
+
+async function makeMinimalWorldDir(): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), 'mudloom-pulse-'));
+  await mkdir(join(dir, 'rooms'));
+  // Empty rather than absent, the same reasoning tests/navigation.test.ts
+  // gives for its own broken-world fixture: CommandLoader only fails on a
+  // missing directory, and nothing in this file ever types a command.
+  await mkdir(join(dir, 'commands'));
+  await writeFile(join(dir, 'rooms', 'start-room.ts'), MINIMAL_START_ROOM_SOURCE, 'utf8');
+  return dir;
+}
+
+// Builds an engine the same way every test below wants one: port 0, this
+// file's own silent-by-default logger, and pulseMs only when a test actually
+// wants one other than the built-in default. A conditional spread would read
+// the same but violate exactOptionalPropertyTypes the instant a caller wanted
+// the default — GameEngineConfig.pulseMs rejects an explicit undefined where
+// leaving the key out entirely is what asking for the default means.
+function makeEngine(name: string, gamePath: string, logger: ILogger, pulseMs?: number): GameEngine {
+  if (pulseMs === undefined) {
+    return new GameEngine({ name, port: 0, gamePath, logger });
+  }
+  return new GameEngine({ name, port: 0, gamePath, logger, pulseMs });
+}
+
+function constructWithPulseMs(pulseMs: number): () => GameEngine {
+  return () => makeEngine('Pulse Validation', '/unused/pulse-validation-gamepath', silentLogger, pulseMs);
+}
+
+// A rate resolvePulseMs refuses is refused with a message naming the value a
+// creator wrote and the range that would have been accepted — checked here
+// rather than only that it throws, because "it threw" and "it threw
+// something a creator can act on" are different claims.
+function expectRefusedPulseMs(pulseMs: number): void {
+  let caught: unknown;
+  try {
+    constructWithPulseMs(pulseMs)();
+  } catch (error) {
+    caught = error;
+  }
+
+  expect(caught).toBeInstanceOf(Error);
+  const message = caught instanceof Error ? caught.message : '';
+  expect(message).toContain(`pulseMs of ${pulseMs}`);
+  expect(message).toContain('is not a rate it can beat at');
+  expect(message).toContain(`between 1 and ${NODE_TIMER_MS_CEILING}`);
+}
+
+describe('resolving pulseMs at construction', () => {
+  // No loadWorld() and no start() anywhere below: resolvePulseMs runs
+  // synchronously in the constructor, before either would do anything, so a
+  // bad rate is refused before a single file is read or a port is touched.
+
+  it('refuses zero', () => {
+    expectRefusedPulseMs(0);
+  });
+
+  it('refuses a negative rate', () => {
+    expectRefusedPulseMs(-5);
+  });
+
+  it('refuses NaN', () => {
+    expectRefusedPulseMs(NaN);
+  });
+
+  it('refuses Infinity', () => {
+    expectRefusedPulseMs(Infinity);
+  });
+
+  it("refuses a rate past the ceiling Node's own timers hold", () => {
+    expectRefusedPulseMs(NODE_TIMER_MS_CEILING + 1);
+  });
+
+  it('accepts the smallest positive rate, one millisecond', () => {
+    expect(constructWithPulseMs(1)).not.toThrow();
+  });
+
+  it("accepts the largest rate Node's own timers hold", () => {
+    expect(constructWithPulseMs(NODE_TIMER_MS_CEILING)).not.toThrow();
+  });
+});
+
+describe("the pulse loop's lifecycle", () => {
+  let dir: string;
+
+  beforeAll(async () => {
+    dir = await makeMinimalWorldDir();
+  });
+
+  afterAll(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  it('advances its pulse count while it is running', async () => {
+    const engine = makeEngine('Beats While Running', dir, silentLogger, 20);
+    await engine.loadWorld();
+    await engine.start();
+    try {
+      await waitForPulseCount(engine, 1, "the engine's first pulse");
+      expect(engine.getPulseCount()).toBeGreaterThanOrEqual(1);
+    } finally {
+      await engine.stop();
+    }
+  });
+
+  it('advances its pulse count by exactly one pulse per beat, never by two', async () => {
+    const pulseMs = 30;
+    const engine = makeEngine('One At A Time', dir, silentLogger, pulseMs);
+    await engine.loadWorld();
+    await engine.start();
+    try {
+      const elapsedMs = await waitForPulseCount(engine, 6, "the engine's pulse count reaching six");
+      // Six pulses at pulseMs apart take at least five full intervals. A
+      // loop duplicated onto itself — two intervals both firing at this
+      // rate — would reach the same count in about half that real time; a
+      // rate silently falling back to some other one would take
+      // conspicuously longer. The window below absorbs ordinary scheduling
+      // jitter and excludes both wrong answers.
+      expect(elapsedMs).toBeGreaterThanOrEqual(5 * pulseMs - 15);
+      expect(elapsedMs).toBeLessThan(6 * pulseMs * 5);
+    } finally {
+      await engine.stop();
+    }
+  });
+
+  it('refuses a second start() on an engine already running, rather than layering a second loop onto it', async () => {
+    const pulseMs = 30;
+    const engine = makeEngine('No Second Loop', dir, silentLogger, pulseMs);
+    await engine.loadWorld();
+    await engine.start();
+    try {
+      await expect(engine.start()).rejects.toThrow(/already started/);
+      // The refusal alone proves no second transport was bound; this proves
+      // the loop it would have brought with it was not either, the same way
+      // and for the same reason as the case above.
+      const elapsedMs = await waitForPulseCount(engine, 6, 'the pulse count reaching six after the refused restart');
+      expect(elapsedMs).toBeGreaterThanOrEqual(5 * pulseMs - 15);
+      expect(elapsedMs).toBeLessThan(6 * pulseMs * 5);
+    } finally {
+      await engine.stop();
+    }
+  });
+
+  it('freezes its pulse count the instant it is stopped, with no timer left registered to move it', async () => {
+    const before = countActiveTimeouts();
+    const engine = makeEngine('Freezes On Stop', dir, silentLogger, 20);
+    await engine.loadWorld();
+    await engine.start();
+    await waitForPulseCount(engine, 2, "the engine's second pulse");
+    // The running engine really does hold one live timer — otherwise the
+    // count below would be meaningless.
+    expect(countActiveTimeouts()).toBe(before + 1);
+
+    await engine.stop();
+    const stoppedAt = engine.getPulseCount();
+
+    expect(countActiveTimeouts()).toBe(before);
+    // Nothing remains that could ever call the pulse body again, so this
+    // reading is the count for the rest of this engine's life, not merely
+    // the count observed at this instant — a structural fact rather than one
+    // this test would have to wait to become confident of.
+    expect(engine.getPulseCount()).toBe(stoppedAt);
+  });
+});
+
+describe('the pulse rate', () => {
+  let dir: string;
+
+  beforeAll(async () => {
+    dir = await makeMinimalWorldDir();
+  });
+
+  afterAll(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  it('beats at the rate pulseMs configures, distinctly faster than a slower configured rate', async () => {
+    const fast = makeEngine('Fast Rate', dir, silentLogger, 15);
+    const slow = makeEngine('Slow Rate', dir, silentLogger, 90);
+    await Promise.all([fast.loadWorld(), slow.loadWorld()]);
+    await Promise.all([fast.start(), slow.start()]);
+    try {
+      await waitForPulseCount(fast, 10, "the fast engine's tenth pulse");
+      // Read at the same instant: at six times the fast engine's rate, the
+      // slow one cannot have beaten more than about a sixth as often in the
+      // same stretch of real time, whatever that stretch turned out to be.
+      // A relative bound rather than an absolute one, so ordinary scheduling
+      // jitter — which stretches both engines' real time equally, since
+      // both are read at once — never has to be guessed at in advance.
+      const fastCount = fast.getPulseCount();
+      const slowCount = slow.getPulseCount();
+      expect(slowCount).toBeLessThanOrEqual(fastCount / 2);
+    } finally {
+      await Promise.all([fast.stop(), slow.stop()]);
+    }
+  });
+
+  it('still beats when pulseMs is left out of the configuration entirely', async () => {
+    const engine = makeEngine('Default Rate', dir, silentLogger);
+    await engine.loadWorld();
+    await engine.start();
+    try {
+      await waitForPulseCount(engine, 1, "the default-rate engine's first pulse");
+      expect(engine.getPulseCount()).toBeGreaterThanOrEqual(1);
+    } finally {
+      await engine.stop();
+    }
+  });
+});
+
+// A world of this suite's own, written straight to a temporary directory
+// outside the repository — the same reasoning every fixture-owning suite in
+// this repository gives for its own. Room-level unit tests on the shipped
+// world would leave nothing to check: game/rooms/*.ts declares no onPulse
+// hook today, and if it ever does, that hook belongs to a rule the world
+// defines for itself rather than to the engine's own contract.
+const QUIET_ROOM_SOURCE = `
+export default {
+  id: 'quiet-room',
+  name: 'Quiet Room',
+  exits: {},
+};
+`;
+
+const BEATING_ROOM_SOURCE = `
+export default {
+  id: 'beating-room',
+  name: 'Beating Room',
+  exits: {},
+  onPulse(pulse, engine) {},
+};
+`;
+
+describe('a room with no onPulse hook', () => {
+  it('is structurally excluded from the rooms the engine pulses, not merely a hook that happens never to fire', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'mudloom-pulse-worldmanager-'));
+    try {
+      await writeFile(join(dir, 'quiet-room.ts'), QUIET_ROOM_SOURCE, 'utf8');
+      await writeFile(join(dir, 'beating-room.ts'), BEATING_ROOM_SOURCE, 'utf8');
+
+      const world = new WorldManager();
+      await world.loadRooms(dir);
+
+      expect(world.getRoom('quiet-room')?.hasPulseHook()).toBe(false);
+      expect(world.getRoom('beating-room')?.hasPulseHook()).toBe(true);
+      // The world's own answer to "which rooms pulse", read the way the
+      // engine's loop reads it — a list, not a re-derived guess — so the
+      // quiet room's absence is checked exactly where the loop would look.
+      expect(world.getPulsingRooms().map((room) => room.id)).toEqual(['beating-room']);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+// What a report broadcast to the witness below actually carries: JSON,
+// because the alternative — a hand-built string like other fixtures in this
+// repository use — cannot carry a room's own name safely, and this file's
+// case for a usable engine reads one back.
+interface ReportA {
+  report: 'A';
+  pulse: number;
+  playersHere: number;
+  moveStatus: string;
+  hubName: string | undefined;
+}
+
+interface ReportB {
+  report: 'B';
+  pulse: number;
+}
+
+function parseReportA(parsed: object, content: string): ReportA {
+  if (!('pulse' in parsed) || typeof parsed.pulse !== 'number') {
+    throw new Error(`Expected a report-A payload with a numeric pulse, got: ${content}`);
+  }
+  if (!('playersHere' in parsed) || typeof parsed.playersHere !== 'number') {
+    throw new Error(`Expected a report-A payload with a numeric playersHere, got: ${content}`);
+  }
+  if (!('moveStatus' in parsed) || typeof parsed.moveStatus !== 'string') {
+    throw new Error(`Expected a report-A payload with a moveStatus, got: ${content}`);
+  }
+  const hubName = 'hubName' in parsed && typeof parsed.hubName === 'string' ? parsed.hubName : undefined;
+
+  return {
+    report: 'A',
+    pulse: parsed.pulse,
+    playersHere: parsed.playersHere,
+    moveStatus: parsed.moveStatus,
+    hubName,
+  };
+}
+
+function parseReportB(parsed: object, content: string): ReportB {
+  if (!('pulse' in parsed) || typeof parsed.pulse !== 'number') {
+    throw new Error(`Expected a report-B payload with a numeric pulse, got: ${content}`);
+  }
+  return { report: 'B', pulse: parsed.pulse };
+}
+
+// undefined for anything that is not one of this file's own reports —
+// socket.io delivers every 'game:output' this engine ever sends to the
+// witness below on the one room it stands in, and this is the filter that
+// keeps a test reading only the reports it asked a fixture room to send.
+function tryParseReport(content: string): ReportA | ReportB | undefined {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(content);
+  } catch {
+    return undefined;
+  }
+
+  if (typeof parsed !== 'object' || parsed === null || !('report' in parsed)) {
+    return undefined;
+  }
+  if (parsed.report === 'A') {
+    return parseReportA(parsed, content);
+  }
+  if (parsed.report === 'B') {
+    return parseReportB(parsed, content);
+  }
+  return undefined;
+}
+
+// The room a witness player stands in for the whole of the describe block
+// below, and the only one among this fixture's rooms that is ever entered —
+// every pulsing room stays empty for its entire life, which is the point.
+const HUB_SOURCE = `
+export default {
+  id: 'hub',
+  name: 'Pulse Hub',
+  start: true,
+  exits: {},
+};
+`;
+
+// Reports the pulse number it was handed, that its own room is empty, and
+// that the engine it was handed can actually be used — not merely named —
+// by asking it something with a real answer: whether reporter-a's own room
+// holds anyone, the hub's real display name, and what movePlayer says about
+// a call made from inside a hook. That last one comes back 'scheduled' and
+// not 'no-player': isHookRunning() is true for the whole body of an onPulse
+// exactly as it is for an onEnter, so a move ordered from either is deferred
+// the same way — proof this engine's hook-context detection reaches an
+// onPulse and not only the two hooks it was designed for first.
+const REPORTER_A_SOURCE = `
+export default {
+  id: 'reporter-a',
+  name: 'Reporter A',
+  exits: {},
+  onPulse(pulse, engine) {
+    const self = engine.getRoom('reporter-a');
+    const hub = engine.getRoom('hub');
+    const moveResult = engine.movePlayer('nobody-is-standing-here', 'north');
+    engine.broadcastToRoom('hub', {
+      type: 'info',
+      content: JSON.stringify({
+        report: 'A',
+        pulse: pulse,
+        playersHere: self === undefined ? -1 : self.players.length,
+        hubName: hub === undefined ? null : hub.name,
+        moveStatus: moveResult.status,
+      }),
+    });
+  },
+};
+`;
+
+// Fails synchronously on every single pulse, for the whole life of the
+// engine below — not once, the way a thrown onEnter is exercised elsewhere
+// in this repository, but continuously, since nothing gates an onPulse.
+const THROWER_SOURCE = `
+export default {
+  id: 'thrower',
+  name: 'Thrower',
+  exits: {},
+  onPulse() {
+    throw new Error('deliberate synchronous failure from thrower onPulse');
+  },
+};
+`;
+
+// The asynchronous half of the same idea: rejects on every pulse, for the
+// whole life of the engine, so containment is proven under sustained
+// pressure rather than for one occurrence a test happened to catch.
+const REJECTER_SOURCE = `
+export default {
+  id: 'rejecter',
+  name: 'Rejecter',
+  exits: {},
+  async onPulse() {
+    throw new Error('deliberate asynchronous rejection from rejecter onPulse');
+  },
+};
+`;
+
+// Loads after both failing rooms — content-files sorts by filename, and this
+// file is named to land after 2-thrower.ts and 3-rejecter.ts in the loop's
+// own iteration order — so a report from this room on a given pulse is
+// itself the proof that the two failures ahead of it on that same pulse cost
+// only themselves.
+const REPORTER_B_SOURCE = `
+export default {
+  id: 'reporter-b',
+  name: 'Reporter B',
+  exits: {},
+  onPulse(pulse, engine) {
+    engine.broadcastToRoom('hub', {
+      type: 'info',
+      content: JSON.stringify({ report: 'B', pulse: pulse }),
+    });
+  },
+};
+`;
+
+describe("a room's onPulse hook", () => {
+  let engine: GameEngine;
+  let dir: string;
+  let logger: RecordingLogger;
+  const clients: TestSocket[] = [];
+  const reportsA: ReportA[] = [];
+  const reportsB: ReportB[] = [];
+
+  beforeAll(async () => {
+    dir = await mkdtemp(join(tmpdir(), 'mudloom-pulse-hooks-'));
+    await mkdir(join(dir, 'rooms'));
+    await mkdir(join(dir, 'commands'));
+    await writeFile(join(dir, 'rooms', 'hub.ts'), HUB_SOURCE, 'utf8');
+    // Filenames chosen for the sort order the comment above
+    // REPORTER_B_SOURCE explains: reporter-a, then the two failures, then
+    // reporter-b, on every single pulse.
+    await writeFile(join(dir, 'rooms', '1-reporter-a.ts'), REPORTER_A_SOURCE, 'utf8');
+    await writeFile(join(dir, 'rooms', '2-thrower.ts'), THROWER_SOURCE, 'utf8');
+    await writeFile(join(dir, 'rooms', '3-rejecter.ts'), REJECTER_SOURCE, 'utf8');
+    await writeFile(join(dir, 'rooms', '4-reporter-b.ts'), REPORTER_B_SOURCE, 'utf8');
+
+    // Recording rather than silent: several tests below read the entity,
+    // the id and the hook name a pulse failure was logged with, and the one
+    // way to check a creator would be sent to the right file is to read
+    // exactly what they would be shown.
+    logger = createRecordingLogger();
+    engine = makeEngine('Pulse Hooks World', dir, logger, 15);
+    await engine.loadWorld();
+    await engine.start();
+
+    const witness = await openClientOn(engine.getPort(), clients);
+    await joinAndAwaitWelcome(witness, 'PulseWitness');
+    witness.on('game:output', (output: GameOutput) => {
+      const report = tryParseReport(output.content);
+      if (report === undefined) {
+        return;
+      }
+      if (report.report === 'A') {
+        reportsA.push(report);
+      } else {
+        reportsB.push(report);
+      }
+    });
+  });
+
+  afterAll(async () => {
+    for (const client of clients) {
+      client.close();
+    }
+    await engine.stop();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  it('runs with the room empty and hands the hook a usable engine and the pulse number', async () => {
+    await waitUntil(() => reportsA.length > 0, 'at least one report from reporter-a');
+
+    const first = reportsA[0];
+    if (first === undefined) {
+      throw new Error('unreachable: the wait above only resolves once reportsA is non-empty');
+    }
+
+    expect(Number.isInteger(first.pulse)).toBe(true);
+    expect(first.pulse).toBeGreaterThan(0);
+    expect(first.hubName).toBe('Pulse Hub');
+    expect(first.moveStatus).toBe('scheduled');
+
+    // Not only the first: reporter-a's own room is never entered for the
+    // whole life of this engine, so it is empty on every pulse, not merely
+    // on the one this test happened to read first.
+    expect(reportsA.every((report) => report.playersHere === 0)).toBe(true);
+  });
+
+  it('shares one pulse count across every room declaring the hook, pulse for pulse', async () => {
+    await waitUntil(
+      () => reportsA.length >= 5 && reportsB.length >= 5,
+      'at least five pulses reported by both reporter-a and reporter-b',
+    );
+
+    const pairs = Math.min(reportsA.length, reportsB.length);
+    for (let i = 0; i < pairs; i += 1) {
+      expect(reportsB[i]?.pulse).toBe(reportsA[i]?.pulse);
+    }
+  });
+
+  it('contains a synchronous throw, logs it naming the room and the hook, and keeps running the room after it on the same pulse', async () => {
+    const failuresBefore = logger.errorCalls.filter((call) => call.data?.id === 'thrower').length;
+    const reportsBBefore = reportsB.length;
+
+    await waitUntil(
+      () => logger.errorCalls.filter((call) => call.data?.id === 'thrower').length >= failuresBefore + 3,
+      'three more thrower failures to be logged',
+    );
+
+    const failure = logger.errorCalls.find((call) => call.data?.id === 'thrower');
+    expect(failure?.message).toBe('Hook failed');
+    expect(failure?.data?.entity).toBe('Room');
+    expect(failure?.data?.hook).toBe('onPulse');
+
+    // reporter-b loads after thrower and runs after it in the loop's own
+    // order on every pulse, so it kept reporting while the throws piled up —
+    // waited for separately, rather than read back immediately, because its
+    // report has to cross the socket to this test, a delay the synchronous
+    // log line above never has even though both happen on the same pulse.
+    await waitUntil(
+      () => reportsB.length >= reportsBBefore + 3,
+      'reporter-b to report at least three more times after the thrower failures',
+    );
+    expect(reportsB.length).toBeGreaterThanOrEqual(reportsBBefore + 3);
+  });
+
+  it('contains an async rejection the same way, and the rejection is actually awaited rather than outrun', async () => {
+    const failuresBefore = logger.errorCalls.filter((call) => call.data?.id === 'rejecter').length;
+
+    // Armed before waiting for the next occurrence: an unhandled rejection
+    // surfaces on a later turn of the microtask queue than the throw that
+    // caused it, so a check made only after the fact could pass while the
+    // process was already scheduled to crash on a turn this test never gave
+    // it a chance to reach.
+    let unhandled: unknown;
+    const onUnhandledRejection = (reason: unknown): void => {
+      unhandled = reason;
+    };
+    process.once('unhandledRejection', onUnhandledRejection);
+
+    await waitUntil(
+      () => logger.errorCalls.filter((call) => call.data?.id === 'rejecter').length > failuresBefore,
+      'a new rejecter failure to be logged',
+    );
+
+    // runHook attaches .catch() synchronously, but the rejection it handles
+    // is only delivered on a later turn of the microtask queue — this is the
+    // turn the containment has to have run by, and the turn an unhandled
+    // rejection would fire on if nothing had caught it.
+    await new Promise((resolve) => setImmediate(resolve));
+
+    process.off('unhandledRejection', onUnhandledRejection);
+
+    expect(unhandled).toBeUndefined();
+
+    const failure = logger.errorCalls.find((call) => call.data?.id === 'rejecter');
+    expect(failure?.message).toBe('Hook failed');
+    expect(failure?.data?.entity).toBe('Room');
+    expect(failure?.data?.hook).toBe('onPulse');
+  });
+
+  it('logs a pulse failure with no player field at all, because a pulse never had one to name', () => {
+    const failure = logger.errorCalls.find(
+      (call) => call.data?.id === 'thrower' || call.data?.id === 'rejecter',
+    );
+    expect(failure).toBeDefined();
+    expect(failure?.data !== undefined && 'player' in failure.data).toBe(false);
+  });
+});
+
+describe('an engine that has been stopped', () => {
+  // The failure this test exists to catch is not a red assertion but
+  // `npm test` never returning, so what it asserts is the one thing that
+  // would cause that: a live handle counted by the event loop.
+  // process.getActiveResourcesInfo() is the best signal reachable from
+  // inside this process, and it is honest about what it does and does not
+  // prove. It proves that stopping this engine — through two full
+  // start/stop cycles, so a leak that only a second start() would reveal
+  // gets the chance to — leaves the count of live 'Timeout' handles exactly
+  // where it found it. It cannot speak for the whole process a real
+  // `npm test` run shares with every other suite file and with Vitest's own
+  // machinery, only for what this one engine adds and takes away. The
+  // authoritative version of this check — spawn a bare Node process that
+  // does nothing but construct, start and stop one GameEngine, and assert
+  // from outside it that the process exits on its own within a timeout,
+  // without calling process.exit() — needs the engine running from compiled
+  // output: raw Node does not resolve this repository's `.js`-suffixed
+  // relative imports back to the `.ts` files tests/ runs against without a
+  // build, and depending on packages/server/dist is exactly what this
+  // suite's own conventions exist to avoid. That check belongs next to the
+  // build pipeline, as a post-build smoke test, rather than inside tests/.
+  it('leaves nothing registered that could call its pulse body again, cycle after cycle', async () => {
+    const dir = await makeMinimalWorldDir();
+    try {
+      const baseline = countActiveTimeouts();
+      const engine = makeEngine('Nothing Left Open', dir, silentLogger, 10);
+      await engine.loadWorld();
+
+      for (let cycle = 0; cycle < 2; cycle += 1) {
+        await engine.start();
+        await waitForPulseCount(engine, 1, `cycle ${cycle}'s first pulse`);
+        expect(countActiveTimeouts()).toBe(baseline + 1);
+
+        await engine.stop();
+        expect(countActiveTimeouts()).toBe(baseline);
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});

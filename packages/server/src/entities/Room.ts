@@ -33,6 +33,12 @@ export class Room {
   // methods below exist to apply (§8.1).
   private readonly onEnter?: EntityHook;
   private readonly onLeave?: EntityHook;
+  // Not an EntityHook: that type exists because onEnter, onLeave and the
+  // onInteract to come share one signature, and this one deliberately does not
+  // — it is handed a pulse number where they are handed a player. Read off the
+  // contract all the same, so the day the signature moves this stops compiling
+  // instead of quietly disagreeing with it.
+  private readonly onPulse?: NonNullable<IRoomDef['onPulse']>;
 
   constructor(def: IRoomDef) {
     this.id = def.id;
@@ -59,6 +65,16 @@ export class Room {
     if (def.onLeave !== undefined) {
       this.onLeave = def.onLeave;
     }
+    if (def.onPulse !== undefined) {
+      this.onPulse = def.onPulse;
+    }
+  }
+
+  // Whether this room has anything to do on a pulse. Asked once, when the world
+  // loads, so the engine can hold the handful of rooms that answer yes instead
+  // of walking every room in the world on every beat to find them.
+  hasPulseHook(): boolean {
+    return this.onPulse !== undefined;
   }
 
   addPlayer(playerId: string): void {
@@ -100,7 +116,12 @@ export class Room {
   // order they read as the hook's own signature with the containment's one
   // requirement behind it.
   runEnterHook(playerId: string, engine: IEngineAPI, logger: ILogger): void {
-    if (this.onEnter === undefined) {
+    // Copied to a local before the guard, and that is not style: the containment
+    // is handed a closure, and TypeScript does not carry a narrowing of
+    // `this.onEnter` into one. A local it can narrow is what keeps this free of
+    // the non-null assertion the alternative would need.
+    const onEnter = this.onEnter;
+    if (onEnter === undefined) {
       return;
     }
 
@@ -108,12 +129,11 @@ export class Room {
     // takes, and a room reaching for the engine class would point the entity
     // layer's dependency back at the thing that builds it.
     runHook({
-      hook: this.onEnter,
+      invoke: () => onEnter(playerId, engine),
       hookName: 'onEnter',
       entity: 'Room',
       entityId: this.id,
       playerId,
-      engine,
       logger,
     });
   }
@@ -123,17 +143,38 @@ export class Room {
   // the wrong one, and the two differ in when they are called, which is a fact
   // about the mover's position that only the caller knows (§8.1).
   runLeaveHook(playerId: string, engine: IEngineAPI, logger: ILogger): void {
-    if (this.onLeave === undefined) {
+    const onLeave = this.onLeave;
+    if (onLeave === undefined) {
       return;
     }
 
     runHook({
-      hook: this.onLeave,
+      invoke: () => onLeave(playerId, engine),
       hookName: 'onLeave',
       entity: 'Room',
       entityId: this.id,
       playerId,
-      engine,
+      logger,
+    });
+  }
+
+  // The third, and the one that is about the room rather than about anybody in
+  // it: no playerId goes in, and none comes out in a failure report, because
+  // there was never a player to name. The pulse number is passed straight
+  // through — what a world counts its own rhythms against is the engine's
+  // count, not one the room keeps for itself, or two rooms sharing a rhythm
+  // would drift apart and stop sharing it.
+  runPulseHook(pulse: number, engine: IEngineAPI, logger: ILogger): void {
+    const onPulse = this.onPulse;
+    if (onPulse === undefined) {
+      return;
+    }
+
+    runHook({
+      invoke: () => onPulse(pulse, engine),
+      hookName: 'onPulse',
+      entity: 'Room',
+      entityId: this.id,
       logger,
     });
   }

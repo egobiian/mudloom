@@ -23,6 +23,24 @@ export interface IRoomDef extends IEntityBase {
   exits: Record<string, string>;
   onEnter?: (playerId: string, engine: IEngineAPI) => void;
   onLeave?: (playerId: string, engine: IEngineAPI) => void;
+  // onEnter and onLeave are about a person; onPulse is not, and the missing
+  // playerId is that fact written into the signature. A room pulses whether
+  // or not anyone is inside it — a fire burns down in an empty room.
+  //
+  // The pulse number is the fact that defines this invocation, the way
+  // playerId defines an onEnter, and it is passed rather than read back from
+  // the engine so a world can synchronise itself: if every room counted its
+  // own pulses their rhythms would drift apart, and the tavern's would land
+  // on a different pulse from the cave's. Shared, `pulse % 240 === 0` is true
+  // everywhere at once, with the engine holding no opinion about what 240
+  // means. A world after several rhythms — combat rounds, regeneration,
+  // weather — counts them all off this one number, which is why the engine
+  // ships a pulse and no second clock.
+  //
+  // The engine comes last, as in onEnter(playerId, engine) and the planned
+  // onInteract(playerId, engine): the subject of the invocation first, the
+  // engine behind it. Here the subject is the pulse number.
+  onPulse?: (pulse: number, engine: IEngineAPI) => void;
   // No occupant list: what is in a room is declared by the thing that is in it.
 }
 

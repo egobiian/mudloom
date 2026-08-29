@@ -63,6 +63,22 @@ export function reportMove(
           'world, not a mistake of yours.',
       });
       return;
+
+    case 'scheduled':
+      // Silence, and the case exists for a caller that is not one of the nine.
+      // A command can never be handed this: scheduled is the answer to a move
+      // asked for from inside a hook, and a command is never itself running
+      // inside a move. The switch covers it because MoveResult is what this
+      // file reads, and this is the world's one place for reading one — a
+      // trapdoor's onEnter that reports through here is a hook, and a hook is
+      // exactly who gets this answer. Written out rather than left to a
+      // default, so it reads as a case that was thought about instead of one
+      // that was missed.
+      //
+      // Nothing to say in any event. The step has not happened yet; it happens
+      // on the next pulse, and if it was asked to announce itself it does so
+      // then, with the room it actually arrived in.
+      return;
   }
 }
 
