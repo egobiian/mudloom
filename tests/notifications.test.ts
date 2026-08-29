@@ -126,6 +126,9 @@ export default {
     toThrow: 'throw-room',
     toReject: 'reject-room',
     toGhost: 'ghost-room',
+    toTrap: 'trap-room',
+    toChainA: 'chain-a',
+    toBounceA: 'bounce-a',
   },
   onLeave(playerId, engine) {
     const hub = engine.getRoom('hub');
@@ -170,7 +173,9 @@ const THROW_ROOM_SOURCE = `
 export default {
   id: 'throw-room',
   name: 'Throw Room',
-  exits: {},
+  exits: {
+    toHub: 'hub',
+  },
   onEnter() {
     throw new Error('deliberate synchronous failure from throw-room onEnter');
   },
@@ -184,6 +189,105 @@ export default {
   exits: {},
   async onEnter() {
     throw new Error('deliberate asynchronous rejection from reject-room onEnter');
+  },
+};
+`;
+
+// The remaining six rooms below exist for MAX_MOVE_DEPTH alone: a hook that
+// moves the player is a supported feature (a trapdoor, a current), and these
+// are that feature exercised three ways — one hop, a chain of hops, and two
+// rooms that never stop handing the player back — so the bound on depth has
+// something to bound without a single test standing in for all three shapes.
+
+// One hop: onEnter moves the player again itself, straight through to
+// trap-end, which declares no hook of its own and is where the chain ends.
+const TRAP_ROOM_SOURCE = `
+export default {
+  id: 'trap-room',
+  name: 'Trap Room',
+  exits: {
+    toTrapEnd: 'trap-end',
+  },
+  onEnter(playerId, engine) {
+    engine.movePlayer(playerId, 'toTrapEnd');
+  },
+};
+`;
+
+const TRAP_END_ROOM_SOURCE = `
+export default {
+  id: 'trap-end',
+  name: 'Trap End',
+  exits: {},
+};
+`;
+
+// A chain of three: each of the first two hands the player straight to the
+// next, and the third declares no hook, which is what makes it the end of the
+// line rather than another link.
+const CHAIN_A_ROOM_SOURCE = `
+export default {
+  id: 'chain-a',
+  name: 'Chain A',
+  exits: {
+    toChainB: 'chain-b',
+  },
+  onEnter(playerId, engine) {
+    engine.movePlayer(playerId, 'toChainB');
+  },
+};
+`;
+
+const CHAIN_B_ROOM_SOURCE = `
+export default {
+  id: 'chain-b',
+  name: 'Chain B',
+  exits: {
+    toChainC: 'chain-c',
+  },
+  onEnter(playerId, engine) {
+    engine.movePlayer(playerId, 'toChainC');
+  },
+};
+`;
+
+const CHAIN_C_ROOM_SOURCE = `
+export default {
+  id: 'chain-c',
+  name: 'Chain C',
+  exits: {},
+};
+`;
+
+// Two rooms that hand the player straight back to each other — the case
+// MAX_MOVE_DEPTH exists for. Each also keeps a toHub exit of its own,
+// untouched by either onEnter, so a test can walk the same player out again
+// once the bounce has run its course, whichever of the two they were left
+// standing in.
+const BOUNCE_A_ROOM_SOURCE = `
+export default {
+  id: 'bounce-a',
+  name: 'Bounce A',
+  exits: {
+    toBounceB: 'bounce-b',
+    toHub: 'hub',
+  },
+  onEnter(playerId, engine) {
+    engine.movePlayer(playerId, 'toBounceB');
+  },
+};
+`;
+
+const BOUNCE_B_ROOM_SOURCE = `
+export default {
+  id: 'bounce-b',
+  name: 'Bounce B',
+  exits: {
+    toBounceA: 'bounce-a',
+    toHub: 'hub',
+  },
+  onEnter(playerId, engine) {
+    engine.movePlayer(playerId, 'toBounceA');
   },
 };
 `;
@@ -499,6 +603,13 @@ describe('lifecycle hooks: containment and timing on a fixture world', () => {
     await writeFile(join(hooksDir, 'rooms', 'record-room.ts'), RECORD_ROOM_SOURCE, 'utf8');
     await writeFile(join(hooksDir, 'rooms', 'throw-room.ts'), THROW_ROOM_SOURCE, 'utf8');
     await writeFile(join(hooksDir, 'rooms', 'reject-room.ts'), REJECT_ROOM_SOURCE, 'utf8');
+    await writeFile(join(hooksDir, 'rooms', 'trap-room.ts'), TRAP_ROOM_SOURCE, 'utf8');
+    await writeFile(join(hooksDir, 'rooms', 'trap-end.ts'), TRAP_END_ROOM_SOURCE, 'utf8');
+    await writeFile(join(hooksDir, 'rooms', 'chain-a.ts'), CHAIN_A_ROOM_SOURCE, 'utf8');
+    await writeFile(join(hooksDir, 'rooms', 'chain-b.ts'), CHAIN_B_ROOM_SOURCE, 'utf8');
+    await writeFile(join(hooksDir, 'rooms', 'chain-c.ts'), CHAIN_C_ROOM_SOURCE, 'utf8');
+    await writeFile(join(hooksDir, 'rooms', 'bounce-a.ts'), BOUNCE_A_ROOM_SOURCE, 'utf8');
+    await writeFile(join(hooksDir, 'rooms', 'bounce-b.ts'), BOUNCE_B_ROOM_SOURCE, 'utf8');
 
     // Recording rather than silent, because one test below reads the entity,
     // the id and the hook name a failure was logged with — a creator has to be
@@ -766,6 +877,256 @@ describe('lifecycle hooks: containment and timing on a fixture world', () => {
 
       expect(output.content).toContain('HOOK onLeave hub');
       expect(output.content).toContain('inHub=true');
+    });
+  });
+
+  // GameEngine.movePlayer bounds how many of one player's moves may be on the
+  // stack at once, because a hook moving the player is a supported feature —
+  // trap-room and chain-a/b/c below are exactly that, used on purpose — and
+  // the only thing wrong with bounce-a and bounce-b handing a player back and
+  // forth is that nothing would ever have stopped it. Every case here keeps
+  // that line: a chain that ends is left alone, and only the one that never
+  // would is refused.
+  describe("MAX_MOVE_DEPTH: a bound on one player's own chain of moves", () => {
+    // 'Hook failed' logs the raw id (entity-hooks.ts's runHook); the depth
+    // guard in GameEngine.ts logs the connected player's username instead. A
+    // helper that reads either is what lets "nothing is logged" mean it under
+    // both conventions rather than one, without this file caring which a
+    // given failure happens to use.
+    function errorsForPlayer(playerId: string, username: string): LogCall[] {
+      return hooksLogger.errorCalls.filter(
+        (call) => call.data?.player === playerId || call.data?.player === username,
+      );
+    }
+
+    const DEPTH_LIMIT_MESSAGE = 'Stopped a chain of hooks that kept moving the same player';
+
+    function depthLimitFailures(playerId: string, username: string): LogCall[] {
+      return errorsForPlayer(playerId, username).filter(
+        (call) => call.message === DEPTH_LIMIT_MESSAGE,
+      );
+    }
+
+    // Every room:update a socket receives from the moment this is called,
+    // with a stop() so a test that runs a second chain on the same socket can
+    // close out the first tally before starting another rather than reading a
+    // running total.
+    function collectRoomUpdates(socket: TestSocket): {
+      rooms: IRoomState[];
+      stop: () => void;
+    } {
+      const rooms: IRoomState[] = [];
+      const onUpdate = (room: IRoomState): void => {
+        rooms.push(room);
+      };
+      socket.on('room:update', onUpdate);
+      return { rooms, stop: () => socket.off('room:update', onUpdate) };
+    }
+
+    // data is Record<string, unknown> | undefined, so a field read off it is
+    // unknown — this is what turns 'limit' back into a number a matcher can
+    // compare, without a cast standing in for the check.
+    function asNumber(value: unknown): number {
+      if (typeof value !== 'number') {
+        throw new Error(`Expected a number, got ${typeof value}`);
+      }
+      return value;
+    }
+
+    // hub's own toBounceA exit, run to exhaustion. movePlayer is synchronous
+    // beginning to end, so the whole chain — every hop, the refusal at the
+    // end of it, and the one log line that records it — has already happened
+    // by the time this returns; nothing here waits on the socket.
+    function bounceFromHub(playerId: string): void {
+      hooksEngine.movePlayer(playerId, 'toBounceA');
+    }
+
+    it('a hook that moves the player once still works, and logs nothing', async () => {
+      const username = 'TrapWalkerA';
+      const socket = await openHookClient();
+      const welcome = await joinHook(socket, username);
+
+      const { rooms, stop } = collectRoomUpdates(socket);
+      const result = hooksEngine.movePlayer(welcome.playerId, 'toTrap');
+      await flush(socket, welcome.playerId);
+      stop();
+
+      expect(result.status).toBe('moved');
+      // What actually left the server: trap-room's own hop first, then the
+      // one its onEnter fired, in the order they happened.
+      expect(rooms.map((room) => room.id)).toEqual(['trap-room', 'trap-end']);
+      expect(hooksEngine.getPlayerRoomId(welcome.playerId)).toBe('trap-end');
+      expect(errorsForPlayer(welcome.playerId, username)).toHaveLength(0);
+    });
+
+    it('a chain of three rooms still carries the player straight through to the end, and logs nothing', async () => {
+      const username = 'ChainWalkerA';
+      const socket = await openHookClient();
+      const welcome = await joinHook(socket, username);
+
+      const { rooms, stop } = collectRoomUpdates(socket);
+      hooksEngine.movePlayer(welcome.playerId, 'toChainA');
+      await flush(socket, welcome.playerId);
+      stop();
+
+      expect(rooms.map((room) => room.id)).toEqual(['chain-a', 'chain-b', 'chain-c']);
+      expect(hooksEngine.getPlayerRoomId(welcome.playerId)).toBe('chain-c');
+      expect(errorsForPlayer(welcome.playerId, username)).toHaveLength(0);
+    });
+
+    it('an unbounded bounce between two rooms is refused with a small, bounded number of room:update events rather than overflowing the stack', async () => {
+      const username = 'BounceWalkerA';
+      const socket = await openHookClient();
+      const welcome = await joinHook(socket, username);
+
+      const { rooms, stop } = collectRoomUpdates(socket);
+
+      let caught: unknown;
+      try {
+        bounceFromHub(welcome.playerId);
+      } catch (error) {
+        caught = error;
+      }
+      await flush(socket, welcome.playerId);
+      stop();
+
+      expect(caught).toBeUndefined();
+
+      const failure = depthLimitFailures(welcome.playerId, username)[0];
+      const limit = asNumber(failure?.data?.limit);
+
+      // Tied to the limit the engine itself logged rather than to the literal
+      // 10, so this stays true if that constant ever legitimately moves — and
+      // still catches the defect this guards against: before the fix, the
+      // same fixture sent about 1543 room:update events before the stack ran
+      // out, which is nowhere near "small".
+      expect(rooms).toHaveLength(limit);
+      expect(limit).toBeGreaterThan(0);
+      expect(limit).toBeLessThan(100);
+    });
+
+    it('the refusal is logged with the player, the room, the direction and the limit', async () => {
+      const username = 'BounceWalkerB';
+      const socket = await openHookClient();
+      const welcome = await joinHook(socket, username);
+
+      bounceFromHub(welcome.playerId);
+      await flush(socket, welcome.playerId);
+
+      const failures = depthLimitFailures(welcome.playerId, username);
+      // Exactly one line for the whole chain, not one per bounce the way the
+      // unbounded version would have logged nothing at all until the stack
+      // itself gave out.
+      expect(failures).toHaveLength(1);
+
+      const failure = failures[0];
+      expect(failure?.data?.player).toBe(username);
+      // Whichever of the two rooms the player was standing in when the last
+      // hop was refused — the fixture bounces between exactly these two, so
+      // either is a correct answer and neither is guessed at.
+      expect(['bounce-a', 'bounce-b']).toContain(failure?.data?.room);
+      expect(['toBounceA', 'toBounceB']).toContain(failure?.data?.direction);
+      expect(asNumber(failure?.data?.limit)).toBeGreaterThan(0);
+    });
+
+    describe('the depth unwinds', () => {
+      it('after a chain that hits the limit, the same player moves normally again', async () => {
+        const username = 'UnwindLimitWalkerA';
+        const socket = await openHookClient();
+        const welcome = await joinHook(socket, username);
+
+        bounceFromHub(welcome.playerId);
+        await flush(socket, welcome.playerId);
+
+        const strandedIn = hooksEngine.getPlayerRoomId(welcome.playerId);
+        expect(['bounce-a', 'bounce-b']).toContain(strandedIn);
+
+        const updated = nextRoomUpdate(socket);
+        const result = hooksEngine.movePlayer(welcome.playerId, 'toHub');
+        const room = await updated;
+
+        expect(result).toEqual({ status: 'moved', room });
+        expect(room.id).toBe('hub');
+        // Still exactly the one failure the bounce itself produced — an
+        // ordinary move refused for a chain that already ended would add a
+        // second line here, not replace the first.
+        expect(depthLimitFailures(welcome.playerId, username)).toHaveLength(1);
+      });
+
+      it('after a hook that throws, the same player moves normally again', async () => {
+        const username = 'UnwindThrowWalkerA';
+        const socket = await openHookClient();
+        const welcome = await joinHook(socket, username);
+
+        const intoThrowRoom = nextRoomUpdate(socket);
+        hooksEngine.movePlayer(welcome.playerId, 'toThrow');
+        await intoThrowRoom;
+
+        expect(hooksEngine.getPlayerRoomId(welcome.playerId)).toBe('throw-room');
+
+        const backToHub = nextRoomUpdate(socket);
+        const result = hooksEngine.movePlayer(welcome.playerId, 'toHub');
+        const room = await backToHub;
+
+        expect(result).toEqual({ status: 'moved', room });
+        expect(room.id).toBe('hub');
+        expect(depthLimitFailures(welcome.playerId, username)).toHaveLength(0);
+      });
+
+      it('running the bounce a second time gives the same bounded count as the first, so the map is not accumulating', async () => {
+        const username = 'RepeatBounceWalkerA';
+        const socket = await openHookClient();
+        const welcome = await joinHook(socket, username);
+
+        const first = collectRoomUpdates(socket);
+        bounceFromHub(welcome.playerId);
+        await flush(socket, welcome.playerId);
+        first.stop();
+        const firstCount = first.rooms.length;
+
+        // Whichever of the two the first bounce left the player in, its own
+        // exit toward the other one runs the same chain a second time —
+        // there is no need to route back through hub first.
+        const landedIn = hooksEngine.getPlayerRoomId(welcome.playerId);
+        expect(['bounce-a', 'bounce-b']).toContain(landedIn);
+        const secondDirection = landedIn === 'bounce-a' ? 'toBounceB' : 'toBounceA';
+
+        const second = collectRoomUpdates(socket);
+        hooksEngine.movePlayer(welcome.playerId, secondDirection);
+        await flush(socket, welcome.playerId);
+        second.stop();
+        const secondCount = second.rooms.length;
+
+        expect(firstCount).toBeGreaterThan(0);
+        expect(secondCount).toBe(firstCount);
+      });
+    });
+
+    it("two players do not share the same move-depth budget: one player's bounce leaves the other's ordinary move untouched and unlogged", async () => {
+      const bouncerName = 'BudgetBouncerA';
+      const ordinaryName = 'BudgetOrdinaryA';
+
+      const bouncerSocket = await openHookClient();
+      const bouncerWelcome = await joinHook(bouncerSocket, bouncerName);
+
+      const ordinarySocket = await openHookClient();
+      const ordinaryWelcome = await joinHook(ordinarySocket, ordinaryName);
+
+      bounceFromHub(bouncerWelcome.playerId);
+      await flush(bouncerSocket, bouncerWelcome.playerId);
+
+      // Proof the two players actually competed for something: the bouncer
+      // really did trip the guard, so the ordinary move below is a test of
+      // isolation and not of two players who each moved once uneventfully.
+      expect(depthLimitFailures(bouncerWelcome.playerId, bouncerName)).toHaveLength(1);
+
+      const updated = nextRoomUpdate(ordinarySocket);
+      const result = hooksEngine.movePlayer(ordinaryWelcome.playerId, 'toRecord');
+      const room = await updated;
+
+      expect(result).toEqual({ status: 'moved', room });
+      expect(room.id).toBe('record-room');
+      expect(errorsForPlayer(ordinaryWelcome.playerId, ordinaryName)).toHaveLength(0);
     });
   });
 });
