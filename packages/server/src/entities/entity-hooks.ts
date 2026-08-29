@@ -180,7 +180,7 @@ export function runHook(options: RunHookOptions): void {
   try {
     result = invoke();
   } catch (error) {
-        // Whatever the hook belonged to — a move, a login, a disconnect — carries
+    // Whatever the hook belonged to — a move, a login, a disconnect — carries
     // on from here exactly as if it had returned normally (§8.1). A room that
     // greets badly is still a room a player can be standing in.
     fail(error);
