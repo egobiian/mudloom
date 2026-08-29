@@ -42,7 +42,7 @@ const engine = new GameEngine({
 });
 
 // How long the teardown gets before the process leaves anyway: enough for open
-// sockets to close and, from Phase 9, a write queue to drain, and well inside
+// sockets to close and, once there is one, a write queue to drain, and inside
 // the 10 seconds Docker and Kubernetes both wait before sending SIGKILL.
 const GRACE_MS = 5000;
 

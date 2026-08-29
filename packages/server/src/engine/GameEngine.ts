@@ -404,8 +404,8 @@ export class GameEngine implements IEngineAPI {
     this.transport = undefined;
     this.connections = undefined;
     // worldLoaded is deliberately not cleared: the rooms are still loaded, and a
-    // probe answering 503 while joins succeed is a probe that lies. From Phase 9
-    // stop() closes the stores too, and then it becomes a fact stop() undoes.
+    // probe answering 503 while joins succeed is a probe that lies. Once there is
+    // a store for stop() to close, it becomes a fact stop() undoes.
   }
 
   // The port actually bound when something is listening, the configured one

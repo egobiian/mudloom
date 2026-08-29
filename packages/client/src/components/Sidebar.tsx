@@ -29,8 +29,8 @@ export function Sidebar({ room, onCommand }: SidebarProps) {
         ))}
       </Presence>
 
-      {/* Both of these are empty until Phase 8 fills game/npcs/ and
-          game/enemies/, and an empty section is hidden rather than shown with a
+      {/* Both of these stay empty while game/npcs/ and game/enemies/ have
+          nothing in them, and an empty section is hidden rather than shown with a
           zero: a heading over nothing tells the player about the engine's
           roadmap instead of about the room they are standing in. */}
       <Presence title="NPCs" accent="npcs" count={room.npcs.length}>
@@ -41,7 +41,7 @@ export function Sidebar({ room, onCommand }: SidebarProps) {
 
       <Presence title="Enemies" accent="enemies" count={room.enemies.length}>
         {/* No health bar. The design draws one, but IEnemyPublic carries no
-            health and there is no combat until Phase 8 — a bar over an invented
+            health and nothing yet fights — a bar over an invented
             number would be the interface lying about the world. */}
         {room.enemies.map((enemy: IEnemyPublic) => (
           <InteractRow key={enemy.id} name={enemy.name} onCommand={onCommand} />

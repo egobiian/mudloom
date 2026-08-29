@@ -436,7 +436,7 @@ export class ConnectionHandler {
     for (const playerId of room.getPlayers()) {
       const player = this.byPlayerId.get(playerId);
       // An id with nobody connected behind it is not projected. Today that
-      // cannot happen; from Phase 9 it is a stored player who is offline.
+      // cannot happen; once players outlive a connection it is one who is offline.
       if (player !== undefined) {
         occupants.push(player.toPublic());
       }
