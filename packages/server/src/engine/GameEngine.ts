@@ -18,6 +18,8 @@ import { CommandRegistry } from '../commands/CommandRegistry.js';
 import { createHelp } from '../commands/session/help.js';
 import { createQuit } from '../commands/session/quit.js';
 import { createWho } from '../commands/session/who.js';
+import { isHookRunning } from '../entities/entity-hooks.js';
+import type { Player } from '../entities/Player.js';
 import type { ILogger } from '../logging/logger.js';
 import { consoleLogger } from '../logging/logger.js';
 import { ConnectionHandler } from '../net/ConnectionHandler.js';
@@ -33,15 +35,15 @@ const DEFAULT_PORT = 3000;
 // working directory, which differs between launch modes.
 const DEFAULT_CLIENT_PATH = join(import.meta.dirname, '..', '..', '..', 'client', 'dist');
 
-// How many of one player's moves may be in flight at once. The move a player
-// asked for is the first; every hook that moves them again while it runs is
-// another on the same stack, so this is the length of the longest chain of
-// rooms a world may pass a player straight through. Ten is far past anything a
-// world does on purpose — a trapdoor dropping into a trapdoor is two, and a
-// world wanting a longer slide is describing a journey it should move the
-// player to the end of — and far short of the thousand-odd steps two rooms
-// throwing a player back and forth reach before the stack gives out.
-const MAX_MOVE_DEPTH = 10;
+// How many moves in a row the world may make for a player who has not moved
+// themselves. A chain costs a whole pulse a step now that a hook's move waits
+// for the next one, so this is a length in time as much as in rooms: forty is
+// ten seconds of being carried at the default rate, which is longer than any
+// ride a world writes on purpose — one meaning to take a player forty rooms is
+// describing a journey it should move them to the end of — and short enough
+// that two rooms throwing a player between them stop while the creator who
+// started the server is still watching the screen that showed it.
+const MAX_CONSECUTIVE_WORLD_MOVES = 40;
 
 // The heartbeat, in milliseconds. Every rhythm a world has is counted in these:
 // a long period — regeneration, weather, a wandering NPC — is a rule about one
@@ -74,6 +76,23 @@ export interface GameEngineConfig {
   // a contemplative game and a nervous one do not beat at the same rate, and
   // nothing the world declares can be read before an engine exists to read it.
   pulseMs?: number;
+}
+
+// A move a hook asked for, waiting for the pulse that will carry it out. The
+// three arguments as they were given and not a destination worked out in
+// advance: a pulse is a whole beat away, in which the player may disconnect or
+// be moved somewhere else entirely, so what is replayed is the request and the
+// room it leads to is decided when it runs.
+interface ScheduledMove {
+  playerId: string;
+  direction: string;
+  // Required, with the undefined in the type rather than in the question mark.
+  // Under exactOptionalPropertyTypes an absent property and one holding
+  // undefined are different things, and this has to carry the argument exactly
+  // as the hook gave it — "no options at all" included, which is what
+  // undefined forwards as. Declared optional it would say the same and cost a
+  // conditional spread to build.
+  options: MoveOptions | undefined;
 }
 
 export class GameEngine implements IEngineAPI {
@@ -118,14 +137,28 @@ export class GameEngine implements IEngineAPI {
   // A fact about the world rather than about the transport, which is why stop()
   // leaves it alone: closing a port does not unload the rooms.
   private worldLoaded = false;
-  // How deep the move chain of each player who has one right now runs, and only
-  // for as long as they have one: an entry appears when a move starts and is
-  // gone by the time the outermost one returns, so a resting engine holds an
-  // empty map. Keyed by player because a chain belongs to one — two players
-  // moving must not spend each other's allowance — and held on the engine
-  // rather than on Player because depth is a fact about an operation in
-  // progress, not about the character, and nothing outside movePlayer reads it.
-  private readonly moveDepth = new Map<string, number>();
+  // How many moves in a row the world has made for each player, counted from
+  // the last one they made themselves. Not how deep a move nests inside
+  // another, which is what the obvious counter would measure and what nothing
+  // can make grow now that a hook's move waits for the next pulse: the loop
+  // that survived the deferral is two rooms handing a player back and forth
+  // one step per pulse, and what is wrong with it is not a stack but a player
+  // who never gets a turn, which is the quantity counted here.
+  //
+  // Keyed by the session itself and held weakly, so a count lives exactly as
+  // long as the player it belongs to: a disconnect drops the last reference to
+  // their Player and takes the count with it, rather than leaving an entry for
+  // something to remember to delete. Per player because a chain belongs to one
+  // — two players being carried at once must not spend each other's allowance.
+  private readonly consecutiveWorldMoves = new WeakMap<Player, number>();
+  // The moves hooks have asked for and the pulse has not carried out yet, in
+  // the order they were asked for, so a world that schedules two steps gets
+  // them in the order it wrote them. Empty on a resting engine: an entry lives
+  // here for less than one pulse, between the hook that asked and the drain
+  // that runs it. Held on the engine rather than per player because it is one
+  // queue with one drain — two hooks moving two players are one beat of the
+  // world, not two.
+  private readonly scheduledMoves: ScheduledMove[] = [];
 
   constructor(config: GameEngineConfig) {
     this.name = config.name;
@@ -302,6 +335,15 @@ export class GameEngine implements IEngineAPI {
     this.pulseTimer = setInterval(() => {
       this.pulseCount += 1;
 
+      // Before the rooms' own hooks below, and that order is the deferral
+      // itself rather than a preference. An onPulse goes through the same
+      // containment every other hook does, so a move it asks for is deferred
+      // like every other — and drained after the hooks, it would be carried
+      // out in the very pulse that asked for it, which is the deferral not
+      // happening. Drained first, what this pulse's hooks schedule waits for
+      // the next one, exactly as what the last pulse's did waited for this.
+      this.drainScheduledMoves();
+
       // Only the rooms that declared a hook, in the order they loaded, and both
       // halves are the world manager's doing: it collected them once at load,
       // so a world of ten thousand rooms costs this loop exactly as much as a
@@ -348,6 +390,16 @@ export class GameEngine implements IEngineAPI {
     // session — so the occupants come out by hand, or the next start() greets
     // its first player with a crowd of ghosts.
     this.connections?.clear();
+
+    // After the teardown above rather than beside the clearInterval at the top,
+    // because that teardown can still add to this: closing the transport
+    // disconnects every client, a disconnect runs the room's onLeave, and a
+    // hook that moves the player schedules like any other. Emptied for the
+    // reason the occupant lists are — the loop that would have drained these
+    // was stopped at the top of this method, so what is left is work nothing
+    // will ever run, naming players who are already gone. Carried across, the
+    // next start() would open by moving the last run's ghosts.
+    this.scheduledMoves.length = 0;
 
     this.transport = undefined;
     this.connections = undefined;
@@ -433,53 +485,47 @@ export class GameEngine implements IEngineAPI {
   // in memory, and the one call that is allowed to answer with a promise is
   // contained below rather than awaited.
   movePlayer(playerId: string, direction: string, options?: MoveOptions): MoveResult {
-    // The one counter in this method, and it guards against a mistake rather
-    // than offering a feature. A destination's onEnter runs before the move
-    // returns, and moving the player again is exactly what a trapdoor or a
-    // current is — so a room whose hook moves a player into a room whose hook
-    // moves them back re-enters this call on the same stack, and stops only
-    // when the stack runs out, having sent the client a thousand room:updates
-    // on the way. Depth is what is wrong there and not re-entrance, so depth is
-    // what is bounded: chained trapdoors go on working, and a bounce is refused
-    // after a handful of steps instead of reporting itself as a stack overflow.
-    const depth = this.moveDepth.get(playerId) ?? 0;
-    if (depth >= MAX_MOVE_DEPTH) {
-      // broken-world, because that is what this is: the player asked for one
-      // step and the world would not let them stop, which they can neither
-      // cause nor fix. The room and the direction name the last hook in the
-      // chain, which is where a creator starts reading; the limit is here so
-      // the number they hit is not one they have to go and find.
-      const stuck = this.connections?.getPlayer(playerId);
-      this.logger.error('Stopped a chain of hooks that kept moving the same player', {
-        player: stuck?.username ?? playerId,
-        room: stuck?.currentRoomId,
-        direction,
-        limit: MAX_MOVE_DEPTH,
-      });
-      return { status: 'broken-world' };
+    // Where the call was made from, and it is the only thing this turns on. A
+    // command is the player acting, and a player's own step happens now; a
+    // hook is the world acting, and it is running inside a move already in
+    // progress — the player is mid-step, and the world wants them somewhere
+    // else — so its move is carried out on the next pulse instead of nested
+    // inside the one that is still returning. The creator never picks between
+    // the two, because there is nothing to pick: it is the same call, and
+    // where it was made from is the answer.
+    if (isHookRunning()) {
+      this.scheduledMoves.push({ playerId, direction, options });
+      // The status and nothing else, because nothing has happened yet. A room
+      // here would have to be the one they are standing in, which is precisely
+      // the answer that went stale between being handed over and being read.
+      return { status: 'scheduled' };
     }
 
-    this.moveDepth.set(playerId, depth + 1);
-
-    try {
-      return this.performMove(playerId, direction, options);
-    } finally {
-      // Restored to what it was rather than decremented, in a finally around
-      // the one call: every way out of the move below — five returns, and a
-      // throw from anything the containment does not sit in front of — leaves
-      // through here, or the second time this player walked anywhere they
-      // would be refused for a chain that ended long ago.
-      if (depth === 0) {
-        this.moveDepth.delete(playerId);
-      } else {
-        this.moveDepth.set(playerId, depth);
-      }
+    // Nothing was running, so this is the player moving themselves, and that
+    // is the one thing that clears the count the drain keeps against them. A
+    // move and not any command at all: the count bounds how far the world may
+    // carry somebody from where they chose to be, and only a step they chose
+    // says where that is now — `look` and `who` are answered from wherever the
+    // world has just put them, and a player typing either while two rooms
+    // throw them about would be resetting the guard that is there to stop it.
+    // Cleared on the call and not on a move that succeeded, because what is
+    // being asked is where the call came from and not whether it found an exit.
+    //
+    // Two reads of one map, this and performMove's own: the count is kept
+    // against the session, and a move is asked for by id.
+    const player = this.connections?.getPlayer(playerId);
+    if (player !== undefined) {
+      this.consecutiveWorldMoves.delete(player);
     }
+
+    return this.performMove(playerId, direction, options);
   }
 
-  // Split out from the guard above rather than wrapped inside it, so that the
-  // finally covers each of the returns below by construction instead of by
-  // whoever writes the sixth one remembering that it has to.
+  // The move itself, with neither the deferral above it nor the count the
+  // drain keeps below: movePlayer calls it for a step the player took, and
+  // drainScheduledMoves for one the world ordered a pulse ago. That split is
+  // what lets the drain carry a move out without passing through the line that
+  // reads a call as the player acting and clears their count.
   private performMove(playerId: string, direction: string, options?: MoveOptions): MoveResult {
     const connections = this.connections;
 
@@ -598,6 +644,116 @@ export class GameEngine implements IEngineAPI {
     destination.runEnterHook(player.id, this, this.logger);
 
     return { status: 'moved', room };
+  }
+
+  // Everything the hooks of one pulse asked for, carried out at the start of
+  // the next one.
+  private drainScheduledMoves(): void {
+    // Taken and the field left empty in one step, which is what bounds a pulse.
+    // Carrying out a move runs the destination's onEnter, and that hook may
+    // schedule another — into the array this has just emptied, for the pulse
+    // after this one. Iterating the field itself would carry those out too, and
+    // a pair of rooms handing a player back and forth would run to exhaustion
+    // inside a single pulse: the unbounded loop relocated rather than removed.
+    // splice rather than a reassignment so the field stays readonly — one
+    // array, for the life of the engine.
+    const pending = this.scheduledMoves.splice(0, this.scheduledMoves.length);
+
+    for (const move of pending) {
+      // The session behind the id, and it is read before anything else because
+      // the count below is kept against it. Nobody there is ordinary rather
+      // than wrong: they disconnected between the hook that asked and this
+      // pulse, which is a thing players do, and there is nothing to move and
+      // nobody to answer. Nothing of theirs is left behind either — the count
+      // is held weakly against the Player the handler has just dropped.
+      const player = this.connections?.getPlayer(move.playerId);
+      if (player === undefined) {
+        continue;
+      }
+
+      // What this move would make it. Refused here rather than where the hook
+      // asked, and for the same reason the destination is worked out here: this
+      // is where the move is, and the state a pulse-old request was made
+      // against is the state that has gone stale. Nothing is saved by refusing
+      // earlier, either — the splice above empties the queue every pulse, so
+      // there is no growth to head off, and a refused move runs no onEnter, so
+      // the hook that would have asked for the next one never runs.
+      //
+      // Only the world's moves are counted, so the player is never the one
+      // refused: somebody being thrown between two rooms can still walk out of
+      // whichever of them they are standing in.
+      const ordered = (this.consecutiveWorldMoves.get(player) ?? 0) + 1;
+      if (ordered > MAX_CONSECUTIVE_WORLD_MOVES) {
+        this.reportStuckPlayer(player, move.direction);
+        continue;
+      }
+
+      // performMove and not movePlayer, which would read a call with no hook
+      // on the stack as the player moving themselves and clear the very count
+      // being kept. That reset is the only thing this call goes without: the
+      // deferral above it cannot apply to a move already being carried out.
+      const result = this.performMove(move.playerId, move.direction, move.options);
+
+      // Counted once the move has happened and not before, so what is counted
+      // is a player who was carried somewhere. A scheduled move that named an
+      // exit the room does not have moved nobody, and counting it would spend
+      // a legitimate trapdoor's allowance on somebody else's typo.
+      if (result.status === 'moved') {
+        this.consecutiveWorldMoves.set(player, ordered);
+      }
+
+      // Nobody is waiting on this: the hook that asked returned a pulse ago,
+      // and the player never asked at all, so nothing here writes to a socket.
+      // Four of the five answers are done with by now. moved was counted just
+      // above. broken-world was logged by the code that found the world broken,
+      // and a line here would double every one of them. Neither scheduled nor
+      // no-player can arrive: no hook is running on this stack, and the player
+      // was found a few lines above with nothing since able to disconnect
+      // them.
+      if (result.status === 'no-exit') {
+        // The answer that is a mistake in a file: a hook asked for a way out
+        // the room does not have. Named with enough to open that file — the
+        // room the player is standing in, which is the room the hook moved them
+        // from since nothing moved, the direction it asked for, and the exits
+        // that room does declare, so the creator reads the typo rather than
+        // going looking for it.
+        this.logger.error('A scheduled move asked for an exit the room does not have', {
+          player: player.username,
+          room: player.currentRoomId,
+          direction: move.direction,
+          exits: result.exits,
+        });
+      }
+    }
+  }
+
+  // What a creator needs in order to find a world that will not let a player
+  // stand still, which is a pair of rooms and not one: the refused move is the
+  // way out of the room they are standing in now, and that file read alone
+  // holds one ordinary trapdoor with nothing about it to explain this. The room
+  // on the other side is the rest of the loop, so the exit is resolved once
+  // more here for the sole purpose of naming it. The direction is the word the
+  // hook asked for rather than the exit it matched, because that word is what
+  // is written in the file about to be opened, and the limit is here so the
+  // number they ran into is not one they have to go and find.
+  //
+  // Logged and nothing else, because there is nobody to answer: the hook that
+  // asked returned a pulse ago and the player never asked for any of this. It
+  // is broken-world by every measure that matters — the player cannot cause it
+  // and cannot fix it — and with no caller left to hand that answer to, the
+  // line below is the whole of the report.
+  private reportStuckPlayer(player: Player, direction: string): void {
+    const roomId = player.currentRoomId;
+    const room = roomId === undefined ? undefined : this.world.getRoom(roomId);
+    const exit = room === undefined ? undefined : resolveDirection(direction, room.exits);
+
+    this.logger.error('Stopped a chain of moves the world kept ordering for one player', {
+      player: player.username,
+      room: roomId,
+      direction,
+      target: room === undefined || exit === undefined ? undefined : room.exits[exit],
+      limit: MAX_CONSECUTIVE_WORLD_MOVES,
+    });
   }
 
   // socket.io types join and leave as `void | Promise<void>`: the default

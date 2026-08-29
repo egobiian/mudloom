@@ -109,6 +109,48 @@ function createRecordingLogger(): RecordingLogger {
   };
 }
 
+// How often a wait below re-reads the condition it is waiting on. Small
+// against the short pulse rate the fixture engine further down is configured
+// with, so a condition that becomes true on one particular pulse is noticed
+// within a couple of milliseconds of it rather than however long a coarser
+// poll would sit on top of it.
+const POLL_INTERVAL_MS = 2;
+
+// The point past which waitUntil below decides a condition will never come
+// true rather than that it merely hasn't yet — comfortably under Vitest's own
+// per-test timeout, so a broken deferral fails with this file's own message
+// naming what it was waiting for, instead of a generic "test timed out"
+// nobody can act on. Nowhere near long enough to make a passing run feel
+// slow: every wait below resolves the instant its condition is true, which on
+// this fixture's short pulse rate is a handful of pulses at most.
+const WAIT_TIMEOUT_MS = 3_000;
+
+// Waits on state the engine itself reports rather than on a duration guessed
+// in advance: a move a hook orders now unfolds one pulse at a time, and
+// nothing in this file may assume how long that takes in wall-clock terms
+// beyond the short rate the fixture engine below is configured to beat at.
+// Resolves the instant predicate() is true; rejects, naming what it was
+// waiting for, if it never is within WAIT_TIMEOUT_MS.
+function waitUntil(predicate: () => boolean, description: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const startedAt = Date.now();
+
+    const poll = (): void => {
+      if (predicate()) {
+        resolve();
+        return;
+      }
+      if (Date.now() - startedAt > WAIT_TIMEOUT_MS) {
+        reject(new Error(`Timed out waiting for: ${description}`));
+        return;
+      }
+      setTimeout(poll, POLL_INTERVAL_MS);
+    };
+
+    poll();
+  });
+}
+
 // The fixture world for the misbehaving-hook cases further down, written to a
 // temporary directory outside the repository — the same reasoning
 // tests/navigation.test.ts gives for its own 'broken-world' fixture. The
@@ -129,6 +171,7 @@ export default {
     toTrap: 'trap-room',
     toChainA: 'chain-a',
     toBounceA: 'bounce-a',
+    toProbe: 'probe-room',
   },
   onLeave(playerId, engine) {
     const hub = engine.getRoom('hub');
@@ -193,11 +236,14 @@ export default {
 };
 `;
 
-// The remaining six rooms below exist for MAX_MOVE_DEPTH alone: a hook that
-// moves the player is a supported feature (a trapdoor, a current), and these
-// are that feature exercised three ways — one hop, a chain of hops, and two
-// rooms that never stop handing the player back — so the bound on depth has
-// something to bound without a single test standing in for all three shapes.
+// The remaining rooms below exist for the guard on consecutive world-ordered
+// moves alone: a hook that moves the player is a supported feature (a
+// trapdoor, a current), and these are that feature exercised several ways —
+// one hop, a chain of hops, two rooms that never stop handing the player
+// back, and a hook that reports exactly what its own movePlayer call handed
+// back before anything has actually happened — so the guard has something to
+// bound without a single test standing in for every shape it has to tell
+// apart from an infinite bounce.
 
 // One hop: onEnter moves the player again itself, straight through to
 // trap-end, which declares no hook of its own and is where the chain ends.
@@ -259,11 +305,11 @@ export default {
 };
 `;
 
-// Two rooms that hand the player straight back to each other — the case
-// MAX_MOVE_DEPTH exists for. Each also keeps a toHub exit of its own,
-// untouched by either onEnter, so a test can walk the same player out again
-// once the bounce has run its course, whichever of the two they were left
-// standing in.
+// Two rooms that hand the player straight back to each other — the case the
+// guard on consecutive world-ordered moves exists for. Each also keeps a
+// toHub exit of its own, untouched by either onEnter, so a test can walk the
+// same player out again once the bounce has run its course, whichever of the
+// two they were left standing in.
 const BOUNCE_A_ROOM_SOURCE = `
 export default {
   id: 'bounce-a',
@@ -288,6 +334,31 @@ export default {
   },
   onEnter(playerId, engine) {
     engine.movePlayer(playerId, 'toBounceA');
+  },
+};
+`;
+
+// A single hop whose hook reports exactly what its own movePlayer call
+// handed back, and where the player was standing at that exact instant. It
+// is the only way to look inside the moment between a hook asking for a move
+// and the pulse that carries it out, since nothing else on this stack is
+// watching. toHub rather than a dead-end room of its own, so the deferred
+// hop this fires still lands the player somewhere every other fixture room
+// already knows how to leave from.
+const PROBE_ROOM_SOURCE = `
+export default {
+  id: 'probe-room',
+  name: 'Probe Room',
+  exits: {
+    toHub: 'hub',
+  },
+  onEnter(playerId, engine) {
+    const result = engine.movePlayer(playerId, 'toHub');
+    const roomIdNow = engine.getPlayerRoomId(playerId);
+    engine.sendTo(playerId, {
+      type: 'info',
+      content: 'PROBE status=' + result.status + ' roomIdNow=' + roomIdNow,
+    });
   },
 };
 `;
@@ -610,6 +681,7 @@ describe('lifecycle hooks: containment and timing on a fixture world', () => {
     await writeFile(join(hooksDir, 'rooms', 'chain-c.ts'), CHAIN_C_ROOM_SOURCE, 'utf8');
     await writeFile(join(hooksDir, 'rooms', 'bounce-a.ts'), BOUNCE_A_ROOM_SOURCE, 'utf8');
     await writeFile(join(hooksDir, 'rooms', 'bounce-b.ts'), BOUNCE_B_ROOM_SOURCE, 'utf8');
+    await writeFile(join(hooksDir, 'rooms', 'probe-room.ts'), PROBE_ROOM_SOURCE, 'utf8');
 
     // Recording rather than silent, because one test below reads the entity,
     // the id and the hook name a failure was logged with — a creator has to be
@@ -621,6 +693,12 @@ describe('lifecycle hooks: containment and timing on a fixture world', () => {
       port: 0,
       gamePath: hooksDir,
       logger: hooksLogger,
+      // Short rather than the engine's own default: the guard on consecutive
+      // world-ordered moves further down unfolds one hop per pulse, and this
+      // is what keeps a chain of forty from making the suite itself slow —
+      // waitUntil above still waits on the state those pulses produce rather
+      // than on this number directly.
+      pulseMs: 5,
     });
     await hooksEngine.loadWorld();
     await hooksEngine.start();
@@ -880,30 +958,37 @@ describe('lifecycle hooks: containment and timing on a fixture world', () => {
     });
   });
 
-  // GameEngine.movePlayer bounds how many of one player's moves may be on the
-  // stack at once, because a hook moving the player is a supported feature —
-  // trap-room and chain-a/b/c below are exactly that, used on purpose — and
-  // the only thing wrong with bounce-a and bounce-b handing a player back and
-  // forth is that nothing would ever have stopped it. Every case here keeps
-  // that line: a chain that ends is left alone, and only the one that never
-  // would is refused.
-  describe("MAX_MOVE_DEPTH: a bound on one player's own chain of moves", () => {
-    // 'Hook failed' logs the raw id (entity-hooks.ts's runHook); the depth
-    // guard in GameEngine.ts logs the connected player's username instead. A
-    // helper that reads either is what lets "nothing is logged" mean it under
-    // both conventions rather than one, without this file caring which a
-    // given failure happens to use.
+  // A hook that moves the player is a supported feature — trap-room and
+  // chain-a/b/c below are exactly that, used on purpose. A move a hook asks
+  // for is carried out on the next pulse rather than nested inside the one
+  // still running, so nothing here can ever grow a call stack the way it
+  // once did; what survives the deferral is bounce-a and bounce-b handing a
+  // player back and forth forever, one hop per pulse. GameEngine guards
+  // against exactly that, by counting how many moves in a row the world has
+  // ordered for a player who has not moved themselves, reset the instant
+  // they do. Every case below keeps the line the old stack-depth guard once
+  // kept — a chain that ends is left alone, and only the one that never
+  // would is refused — and adds the two questions that only exist now that
+  // the move itself waits a beat: what a hook's own movePlayer call answers
+  // before that beat has passed, and whether the caller who made the
+  // original call is ever handed a result that has since gone stale.
+  describe('a bound on consecutive moves the world orders for a player who has not moved themselves', () => {
+    // 'Hook failed' logs the raw id (entity-hooks.ts's runHook); the guard
+    // below logs the connected player's username instead. A helper that
+    // reads either is what lets "nothing is logged" mean it under both
+    // conventions rather than one, without this file caring which a given
+    // failure happens to use.
     function errorsForPlayer(playerId: string, username: string): LogCall[] {
       return hooksLogger.errorCalls.filter(
         (call) => call.data?.player === playerId || call.data?.player === username,
       );
     }
 
-    const DEPTH_LIMIT_MESSAGE = 'Stopped a chain of hooks that kept moving the same player';
+    const STUCK_CHAIN_MESSAGE = 'Stopped a chain of moves the world kept ordering for one player';
 
     function depthLimitFailures(playerId: string, username: string): LogCall[] {
       return errorsForPlayer(playerId, username).filter(
-        (call) => call.message === DEPTH_LIMIT_MESSAGE,
+        (call) => call.message === STUCK_CHAIN_MESSAGE,
       );
     }
 
@@ -933,48 +1018,132 @@ describe('lifecycle hooks: containment and timing on a fixture world', () => {
       return value;
     }
 
-    // hub's own toBounceA exit, run to exhaustion. movePlayer is synchronous
-    // beginning to end, so the whole chain — every hop, the refusal at the
-    // end of it, and the one log line that records it — has already happened
-    // by the time this returns; nothing here waits on the socket.
-    function bounceFromHub(playerId: string): void {
-      hooksEngine.movePlayer(playerId, 'toBounceA');
+    // hub's own toBounceA exit. Only the first hop happens on this call —
+    // that hop is the player's own move, so it also clears whatever the
+    // guard was counting against them before it starts — and every hop after
+    // it is a pulse away, so the rest of the chain runs to exhaustion over
+    // many pulses rather than inside this one call the way it would have
+    // when a hook's move nested inside the move already running.
+    function bounceFromHub(playerId: string): MoveResult {
+      return hooksEngine.movePlayer(playerId, 'toBounceA');
     }
 
-    it('a hook that moves the player once still works, and logs nothing', async () => {
+    it("a hook's own movePlayer answers 'scheduled', and the player has not moved yet at the instant it returns", async () => {
+      const username = 'ProbeWalkerA';
+      const socket = await openHookClient();
+      const welcome = await joinHook(socket, username);
+
+      const probeOutput = new Promise<GameOutput>((resolve) => {
+        socket.on('game:output', function onOutput(output: GameOutput) {
+          if (output.content.startsWith('PROBE')) {
+            socket.off('game:output', onOutput);
+            resolve(output);
+          }
+        });
+      });
+
+      hooksEngine.movePlayer(welcome.playerId, 'toProbe');
+      const output = await probeOutput;
+
+      // probe-room's own onEnter read both of these itself, inside the same
+      // synchronous call that asked for the move: the status its own
+      // movePlayer call was handed back, and where the engine says the
+      // player is standing right then. 'scheduled' and 'probe-room' is the
+      // only pair that says the deferral actually deferred rather than
+      // moving the player before answering.
+      expect(output.content).toContain('status=scheduled');
+      expect(output.content).toContain('roomIdNow=probe-room');
+    });
+
+    it('a move into a room whose onEnter moves the player on returns a room that still matches where the player is, read right then', async () => {
+      const username = 'FreshResultWalkerA';
+      const socket = await openHookClient();
+      const welcome = await joinHook(socket, username);
+
+      const result = hooksEngine.movePlayer(welcome.playerId, 'toTrap');
+
+      if (result.status !== 'moved') {
+        throw new Error(`Expected the move into trap-room to succeed, got '${result.status}'.`);
+      }
+
+      // This is the defect the deferral exists to fix, asserted at the one
+      // moment it used to fail: trap-room's onEnter already ran inside this
+      // very call and asked to move the player again, and under the old
+      // nested-move behaviour that second hop would have already happened by
+      // the time this line runs — leaving a result naming trap-room while
+      // the player had moved on to trap-end. Deferred to the next pulse
+      // instead, the two still agree.
+      expect(result.room.id).toBe('trap-room');
+      expect(hooksEngine.getPlayerRoomId(welcome.playerId)).toBe(result.room.id);
+    });
+
+    it('a hook that moves the player once still delivers them there, a pulse later', async () => {
       const username = 'TrapWalkerA';
       const socket = await openHookClient();
       const welcome = await joinHook(socket, username);
 
       const { rooms, stop } = collectRoomUpdates(socket);
       const result = hooksEngine.movePlayer(welcome.playerId, 'toTrap');
+
+      expect(result.status).toBe('moved');
+
+      await waitUntil(
+        () => hooksEngine.getPlayerRoomId(welcome.playerId) === 'trap-end',
+        `${username} reaching trap-end`,
+      );
       await flush(socket, welcome.playerId);
       stop();
 
-      expect(result.status).toBe('moved');
       // What actually left the server: trap-room's own hop first, then the
-      // one its onEnter fired, in the order they happened.
+      // one its onEnter fired a pulse later, in the order they happened.
       expect(rooms.map((room) => room.id)).toEqual(['trap-room', 'trap-end']);
-      expect(hooksEngine.getPlayerRoomId(welcome.playerId)).toBe('trap-end');
       expect(errorsForPlayer(welcome.playerId, username)).toHaveLength(0);
     });
 
-    it('a chain of three rooms still carries the player straight through to the end, and logs nothing', async () => {
+    it('a chain of three rooms still carries the player straight through to the end, one hop per pulse', async () => {
       const username = 'ChainWalkerA';
       const socket = await openHookClient();
       const welcome = await joinHook(socket, username);
 
       const { rooms, stop } = collectRoomUpdates(socket);
       hooksEngine.movePlayer(welcome.playerId, 'toChainA');
+
+      await waitUntil(
+        () => hooksEngine.getPlayerRoomId(welcome.playerId) === 'chain-c',
+        `${username} reaching chain-c`,
+      );
       await flush(socket, welcome.playerId);
       stop();
 
       expect(rooms.map((room) => room.id)).toEqual(['chain-a', 'chain-b', 'chain-c']);
-      expect(hooksEngine.getPlayerRoomId(welcome.playerId)).toBe('chain-c');
       expect(errorsForPlayer(welcome.playerId, username)).toHaveLength(0);
     });
 
-    it('an unbounded bounce between two rooms is refused with a small, bounded number of room:update events rather than overflowing the stack', async () => {
+    it('after a hook throws, a later move runs immediately again rather than being treated as still inside one', async () => {
+      const username = 'UnwindThrowWalkerA';
+      const socket = await openHookClient();
+      const welcome = await joinHook(socket, username);
+
+      const intoThrowRoom = nextRoomUpdate(socket);
+      hooksEngine.movePlayer(welcome.playerId, 'toThrow');
+      await intoThrowRoom;
+
+      expect(hooksEngine.getPlayerRoomId(welcome.playerId)).toBe('throw-room');
+
+      const backToHub = nextRoomUpdate(socket);
+      const result = hooksEngine.movePlayer(welcome.playerId, 'toHub');
+      const room = await backToHub;
+
+      // 'moved', arriving on this same call, and not 'scheduled': a hook
+      // that threw still has to leave isHookRunning() reporting false once it
+      // is done, or every ordinary move made afterwards would read as though
+      // it were still running inside one and wait a pulse it never needed to.
+      expect(result).toEqual({ status: 'moved', room });
+      expect(room.id).toBe('hub');
+      expect(depthLimitFailures(welcome.playerId, username)).toHaveLength(0);
+    });
+
+    it('a bounce between two rooms is refused after a bounded number of moves, instead of continuing forever', async () => {
       const username = 'BounceWalkerA';
       const socket = await openHookClient();
       const welcome = await joinHook(socket, username);
@@ -987,6 +1156,11 @@ describe('lifecycle hooks: containment and timing on a fixture world', () => {
       } catch (error) {
         caught = error;
       }
+
+      await waitUntil(
+        () => depthLimitFailures(welcome.playerId, username).length > 0,
+        `${username}'s bounce being refused`,
+      );
       await flush(socket, welcome.playerId);
       stop();
 
@@ -995,114 +1169,90 @@ describe('lifecycle hooks: containment and timing on a fixture world', () => {
       const failure = depthLimitFailures(welcome.playerId, username)[0];
       const limit = asNumber(failure?.data?.limit);
 
-      // Tied to the limit the engine itself logged rather than to the literal
-      // 10, so this stays true if that constant ever legitimately moves — and
-      // still catches the defect this guards against: before the fix, the
-      // same fixture sent about 1543 room:update events before the stack ran
-      // out, which is nowhere near "small".
-      expect(rooms).toHaveLength(limit);
+      // One more than the limit the engine itself logged, rather than the
+      // limit alone or a literal: the first of these room:update events is
+      // the player's own step into bounce-a, which the guard never counts,
+      // and only the limit's worth the world orders after it do. Tied to
+      // what the engine logged, this stays true if that constant ever
+      // legitimately moves — and still catches the defect this guards
+      // against: an engine with no guard at all hands the player back and
+      // forth between these two rooms forever.
+      expect(rooms).toHaveLength(limit + 1);
       expect(limit).toBeGreaterThan(0);
       expect(limit).toBeLessThan(100);
     });
 
-    it('the refusal is logged with the player, the room, the direction and the limit', async () => {
+    it('the refusal is logged with the player, both rooms, the direction and the limit', async () => {
       const username = 'BounceWalkerB';
       const socket = await openHookClient();
       const welcome = await joinHook(socket, username);
 
       bounceFromHub(welcome.playerId);
-      await flush(socket, welcome.playerId);
+      await waitUntil(
+        () => depthLimitFailures(welcome.playerId, username).length > 0,
+        `${username}'s bounce being refused`,
+      );
 
       const failures = depthLimitFailures(welcome.playerId, username);
-      // Exactly one line for the whole chain, not one per bounce the way the
-      // unbounded version would have logged nothing at all until the stack
-      // itself gave out.
+      // Exactly one line for the whole chain, not one per bounce the way an
+      // unguarded engine would log nothing at all about until a creator
+      // noticed the two rooms never stopped trading the player.
       expect(failures).toHaveLength(1);
 
       const failure = failures[0];
       expect(failure?.data?.player).toBe(username);
       // Whichever of the two rooms the player was standing in when the last
-      // hop was refused — the fixture bounces between exactly these two, so
-      // either is a correct answer and neither is guessed at.
+      // hop was refused, and the room on the other side of the exit that was
+      // refused — the fixture bounces between exactly these two, so either
+      // order is a correct answer, and a creator reading this line has both
+      // files without having to open the room they were not standing in.
       expect(['bounce-a', 'bounce-b']).toContain(failure?.data?.room);
+      expect(['bounce-a', 'bounce-b']).toContain(failure?.data?.target);
+      expect(failure?.data?.target).not.toBe(failure?.data?.room);
       expect(['toBounceA', 'toBounceB']).toContain(failure?.data?.direction);
       expect(asNumber(failure?.data?.limit)).toBeGreaterThan(0);
     });
 
-    describe('the depth unwinds', () => {
-      it('after a chain that hits the limit, the same player moves normally again', async () => {
-        const username = 'UnwindLimitWalkerA';
-        const socket = await openHookClient();
-        const welcome = await joinHook(socket, username);
+    it("the count resets when the player moves themselves, so an earlier bounce does not spend a later trapdoor's allowance", async () => {
+      const username = 'ResetWalkerA';
+      const socket = await openHookClient();
+      const welcome = await joinHook(socket, username);
 
-        bounceFromHub(welcome.playerId);
-        await flush(socket, welcome.playerId);
+      bounceFromHub(welcome.playerId);
+      await waitUntil(
+        () => depthLimitFailures(welcome.playerId, username).length > 0,
+        `${username}'s bounce being refused`,
+      );
 
-        const strandedIn = hooksEngine.getPlayerRoomId(welcome.playerId);
-        expect(['bounce-a', 'bounce-b']).toContain(strandedIn);
+      const strandedIn = hooksEngine.getPlayerRoomId(welcome.playerId);
+      expect(['bounce-a', 'bounce-b']).toContain(strandedIn);
 
-        const updated = nextRoomUpdate(socket);
-        const result = hooksEngine.movePlayer(welcome.playerId, 'toHub');
-        const room = await updated;
+      // The player moving themselves out — an ordinary call from outside any
+      // hook, exactly like the one that stranded them here — which is what
+      // the guard reads as "their own step" and clears the count kept
+      // against them.
+      const backToHub = hooksEngine.movePlayer(welcome.playerId, 'toHub');
+      expect(backToHub.status).toBe('moved');
+      if (backToHub.status === 'moved') {
+        expect(backToHub.room.id).toBe('hub');
+      }
 
-        expect(result).toEqual({ status: 'moved', room });
-        expect(room.id).toBe('hub');
-        // Still exactly the one failure the bounce itself produced — an
-        // ordinary move refused for a chain that already ended would add a
-        // second line here, not replace the first.
-        expect(depthLimitFailures(welcome.playerId, username)).toHaveLength(1);
-      });
+      const trapped = hooksEngine.movePlayer(welcome.playerId, 'toTrap');
+      expect(trapped.status).toBe('moved');
 
-      it('after a hook that throws, the same player moves normally again', async () => {
-        const username = 'UnwindThrowWalkerA';
-        const socket = await openHookClient();
-        const welcome = await joinHook(socket, username);
+      await waitUntil(
+        () => hooksEngine.getPlayerRoomId(welcome.playerId) === 'trap-end',
+        `${username} reaching trap-end`,
+      );
 
-        const intoThrowRoom = nextRoomUpdate(socket);
-        hooksEngine.movePlayer(welcome.playerId, 'toThrow');
-        await intoThrowRoom;
-
-        expect(hooksEngine.getPlayerRoomId(welcome.playerId)).toBe('throw-room');
-
-        const backToHub = nextRoomUpdate(socket);
-        const result = hooksEngine.movePlayer(welcome.playerId, 'toHub');
-        const room = await backToHub;
-
-        expect(result).toEqual({ status: 'moved', room });
-        expect(room.id).toBe('hub');
-        expect(depthLimitFailures(welcome.playerId, username)).toHaveLength(0);
-      });
-
-      it('running the bounce a second time gives the same bounded count as the first, so the map is not accumulating', async () => {
-        const username = 'RepeatBounceWalkerA';
-        const socket = await openHookClient();
-        const welcome = await joinHook(socket, username);
-
-        const first = collectRoomUpdates(socket);
-        bounceFromHub(welcome.playerId);
-        await flush(socket, welcome.playerId);
-        first.stop();
-        const firstCount = first.rooms.length;
-
-        // Whichever of the two the first bounce left the player in, its own
-        // exit toward the other one runs the same chain a second time —
-        // there is no need to route back through hub first.
-        const landedIn = hooksEngine.getPlayerRoomId(welcome.playerId);
-        expect(['bounce-a', 'bounce-b']).toContain(landedIn);
-        const secondDirection = landedIn === 'bounce-a' ? 'toBounceB' : 'toBounceA';
-
-        const second = collectRoomUpdates(socket);
-        hooksEngine.movePlayer(welcome.playerId, secondDirection);
-        await flush(socket, welcome.playerId);
-        second.stop();
-        const secondCount = second.rooms.length;
-
-        expect(firstCount).toBeGreaterThan(0);
-        expect(secondCount).toBe(firstCount);
-      });
+      // Still exactly the one failure the bounce produced. If the count had
+      // not been cleared by the self-move back to hub, the trapdoor's single
+      // deferred hop would have been the guard's next move past the limit,
+      // refused and logged a second time instead of completing.
+      expect(depthLimitFailures(welcome.playerId, username)).toHaveLength(1);
     });
 
-    it("two players do not share the same move-depth budget: one player's bounce leaves the other's ordinary move untouched and unlogged", async () => {
+    it("two players do not share the same count: one player's bounce leaves the other's ordinary move untouched and unlogged", async () => {
       const bouncerName = 'BudgetBouncerA';
       const ordinaryName = 'BudgetOrdinaryA';
 
@@ -1113,7 +1263,10 @@ describe('lifecycle hooks: containment and timing on a fixture world', () => {
       const ordinaryWelcome = await joinHook(ordinarySocket, ordinaryName);
 
       bounceFromHub(bouncerWelcome.playerId);
-      await flush(bouncerSocket, bouncerWelcome.playerId);
+      await waitUntil(
+        () => depthLimitFailures(bouncerWelcome.playerId, bouncerName).length > 0,
+        `${bouncerName}'s bounce being refused`,
+      );
 
       // Proof the two players actually competed for something: the bouncer
       // really did trip the guard, so the ordinary move below is a test of
