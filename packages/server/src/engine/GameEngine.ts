@@ -1,4 +1,5 @@
 import { join } from 'node:path';
+import { clearInterval, setInterval } from 'node:timers';
 
 import type {
   ChatMessage,
@@ -42,6 +43,21 @@ const DEFAULT_CLIENT_PATH = join(import.meta.dirname, '..', '..', '..', 'client'
 // throwing a player back and forth reach before the stack gives out.
 const MAX_MOVE_DEPTH = 10;
 
+// The heartbeat, in milliseconds. Every rhythm a world has is counted in these:
+// a long period — regeneration, weather, a wandering NPC — is a rule about one
+// particular game, so a world builds its own by counting pulses rather than
+// asking the engine for a second clock. 250ms is four a second, which is fast
+// enough that a delayed effect lands while the player is still looking at what
+// caused it, and slow enough that a world doing real work on every one is not
+// pressed for time.
+const DEFAULT_PULSE_MS = 250;
+
+// The ceiling a Node timer holds: the delay goes into a signed 32-bit integer of
+// milliseconds, roughly 24 days. It is not a rate anyone would choose, and it is
+// here for what Node does with a larger one — warn on stderr and fall back to
+// 1ms, turning the slowest world ever configured into the fastest.
+const MAX_PULSE_MS = 2_147_483_647;
+
 // The engine's own options, which is why they live here and not in
 // @mudloom/shared: a port, a path on the server's disk and a directory of
 // static files are none of the client's business. It grows one field at a time,
@@ -54,6 +70,10 @@ export interface GameEngineConfig {
   // Defaulted rather than required, so the template runs unconfigured; replaced
   // by anyone who wants levels, structured fields or silence under test.
   logger?: ILogger;
+  // The creator's, and it belongs with the port rather than in the world files:
+  // a contemplative game and a nervous one do not beat at the same rate, and
+  // nothing the world declares can be read before an engine exists to read it.
+  pulseMs?: number;
 }
 
 export class GameEngine implements IEngineAPI {
@@ -62,6 +82,7 @@ export class GameEngine implements IEngineAPI {
   private readonly gamePath: string;
   private readonly clientPath: string;
   private readonly logger: ILogger;
+  private readonly pulseMs: number;
   // Built empty and filled by loadWorld(), so an engine that has not loaded
   // holds a world with no rooms rather than no world at all.
   private readonly world = new WorldManager();
@@ -79,6 +100,21 @@ export class GameEngine implements IEngineAPI {
   // a transport left behind is the one the next start() would orphan.
   private transport: Server | undefined = undefined;
   private connections: ConnectionHandler | undefined = undefined;
+  // The loop that beats the world, held for exactly as long as the transport
+  // above and for the same reason: it is what a running engine has, and the one
+  // left behind is the one the next start() would have no way to reach and
+  // stop(). ReturnType rather than a named handle type, so the field can only
+  // ever hold what this module's own setInterval returned.
+  private pulseTimer: ReturnType<typeof setInterval> | undefined = undefined;
+  // Which pulse the current run is on, monotonic from zero and never reset by
+  // anything but a start(). It counts the run and not the object's life: stop()
+  // disconnects every player and empties every room, and between it and the next
+  // start() an unknown stretch of real time passes with nothing beating, so a
+  // count carried across would claim a continuity the world did not have — one
+  // step of a world's own rhythm spanning a night the server spent down. A
+  // number and not a flag, because what a world will count against this is
+  // several rhythms at once, and only a count can tell them apart.
+  private pulseCount = 0;
   // A fact about the world rather than about the transport, which is why stop()
   // leaves it alone: closing a port does not unload the rooms.
   private worldLoaded = false;
@@ -97,6 +133,7 @@ export class GameEngine implements IEngineAPI {
     this.gamePath = config.gamePath;
     this.clientPath = config.clientPath ?? DEFAULT_CLIENT_PATH;
     this.logger = config.logger ?? consoleLogger;
+    this.pulseMs = resolvePulseMs(config.pulseMs, this.name);
     this.parser = new CommandParser(this.commands, this.logger);
 
     // Here and not in loadWorld(), so the engine's three are in before anything
@@ -230,13 +267,68 @@ export class GameEngine implements IEngineAPI {
     // pieces reachable and stop() unwinds them through the one shutdown path.
     this.transport = transport;
 
+    // Zeroed here rather than in stop(), so the origin of the count is the
+    // moment the run began: a stopped engine still answers with the number of
+    // pulses its last run reached, which is a fact worth reading, and the next
+    // start() is what discards it.
+    this.pulseCount = 0;
+
+    // Started on the same synchronous stretch as the field above and cleared by
+    // the same stop(), which is the whole of why there can never be two. The
+    // only way past the throw at the top of this method is with no transport
+    // held, and the transport is held before anything is awaited — so a second
+    // start(), even one racing the first, turns back before reaching this line,
+    // and a stop() arriving while listen() is still pending clears a loop that
+    // is already running rather than one that is about to be.
+    //
+    // Synchronous body, and it stays that way when something is attached to it.
+    // setInterval never awaits what it called, so an asynchronous pulse would
+    // let a slow one still be running when the next fires: two of them inside
+    // the world at once, reading each other's half-finished state, with the
+    // count advancing past work that has not happened. Kept synchronous, a
+    // pulse that overruns simply delays the next one — Node does not stack
+    // interval callbacks — and the world falls behind in seconds without ever
+    // falling apart. Whatever runs here will hand world-authored code to the
+    // hook containment, which returns void and swallows the promise an async
+    // hook hands back, so that stays true even then.
+    //
+    // The period drifts, and that is accepted rather than corrected. Nothing
+    // reads a pulse number as a timestamp: it is the unit a world counts its own
+    // rhythms in, so what has to hold is that pulses are equal to each other and
+    // near the configured rate, not that the thousandth one lands on an exact
+    // second. Correcting would mean firing the body twice to catch up after a
+    // pause the host imposed, and two pulses in one moment is precisely the
+    // thing the count exists to make visible.
+    this.pulseTimer = setInterval(() => {
+      this.pulseCount += 1;
+      // The seam. Nothing beats yet, and nothing is generalised here against a
+      // shape that does not exist: the first consumer arrives next, and brings
+      // with it the containment that world-authored code has to run behind.
+    }, this.pulseMs);
+
     await transport.listen(this.port);
   }
 
   // Safe and quiet on an engine that never started, so a startup that failed
   // halfway and a signal that arrived before start() both unwind through here.
   async stop(): Promise<void> {
-    // The transport first: it disconnects the clients, so nothing new reaches
+    // Cleared first, and not as housekeeping. An interval is a handle the event
+    // loop counts, so one left behind holds the process open with nothing to
+    // serve: a server that ignores the signal asking it to leave, and a test run
+    // that never returns — which is not a red test but no answer at all.
+    // unref() would buy the exit at the price of the opposite fault, a process
+    // free to disappear while its world is still beating, which is worse; so the
+    // loop is stopped outright and the field emptied to say that it was.
+    //
+    // Before the await below rather than after it, because that await yields: a
+    // pulse firing in the gap would be new work starting inside a shutdown,
+    // against rooms the lines under it are in the middle of emptying. The two
+    // ways work enters a running engine are a socket and this loop, and both are
+    // shut here before anything is taken apart.
+    clearInterval(this.pulseTimer);
+    this.pulseTimer = undefined;
+
+    // The transport next: it disconnects the clients, so nothing new reaches
     // the handler after the indexes below have been emptied.
     await this.transport?.close();
 
@@ -257,6 +349,16 @@ export class GameEngine implements IEngineAPI {
   // the caller has to be able to find out what it picked.
   getPort(): number {
     return this.transport?.getPort() ?? this.port;
+  }
+
+  // Which pulse this run is on, in the shape of getPort() above: a fact about a
+  // running engine that a caller may ask for. Deliberately not on IEngineAPI —
+  // that interface is what world-authored code holds, and this change does not
+  // touch the contract; the world reads the pulse when there is something for it
+  // to read it from. Zero on an engine that has not started yet, and the last
+  // count reached on one that has stopped.
+  getPulseCount(): number {
+    return this.pulseCount;
   }
 
   sendTo(playerId: string, output: GameOutput): void {
@@ -514,4 +616,32 @@ export class GameEngine implements IEngineAPI {
   getCommands(): readonly ICommandDef[] {
     return this.commands.getAll();
   }
+}
+
+// Thrown rather than repaired, and in the constructor rather than at the first
+// setInterval: this number comes from the creator's own source, so a bad one is
+// a mistake in a file they can open, while a quiet fallback to the default
+// leaves a game beating at a rate nobody chose and the mistake alive in
+// production. Failing here also fails before start() has bound anything, so
+// there is nothing half-running to unwind.
+//
+// Zero and negative are refused because setInterval reads them as "as soon as
+// possible", which is a busy loop wearing the costume of a period; NaN is
+// refused for the same reason, since it is what a delay that could not be parsed
+// arrives as; and anything past the ceiling is refused because Node's own answer
+// to it is a warning on stderr and a 1ms delay. All three are the same failure
+// to a creator — a rate that is not a rate — so they get one message, and it
+// carries the value they wrote and the range that would have been accepted.
+function resolvePulseMs(configured: number | undefined, name: string): number {
+  const pulseMs = configured ?? DEFAULT_PULSE_MS;
+
+  if (!Number.isFinite(pulseMs) || pulseMs <= 0 || pulseMs > MAX_PULSE_MS) {
+    throw new Error(
+      `Engine '${name}' was given a pulseMs of ${pulseMs}, which is not a rate it can ` +
+        `beat at. Give it a number of milliseconds between 1 and ${MAX_PULSE_MS}, or leave it ` +
+        `out for ${DEFAULT_PULSE_MS}.`,
+    );
+  }
+
+  return pulseMs;
 }
