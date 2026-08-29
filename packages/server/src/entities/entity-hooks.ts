@@ -84,7 +84,14 @@ export type EntityHook = NonNullable<IRoomDef['onEnter']>;
 // wrong property is worse than none — it reads as certain, and it sends the
 // creator to a file that is fine.
 export interface RunHookOptions {
-  hook: EntityHook;
+  // The call itself rather than the hook plus its arguments, because the
+  // callee's shape is none of this function's business: what it contains is
+  // "run something the creator wrote and catch both ways it can fail", and
+  // that argument holds whatever the signature is. onEnter is handed a player,
+  // onPulse a number, and onInteract will be handed something else again —
+  // one thunk covers all three, where a union of signatures would grow a
+  // branch per entity and put the shape of every future hook in this file.
+  invoke: () => unknown;
   // The property as written in the definition — 'onEnter'. Passed rather than
   // read off the function, which carries whatever name it was declared under:
   // an arrow assigned to the property has the property's, and one handed back
@@ -97,13 +104,16 @@ export interface RunHookOptions {
   // structured logger can filter on entity=Room and cannot on prose.
   entity: string;
   entityId: string;
-  playerId: string;
-  engine: IEngineAPI;
+  // Absent for a hook that has no player, which onPulse is: a room pulses with
+  // nobody standing in it. Left out of the line entirely rather than reported
+  // as `player=undefined`, which would read as a player the engine lost track
+  // of instead of a question that was never asked.
+  playerId?: string;
   logger: ILogger;
 }
 
 export function runHook(options: RunHookOptions): void {
-  const { hook, hookName, entity, entityId, playerId, engine, logger } = options;
+  const { invoke, hookName, entity, entityId, playerId, logger } = options;
 
   // Logged, and nothing else — the one place this parts company with a failed
   // command. A command is an answer somebody is waiting on; a hook is not. The
@@ -117,8 +127,8 @@ export function runHook(options: RunHookOptions): void {
       // hook failed" is something they can only go looking for.
       entity,
       id: entityId,
+      ...(playerId === undefined ? {} : { player: playerId }),
       hook: hookName,
-      player: playerId,
       error: messageOf(error),
     });
   };
@@ -126,7 +136,7 @@ export function runHook(options: RunHookOptions): void {
   let result: unknown;
 
   try {
-    result = hook(playerId, engine);
+    result = invoke();
   } catch (error) {
     // Whatever the hook belonged to — a move, a login, a disconnect — carries
     // on from here exactly as if it had returned normally (§8.1). A room that

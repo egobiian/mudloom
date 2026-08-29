@@ -301,9 +301,21 @@ export class GameEngine implements IEngineAPI {
     // thing the count exists to make visible.
     this.pulseTimer = setInterval(() => {
       this.pulseCount += 1;
-      // The seam. Nothing beats yet, and nothing is generalised here against a
-      // shape that does not exist: the first consumer arrives next, and brings
-      // with it the containment that world-authored code has to run behind.
+
+      // Only the rooms that declared a hook, in the order they loaded, and both
+      // halves are the world manager's doing: it collected them once at load,
+      // so a world of ten thousand rooms costs this loop exactly as much as a
+      // world of four with the same two hooks in it.
+      //
+      // Every room is visited even when one of them fails, because each call is
+      // contained on the other side of runPulseHook: a room whose hook throws
+      // loses its own beat and none of anybody else's. Nothing is awaited here
+      // either — the containment swallows the promise an async hook hands back,
+      // which is what keeps this body synchronous and one pulse from ever
+      // overlapping the next.
+      for (const room of this.world.getPulsingRooms()) {
+        room.runPulseHook(this.pulseCount, this, this.logger);
+      }
     }, this.pulseMs);
 
     await transport.listen(this.port);
