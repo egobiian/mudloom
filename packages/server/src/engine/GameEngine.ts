@@ -32,6 +32,16 @@ const DEFAULT_PORT = 3000;
 // working directory, which differs between launch modes.
 const DEFAULT_CLIENT_PATH = join(import.meta.dirname, '..', '..', '..', 'client', 'dist');
 
+// How many of one player's moves may be in flight at once. The move a player
+// asked for is the first; every hook that moves them again while it runs is
+// another on the same stack, so this is the length of the longest chain of
+// rooms a world may pass a player straight through. Ten is far past anything a
+// world does on purpose — a trapdoor dropping into a trapdoor is two, and a
+// world wanting a longer slide is describing a journey it should move the
+// player to the end of — and far short of the thousand-odd steps two rooms
+// throwing a player back and forth reach before the stack gives out.
+const MAX_MOVE_DEPTH = 10;
+
 // The engine's own options, which is why they live here and not in
 // @mudloom/shared: a port, a path on the server's disk and a directory of
 // static files are none of the client's business. It grows one field at a time,
@@ -72,6 +82,14 @@ export class GameEngine implements IEngineAPI {
   // A fact about the world rather than about the transport, which is why stop()
   // leaves it alone: closing a port does not unload the rooms.
   private worldLoaded = false;
+  // How deep the move chain of each player who has one right now runs, and only
+  // for as long as they have one: an entry appears when a move starts and is
+  // gone by the time the outermost one returns, so a resting engine holds an
+  // empty map. Keyed by player because a chain belongs to one — two players
+  // moving must not spend each other's allowance — and held on the engine
+  // rather than on Player because depth is a fact about an operation in
+  // progress, not about the character, and nothing outside movePlayer reads it.
+  private readonly moveDepth = new Map<string, number>();
 
   constructor(config: GameEngineConfig) {
     this.name = config.name;
@@ -194,6 +212,18 @@ export class GameEngine implements IEngineAPI {
       onCommand: (playerId, input) => {
         this.parser.execute(playerId, input, this);
       },
+      // The handler fires a hook at login and at disconnect, and holds two of
+      // the three arguments one takes: the player, and a logger that is this
+      // one. The third is an IEngineAPI, which is this engine — so it is
+      // supplied here rather than handed over, for the same reason as the
+      // parser above. Both still call Room's own method, so there is one route
+      // to the containment and movePlayer below takes it too (§8.1).
+      runEnterHook: (room, playerId) => {
+        room.runEnterHook(playerId, this, this.logger);
+      },
+      runLeaveHook: (room, playerId) => {
+        room.runLeaveHook(playerId, this, this.logger);
+      },
     });
 
     // Held before listen() rather than after, so a bind that fails leaves both
@@ -289,6 +319,54 @@ export class GameEngine implements IEngineAPI {
   // in memory, and the one call that is allowed to answer with a promise is
   // contained below rather than awaited.
   movePlayer(playerId: string, direction: string, options?: MoveOptions): MoveResult {
+    // The one counter in this method, and it guards against a mistake rather
+    // than offering a feature. A destination's onEnter runs before the move
+    // returns, and moving the player again is exactly what a trapdoor or a
+    // current is — so a room whose hook moves a player into a room whose hook
+    // moves them back re-enters this call on the same stack, and stops only
+    // when the stack runs out, having sent the client a thousand room:updates
+    // on the way. Depth is what is wrong there and not re-entrance, so depth is
+    // what is bounded: chained trapdoors go on working, and a bounce is refused
+    // after a handful of steps instead of reporting itself as a stack overflow.
+    const depth = this.moveDepth.get(playerId) ?? 0;
+    if (depth >= MAX_MOVE_DEPTH) {
+      // broken-world, because that is what this is: the player asked for one
+      // step and the world would not let them stop, which they can neither
+      // cause nor fix. The room and the direction name the last hook in the
+      // chain, which is where a creator starts reading; the limit is here so
+      // the number they hit is not one they have to go and find.
+      const stuck = this.connections?.getPlayer(playerId);
+      this.logger.error('Stopped a chain of hooks that kept moving the same player', {
+        player: stuck?.username ?? playerId,
+        room: stuck?.currentRoomId,
+        direction,
+        limit: MAX_MOVE_DEPTH,
+      });
+      return { status: 'broken-world' };
+    }
+
+    this.moveDepth.set(playerId, depth + 1);
+
+    try {
+      return this.performMove(playerId, direction, options);
+    } finally {
+      // Restored to what it was rather than decremented, in a finally around
+      // the one call: every way out of the move below — five returns, and a
+      // throw from anything the containment does not sit in front of — leaves
+      // through here, or the second time this player walked anywhere they
+      // would be refused for a chain that ended long ago.
+      if (depth === 0) {
+        this.moveDepth.delete(playerId);
+      } else {
+        this.moveDepth.set(playerId, depth);
+      }
+    }
+  }
+
+  // Split out from the guard above rather than wrapped inside it, so that the
+  // finally covers each of the returns below by construction instead of by
+  // whoever writes the sixth one remembering that it has to.
+  private performMove(playerId: string, direction: string, options?: MoveOptions): MoveResult {
     const connections = this.connections;
 
     // A player who disconnected between typing a direction and this running,
@@ -344,9 +422,12 @@ export class GameEngine implements IEngineAPI {
       return { status: 'broken-world' };
     }
 
-    // Phase 7 runs the origin's onLeave here, before anything below moves the
-    // player, so the hook still sees them standing in the room they are leaving
-    // (§8.1).
+    // Below every failure above and above every change below, which is both
+    // halves of when a farewell is owed: the move is certain from here, so a
+    // no-exit or a dangling exit never says goodbye for a player who did not
+    // go, and nothing has moved yet, so the hook still finds them in the
+    // origin's occupant list and in its broadcast group (§8.1).
+    origin.runLeaveHook(player.id, this, this.logger);
 
     origin.removePlayer(player.id);
     destination.addPlayer(player.id);
@@ -395,9 +476,12 @@ export class GameEngine implements IEngineAPI {
       socket.emit('game:output', { type: 'narrative', content: destination.name });
     }
 
-    // Phase 7 runs the destination's onEnter here, last of everything above:
-    // the player already belongs to exactly one room, and whatever the hook
-    // prints arrives behind the room it happens in (§8.1).
+    // Last of everything above, the announce included, so the hook looks at a
+    // player who belongs to exactly one room and speaks behind the name of the
+    // room they are in (§8.1). That order is what MoveOptions.announce is on
+    // the engine for: a command narrating after movePlayer returned would be
+    // narrating after this line, and no command could put itself in front of it.
+    destination.runEnterHook(player.id, this, this.logger);
 
     return { status: 'moved', room };
   }

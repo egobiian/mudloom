@@ -1,8 +1,17 @@
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
-import type { GameOutput, IRoomState, PlayerNotification, WelcomePayload } from '@mudloom/shared';
+import type {
+  GameOutput,
+  IEngineAPI,
+  IRoomState,
+  MoveResult,
+  PlayerNotification,
+  WelcomePayload,
+} from '@mudloom/shared';
 import { PROTOCOL_VERSION } from '@mudloom/shared';
 import { io as ioClient } from 'socket.io-client';
 import type { Socket } from 'socket.io-client';
@@ -15,11 +24,22 @@ import { GameEngine } from '../packages/server/src/engine/GameEngine.ts';
 import type { ILogger } from '../packages/server/src/logging/logger.ts';
 
 // Read-only, the same reasoning tests/navigation.test.ts gives for its own
-// imports of game/rooms/*.ts: the two rooms this file's moves run between,
-// named so the expected display names are read out of the real world rather
-// than duplicated as string literals that could drift.
+// imports of game/rooms/*.ts: the three rooms this file's moves run between or
+// quotes a hook's own output from, named so the expected display names and
+// prose are read out of the real world rather than duplicated as string
+// literals that could drift.
+import darkCaveDef from '../game/rooms/dark-cave.ts';
 import tavernDef from '../game/rooms/tavern.ts';
 import townSquareDef from '../game/rooms/town-square.ts';
+
+// This suite assumes game/rooms/dark-cave.ts declares an onEnter hook — the
+// same reasoning tests/navigation.test.ts gives for narrowing tavernDef's own
+// optional fields: real today, and a fixture that stopped declaring one
+// should fail this suite loudly rather than let it skip past in silence.
+if (darkCaveDef.onEnter === undefined) {
+  throw new Error('This suite assumes game/rooms/dark-cave.ts declares an onEnter hook.');
+}
+const darkCaveOnEnter = darkCaveDef.onEnter;
 
 // Injected so the suite never prints the engine's own output, the same
 // reasoning tests/navigation.test.ts and tests/multiplayer.test.ts give.
@@ -36,6 +56,241 @@ const silentLogger: ILogger = {
 // its own to author, and the real one already has the town-square/tavern
 // pair every scenario here moves a player between.
 const gamePath = join(import.meta.dirname, '..', 'game');
+
+// A minimal IEngineAPI whose only live method is sendTo, used once below to
+// invoke darkCaveDef.onEnter directly and capture the exact GameOutput it
+// produces — the same reasoning tests/commands.test.ts's createFakeEngine
+// gives for its own stand-in: reading a real hook's output instead of
+// duplicating its prose as a string literal that could drift.
+function captureHookOutput(
+  hook: (playerId: string, engine: IEngineAPI) => void,
+  playerId: string,
+): GameOutput | undefined {
+  let captured: GameOutput | undefined;
+  const stub: IEngineAPI = {
+    sendTo: (_playerId, output) => {
+      captured = output;
+    },
+    broadcastToRoom: () => {},
+    getPlayer: () => undefined,
+    getPlayerRoomId: () => undefined,
+    getRoom: () => undefined,
+    broadcastChat: () => {},
+    movePlayer: () => ({ status: 'no-player' }),
+    getCommands: () => [],
+  };
+
+  hook(playerId, stub);
+  return captured;
+}
+
+// Duplicated from tests/commands.test.ts's own createRecordingLogger rather
+// than imported: each suite in this repository builds its own doubles, and
+// this file's log-content case only ever needs the one level — a creator
+// wants the room and the hook a failure came from, not a sentence about it.
+interface LogCall {
+  message: string;
+  data: Record<string, unknown> | undefined;
+}
+
+interface RecordingLogger extends ILogger {
+  readonly errorCalls: LogCall[];
+}
+
+function createRecordingLogger(): RecordingLogger {
+  const errorCalls: LogCall[] = [];
+
+  return {
+    debug: () => {},
+    info: () => {},
+    warn: () => {},
+    errorCalls,
+    error: (message, data) => errorCalls.push({ message, data }),
+  };
+}
+
+// The fixture world for the misbehaving-hook cases further down, written to a
+// temporary directory outside the repository — the same reasoning
+// tests/navigation.test.ts gives for its own 'broken-world' fixture. The
+// shipped world's one hook behaves; these four rooms exist because a throwing
+// hook and a rejecting one need a world of their own, and because onLeave and
+// onEnter both have to report what they saw in order to prove the timing
+// §8.1 describes.
+const HUB_ROOM_SOURCE = `
+export default {
+  id: 'hub',
+  name: 'Hub',
+  start: true,
+  exits: {
+    toRecord: 'record-room',
+    toThrow: 'throw-room',
+    toReject: 'reject-room',
+    toGhost: 'ghost-room',
+    toTrap: 'trap-room',
+    toChainA: 'chain-a',
+    toBounceA: 'bounce-a',
+  },
+  onLeave(playerId, engine) {
+    const hub = engine.getRoom('hub');
+    const record = engine.getRoom('record-room');
+    const inHub = hub !== undefined && hub.players.some((player) => player.id === playerId);
+    const inRecord = record !== undefined && record.players.some((player) => player.id === playerId);
+    engine.broadcastToRoom('hub', {
+      type: 'info',
+      content:
+        'HOOK onLeave hub player=' + playerId +
+        ' roomIdNow=' + engine.getPlayerRoomId(playerId) +
+        ' inHub=' + inHub +
+        ' inRecord=' + inRecord,
+    });
+  },
+};
+`;
+
+const RECORD_ROOM_SOURCE = `
+export default {
+  id: 'record-room',
+  name: 'Record Room',
+  exits: {},
+  onEnter(playerId, engine) {
+    const hub = engine.getRoom('hub');
+    const record = engine.getRoom('record-room');
+    const inHub = hub !== undefined && hub.players.some((player) => player.id === playerId);
+    const inRecord = record !== undefined && record.players.some((player) => player.id === playerId);
+    engine.sendTo(playerId, {
+      type: 'info',
+      content:
+        'HOOK onEnter record-room player=' + playerId +
+        ' roomIdNow=' + engine.getPlayerRoomId(playerId) +
+        ' inHub=' + inHub +
+        ' inRecord=' + inRecord,
+    });
+  },
+};
+`;
+
+const THROW_ROOM_SOURCE = `
+export default {
+  id: 'throw-room',
+  name: 'Throw Room',
+  exits: {
+    toHub: 'hub',
+  },
+  onEnter() {
+    throw new Error('deliberate synchronous failure from throw-room onEnter');
+  },
+};
+`;
+
+const REJECT_ROOM_SOURCE = `
+export default {
+  id: 'reject-room',
+  name: 'Reject Room',
+  exits: {},
+  async onEnter() {
+    throw new Error('deliberate asynchronous rejection from reject-room onEnter');
+  },
+};
+`;
+
+// The remaining six rooms below exist for MAX_MOVE_DEPTH alone: a hook that
+// moves the player is a supported feature (a trapdoor, a current), and these
+// are that feature exercised three ways — one hop, a chain of hops, and two
+// rooms that never stop handing the player back — so the bound on depth has
+// something to bound without a single test standing in for all three shapes.
+
+// One hop: onEnter moves the player again itself, straight through to
+// trap-end, which declares no hook of its own and is where the chain ends.
+const TRAP_ROOM_SOURCE = `
+export default {
+  id: 'trap-room',
+  name: 'Trap Room',
+  exits: {
+    toTrapEnd: 'trap-end',
+  },
+  onEnter(playerId, engine) {
+    engine.movePlayer(playerId, 'toTrapEnd');
+  },
+};
+`;
+
+const TRAP_END_ROOM_SOURCE = `
+export default {
+  id: 'trap-end',
+  name: 'Trap End',
+  exits: {},
+};
+`;
+
+// A chain of three: each of the first two hands the player straight to the
+// next, and the third declares no hook, which is what makes it the end of the
+// line rather than another link.
+const CHAIN_A_ROOM_SOURCE = `
+export default {
+  id: 'chain-a',
+  name: 'Chain A',
+  exits: {
+    toChainB: 'chain-b',
+  },
+  onEnter(playerId, engine) {
+    engine.movePlayer(playerId, 'toChainB');
+  },
+};
+`;
+
+const CHAIN_B_ROOM_SOURCE = `
+export default {
+  id: 'chain-b',
+  name: 'Chain B',
+  exits: {
+    toChainC: 'chain-c',
+  },
+  onEnter(playerId, engine) {
+    engine.movePlayer(playerId, 'toChainC');
+  },
+};
+`;
+
+const CHAIN_C_ROOM_SOURCE = `
+export default {
+  id: 'chain-c',
+  name: 'Chain C',
+  exits: {},
+};
+`;
+
+// Two rooms that hand the player straight back to each other — the case
+// MAX_MOVE_DEPTH exists for. Each also keeps a toHub exit of its own,
+// untouched by either onEnter, so a test can walk the same player out again
+// once the bounce has run its course, whichever of the two they were left
+// standing in.
+const BOUNCE_A_ROOM_SOURCE = `
+export default {
+  id: 'bounce-a',
+  name: 'Bounce A',
+  exits: {
+    toBounceB: 'bounce-b',
+    toHub: 'hub',
+  },
+  onEnter(playerId, engine) {
+    engine.movePlayer(playerId, 'toBounceB');
+  },
+};
+`;
+
+const BOUNCE_B_ROOM_SOURCE = `
+export default {
+  id: 'bounce-b',
+  name: 'Bounce B',
+  exits: {
+    toBounceA: 'bounce-a',
+    toHub: 'hub',
+  },
+  onEnter(playerId, engine) {
+    engine.movePlayer(playerId, 'toBounceA');
+  },
+};
+`;
 
 type TestSocket = Socket;
 
@@ -100,6 +355,12 @@ describe('room lifecycle notifications', () => {
   function nextRoomUpdate(socket: TestSocket): Promise<IRoomState> {
     return new Promise((resolve) => {
       socket.once('room:update', (room: IRoomState) => resolve(room));
+    });
+  }
+
+  function nextOutput(socket: TestSocket): Promise<GameOutput> {
+    return new Promise((resolve) => {
+      socket.once('game:output', (output: GameOutput) => resolve(output));
     });
   }
 
@@ -272,6 +533,600 @@ describe('room lifecycle notifications', () => {
       await flush(c, cWelcome.playerId);
 
       expect(leftOnC).toHaveLength(0);
+    });
+  });
+
+  describe("the shipped world's dark-cave onEnter hook", () => {
+    it('runs on arrival and delivers its own output to the player entering the room', async () => {
+      const expected = captureHookOutput(darkCaveOnEnter, 'probe-player');
+      if (expected === undefined) {
+        throw new Error('Expected game/rooms/dark-cave.ts onEnter to call sendTo.');
+      }
+
+      const socket = await openClient();
+      const welcome = await joinAndAwaitWelcome(socket, 'CaveWalkerA');
+
+      const toForest = nextRoomUpdate(socket);
+      engine.movePlayer(welcome.playerId, 'east');
+      await toForest;
+
+      const hookOutput = nextOutput(socket);
+      engine.movePlayer(welcome.playerId, 'northeast');
+      const output = await hookOutput;
+
+      expect(output).toEqual(expected);
+    });
+
+    it("delivers the destination's announced name before the hook's own output", async () => {
+      const socket = await openClient();
+      const welcome = await joinAndAwaitWelcome(socket, 'CaveWalkerB');
+
+      const toForest = nextRoomUpdate(socket);
+      engine.movePlayer(welcome.playerId, 'east');
+      await toForest;
+
+      const outputs: GameOutput[] = [];
+      socket.on('game:output', (output: GameOutput) => outputs.push(output));
+
+      engine.movePlayer(welcome.playerId, 'northeast', { announce: true });
+      await flush(socket, welcome.playerId);
+
+      const real = outputs.filter((output) => output.content !== 'flush');
+      expect(real).toHaveLength(2);
+      expect(real[0]?.content).toBe(darkCaveDef.name);
+      expect(real[1]?.content).not.toBe(darkCaveDef.name);
+    });
+  });
+});
+
+// A world of this suite's own, because the shipped world's one hook behaves —
+// throwing and rejecting hooks, and hooks that report what they saw, need
+// rooms written for the purpose. Built in a temporary directory outside the
+// repository, the same reasoning tests/navigation.test.ts gives for its own
+// 'broken-world' fixture, and torn down the same way.
+describe('lifecycle hooks: containment and timing on a fixture world', () => {
+  let hooksEngine: GameEngine;
+  let hooksPort: number;
+  let hooksDir: string;
+  let hooksLogger: RecordingLogger;
+  const hookClients: TestSocket[] = [];
+
+  beforeAll(async () => {
+    hooksDir = await mkdtemp(join(tmpdir(), 'mudloom-hooks-'));
+    await mkdir(join(hooksDir, 'rooms'));
+    // Empty rather than absent, the same reasoning tests/navigation.test.ts
+    // gives for its own broken-world fixture: CommandLoader only fails on a
+    // missing directory, and every move below goes through engine.movePlayer
+    // directly, so no command is ever typed.
+    await mkdir(join(hooksDir, 'commands'));
+    await writeFile(join(hooksDir, 'rooms', 'hub.ts'), HUB_ROOM_SOURCE, 'utf8');
+    await writeFile(join(hooksDir, 'rooms', 'record-room.ts'), RECORD_ROOM_SOURCE, 'utf8');
+    await writeFile(join(hooksDir, 'rooms', 'throw-room.ts'), THROW_ROOM_SOURCE, 'utf8');
+    await writeFile(join(hooksDir, 'rooms', 'reject-room.ts'), REJECT_ROOM_SOURCE, 'utf8');
+    await writeFile(join(hooksDir, 'rooms', 'trap-room.ts'), TRAP_ROOM_SOURCE, 'utf8');
+    await writeFile(join(hooksDir, 'rooms', 'trap-end.ts'), TRAP_END_ROOM_SOURCE, 'utf8');
+    await writeFile(join(hooksDir, 'rooms', 'chain-a.ts'), CHAIN_A_ROOM_SOURCE, 'utf8');
+    await writeFile(join(hooksDir, 'rooms', 'chain-b.ts'), CHAIN_B_ROOM_SOURCE, 'utf8');
+    await writeFile(join(hooksDir, 'rooms', 'chain-c.ts'), CHAIN_C_ROOM_SOURCE, 'utf8');
+    await writeFile(join(hooksDir, 'rooms', 'bounce-a.ts'), BOUNCE_A_ROOM_SOURCE, 'utf8');
+    await writeFile(join(hooksDir, 'rooms', 'bounce-b.ts'), BOUNCE_B_ROOM_SOURCE, 'utf8');
+
+    // Recording rather than silent, because one test below reads the entity,
+    // the id and the hook name a failure was logged with — a creator has to be
+    // sent to the property in the file they wrote, and that is the only way to
+    // check they would be.
+    hooksLogger = createRecordingLogger();
+    hooksEngine = new GameEngine({
+      name: 'Hooks Test World',
+      port: 0,
+      gamePath: hooksDir,
+      logger: hooksLogger,
+    });
+    await hooksEngine.loadWorld();
+    await hooksEngine.start();
+    hooksPort = hooksEngine.getPort();
+  });
+
+  afterAll(async () => {
+    for (const client of hookClients) {
+      client.close();
+    }
+    await hooksEngine.stop();
+    await rm(hooksDir, { recursive: true, force: true });
+  });
+
+  function openHookClient(): Promise<TestSocket> {
+    return new Promise((resolve, reject) => {
+      const socket: TestSocket = ioClient(`http://localhost:${hooksPort}`, {
+        reconnection: false,
+        transports: ['websocket'],
+      });
+      hookClients.push(socket);
+      socket.once('connect', () => resolve(socket));
+      socket.once('connect_error', (error: Error) => reject(error));
+    });
+  }
+
+  // resumeId is a separate parameter rather than folded into one payload
+  // object the caller assembles, because exactOptionalPropertyTypes rejects
+  // an explicit `resumeId: undefined` — the plain join below has to omit the
+  // key entirely rather than set it to nothing.
+  function joinHook(
+    socket: TestSocket,
+    username: string,
+    resumeId?: string,
+  ): Promise<WelcomePayload> {
+    return new Promise((resolve) => {
+      socket.once('game:welcome', (payload: WelcomePayload) => resolve(payload));
+      if (resumeId === undefined) {
+        socket.emit('player:join', { username, protocol: PROTOCOL_VERSION });
+      } else {
+        socket.emit('player:join', { username, protocol: PROTOCOL_VERSION, resumeId });
+      }
+    });
+  }
+
+  function nextRoomUpdate(socket: TestSocket): Promise<IRoomState> {
+    return new Promise((resolve) => {
+      socket.once('room:update', (room: IRoomState) => resolve(room));
+    });
+  }
+
+  // The same deterministic flush the suite above reuses from
+  // tests/navigation.test.ts: a message sent straight to this player travels
+  // the one connection they hold, arriving after anything already on its way
+  // to them, so its arrival is what turns "nothing yet" into "nothing at
+  // all" without a timer.
+  function flush(socket: TestSocket, playerId: string): Promise<void> {
+    return new Promise((resolve) => {
+      socket.on('game:output', (output: GameOutput) => {
+        if (output.content === 'flush') {
+          resolve();
+        }
+      });
+      hooksEngine.sendTo(playerId, { type: 'info', content: 'flush' });
+    });
+  }
+
+  describe('onEnter throws synchronously', () => {
+    it('does not crash the engine, and the move it fired inside still completes', async () => {
+      const socket = await openHookClient();
+      const welcome = await joinHook(socket, 'ThrowWalkerA');
+
+      const updated = nextRoomUpdate(socket);
+      let result: MoveResult | undefined;
+      expect(() => {
+        result = hooksEngine.movePlayer(welcome.playerId, 'toThrow');
+      }).not.toThrow();
+      const room = await updated;
+
+      expect(result).toEqual({ status: 'moved', room });
+      expect(room.id).toBe('throw-room');
+
+      const destination = hooksEngine.getRoom('throw-room');
+      const origin = hooksEngine.getRoom('hub');
+      expect(destination?.players.some((player) => player.id === welcome.playerId)).toBe(true);
+      expect(origin?.players.some((player) => player.id === welcome.playerId)).toBe(false);
+    });
+
+    it('logs the failure naming the room and the hook, not just that one failed', async () => {
+      const socket = await openHookClient();
+      const welcome = await joinHook(socket, 'ThrowWalkerB');
+
+      const updated = nextRoomUpdate(socket);
+      hooksEngine.movePlayer(welcome.playerId, 'toThrow');
+      await updated;
+
+      const failure = hooksLogger.errorCalls.find((call) => call.data?.player === welcome.playerId);
+      expect(failure?.message).toBe('Hook failed');
+      expect(failure?.data?.entity).toBe('Room');
+      expect(failure?.data?.id).toBe('throw-room');
+      expect(failure?.data?.hook).toBe('onEnter');
+    });
+  });
+
+  describe('onEnter is async and rejects', () => {
+    it('does not crash the engine — the rejection is actually awaited, not outrun', async () => {
+      const socket = await openHookClient();
+      const welcome = await joinHook(socket, 'RejectWalkerA');
+
+      // Armed before the move: an unhandled rejection surfaces on a later
+      // turn of the microtask queue, so a check made only afterwards could
+      // pass while the process was already scheduled to crash — the same
+      // reasoning tests/commands.test.ts gives for its own async containment
+      // test.
+      let unhandled: unknown;
+      const onUnhandledRejection = (reason: unknown): void => {
+        unhandled = reason;
+      };
+      process.once('unhandledRejection', onUnhandledRejection);
+
+      const updated = nextRoomUpdate(socket);
+      let result: MoveResult | undefined;
+      expect(() => {
+        result = hooksEngine.movePlayer(welcome.playerId, 'toReject');
+      }).not.toThrow();
+      const room = await updated;
+
+      // runHook attaches .catch() synchronously, but the rejection it handles
+      // is only delivered on a later turn of the microtask queue — this is
+      // the turn the containment has to have run by, and the turn an
+      // unhandled rejection would fire on if nothing had caught it.
+      await new Promise((resolve) => setImmediate(resolve));
+
+      process.off('unhandledRejection', onUnhandledRejection);
+
+      expect(unhandled).toBeUndefined();
+      expect(result).toEqual({ status: 'moved', room });
+      const destination = hooksEngine.getRoom('reject-room');
+      expect(destination?.players.some((player) => player.id === welcome.playerId)).toBe(true);
+    });
+  });
+
+  describe('a move between two well-behaved rooms', () => {
+    it('has onLeave see the origin and onEnter see the destination — never both, never neither', async () => {
+      const socket = await openHookClient();
+      const welcome = await joinHook(socket, 'RecordWalkerA');
+
+      const leaveSeen = new Promise<GameOutput>((resolve) => {
+        socket.on('game:output', function onOutput(output: GameOutput) {
+          if (output.content.startsWith('HOOK onLeave hub')) {
+            socket.off('game:output', onOutput);
+            resolve(output);
+          }
+        });
+      });
+      const enterSeen = new Promise<GameOutput>((resolve) => {
+        socket.on('game:output', function onOutput(output: GameOutput) {
+          if (output.content.startsWith('HOOK onEnter record-room')) {
+            socket.off('game:output', onOutput);
+            resolve(output);
+          }
+        });
+      });
+
+      hooksEngine.movePlayer(welcome.playerId, 'toRecord');
+
+      const [leaveOutput, enterOutput] = await Promise.all([leaveSeen, enterSeen]);
+
+      expect(leaveOutput.content).toContain('roomIdNow=hub');
+      expect(leaveOutput.content).toContain('inHub=true');
+      expect(leaveOutput.content).toContain('inRecord=false');
+
+      expect(enterOutput.content).toContain('roomIdNow=record-room');
+      expect(enterOutput.content).toContain('inHub=false');
+      expect(enterOutput.content).toContain('inRecord=true');
+    });
+  });
+
+  describe('a move that fails', () => {
+    it('fires neither hook when there is no such exit', async () => {
+      const socket = await openHookClient();
+      const welcome = await joinHook(socket, 'FailedMoveWalkerA');
+
+      const outputs: GameOutput[] = [];
+      socket.on('game:output', (output: GameOutput) => outputs.push(output));
+
+      const result = hooksEngine.movePlayer(welcome.playerId, 'nonexistent-direction');
+      await flush(socket, welcome.playerId);
+
+      expect(result.status).toBe('no-exit');
+      expect(outputs.some((output) => output.content.startsWith('HOOK'))).toBe(false);
+    });
+
+    it('fires neither hook when an exit names a room the world does not declare', async () => {
+      const socket = await openHookClient();
+      const welcome = await joinHook(socket, 'FailedMoveWalkerB');
+
+      const outputs: GameOutput[] = [];
+      socket.on('game:output', (output: GameOutput) => outputs.push(output));
+
+      const result = hooksEngine.movePlayer(welcome.playerId, 'toGhost');
+      await flush(socket, welcome.playerId);
+
+      expect(result.status).toBe('broken-world');
+      expect(outputs.some((output) => output.content.startsWith('HOOK'))).toBe(false);
+    });
+  });
+
+  describe('a session takeover', () => {
+    it('fires neither hook, because a reconnecting player never left', async () => {
+      const original = await openHookClient();
+      const originalWelcome = await joinHook(original, 'TakeoverWalkerA');
+
+      // Moved into a room that declares onEnter before the takeover, so a
+      // hook mistakenly re-run by the reconnect has something to leak: hub
+      // declares no onEnter at all, and a takeover while still standing
+      // there could never tell the two apart.
+      const movedIn = nextRoomUpdate(original);
+      hooksEngine.movePlayer(originalWelcome.playerId, 'toRecord');
+      await movedIn;
+      await flush(original, originalWelcome.playerId);
+
+      const resumer = await openHookClient();
+      const outputs: GameOutput[] = [];
+      resumer.on('game:output', (output: GameOutput) => outputs.push(output));
+
+      const resumeWelcome = await joinHook(resumer, 'TakeoverWalkerA', originalWelcome.playerId);
+      await flush(resumer, resumeWelcome.playerId);
+
+      expect(resumeWelcome.playerId).toBe(originalWelcome.playerId);
+      expect(outputs.some((output) => output.content.startsWith('HOOK'))).toBe(false);
+    });
+  });
+
+  describe('a disconnect', () => {
+    it('runs onLeave while the departing player is still listed in the room', async () => {
+      const witness = await openHookClient();
+      await joinHook(witness, 'HubWitnessA');
+
+      const leaver = await openHookClient();
+      const leaverWelcome = await joinHook(leaver, 'HubLeaverA');
+
+      const observed = new Promise<GameOutput>((resolve) => {
+        witness.on('game:output', function onOutput(output: GameOutput) {
+          if (output.content.includes(`player=${leaverWelcome.playerId}`)) {
+            witness.off('game:output', onOutput);
+            resolve(output);
+          }
+        });
+      });
+
+      leaver.close();
+      const output = await observed;
+
+      expect(output.content).toContain('HOOK onLeave hub');
+      expect(output.content).toContain('inHub=true');
+    });
+  });
+
+  // GameEngine.movePlayer bounds how many of one player's moves may be on the
+  // stack at once, because a hook moving the player is a supported feature —
+  // trap-room and chain-a/b/c below are exactly that, used on purpose — and
+  // the only thing wrong with bounce-a and bounce-b handing a player back and
+  // forth is that nothing would ever have stopped it. Every case here keeps
+  // that line: a chain that ends is left alone, and only the one that never
+  // would is refused.
+  describe("MAX_MOVE_DEPTH: a bound on one player's own chain of moves", () => {
+    // 'Hook failed' logs the raw id (entity-hooks.ts's runHook); the depth
+    // guard in GameEngine.ts logs the connected player's username instead. A
+    // helper that reads either is what lets "nothing is logged" mean it under
+    // both conventions rather than one, without this file caring which a
+    // given failure happens to use.
+    function errorsForPlayer(playerId: string, username: string): LogCall[] {
+      return hooksLogger.errorCalls.filter(
+        (call) => call.data?.player === playerId || call.data?.player === username,
+      );
+    }
+
+    const DEPTH_LIMIT_MESSAGE = 'Stopped a chain of hooks that kept moving the same player';
+
+    function depthLimitFailures(playerId: string, username: string): LogCall[] {
+      return errorsForPlayer(playerId, username).filter(
+        (call) => call.message === DEPTH_LIMIT_MESSAGE,
+      );
+    }
+
+    // Every room:update a socket receives from the moment this is called,
+    // with a stop() so a test that runs a second chain on the same socket can
+    // close out the first tally before starting another rather than reading a
+    // running total.
+    function collectRoomUpdates(socket: TestSocket): {
+      rooms: IRoomState[];
+      stop: () => void;
+    } {
+      const rooms: IRoomState[] = [];
+      const onUpdate = (room: IRoomState): void => {
+        rooms.push(room);
+      };
+      socket.on('room:update', onUpdate);
+      return { rooms, stop: () => socket.off('room:update', onUpdate) };
+    }
+
+    // data is Record<string, unknown> | undefined, so a field read off it is
+    // unknown — this is what turns 'limit' back into a number a matcher can
+    // compare, without a cast standing in for the check.
+    function asNumber(value: unknown): number {
+      if (typeof value !== 'number') {
+        throw new Error(`Expected a number, got ${typeof value}`);
+      }
+      return value;
+    }
+
+    // hub's own toBounceA exit, run to exhaustion. movePlayer is synchronous
+    // beginning to end, so the whole chain — every hop, the refusal at the
+    // end of it, and the one log line that records it — has already happened
+    // by the time this returns; nothing here waits on the socket.
+    function bounceFromHub(playerId: string): void {
+      hooksEngine.movePlayer(playerId, 'toBounceA');
+    }
+
+    it('a hook that moves the player once still works, and logs nothing', async () => {
+      const username = 'TrapWalkerA';
+      const socket = await openHookClient();
+      const welcome = await joinHook(socket, username);
+
+      const { rooms, stop } = collectRoomUpdates(socket);
+      const result = hooksEngine.movePlayer(welcome.playerId, 'toTrap');
+      await flush(socket, welcome.playerId);
+      stop();
+
+      expect(result.status).toBe('moved');
+      // What actually left the server: trap-room's own hop first, then the
+      // one its onEnter fired, in the order they happened.
+      expect(rooms.map((room) => room.id)).toEqual(['trap-room', 'trap-end']);
+      expect(hooksEngine.getPlayerRoomId(welcome.playerId)).toBe('trap-end');
+      expect(errorsForPlayer(welcome.playerId, username)).toHaveLength(0);
+    });
+
+    it('a chain of three rooms still carries the player straight through to the end, and logs nothing', async () => {
+      const username = 'ChainWalkerA';
+      const socket = await openHookClient();
+      const welcome = await joinHook(socket, username);
+
+      const { rooms, stop } = collectRoomUpdates(socket);
+      hooksEngine.movePlayer(welcome.playerId, 'toChainA');
+      await flush(socket, welcome.playerId);
+      stop();
+
+      expect(rooms.map((room) => room.id)).toEqual(['chain-a', 'chain-b', 'chain-c']);
+      expect(hooksEngine.getPlayerRoomId(welcome.playerId)).toBe('chain-c');
+      expect(errorsForPlayer(welcome.playerId, username)).toHaveLength(0);
+    });
+
+    it('an unbounded bounce between two rooms is refused with a small, bounded number of room:update events rather than overflowing the stack', async () => {
+      const username = 'BounceWalkerA';
+      const socket = await openHookClient();
+      const welcome = await joinHook(socket, username);
+
+      const { rooms, stop } = collectRoomUpdates(socket);
+
+      let caught: unknown;
+      try {
+        bounceFromHub(welcome.playerId);
+      } catch (error) {
+        caught = error;
+      }
+      await flush(socket, welcome.playerId);
+      stop();
+
+      expect(caught).toBeUndefined();
+
+      const failure = depthLimitFailures(welcome.playerId, username)[0];
+      const limit = asNumber(failure?.data?.limit);
+
+      // Tied to the limit the engine itself logged rather than to the literal
+      // 10, so this stays true if that constant ever legitimately moves — and
+      // still catches the defect this guards against: before the fix, the
+      // same fixture sent about 1543 room:update events before the stack ran
+      // out, which is nowhere near "small".
+      expect(rooms).toHaveLength(limit);
+      expect(limit).toBeGreaterThan(0);
+      expect(limit).toBeLessThan(100);
+    });
+
+    it('the refusal is logged with the player, the room, the direction and the limit', async () => {
+      const username = 'BounceWalkerB';
+      const socket = await openHookClient();
+      const welcome = await joinHook(socket, username);
+
+      bounceFromHub(welcome.playerId);
+      await flush(socket, welcome.playerId);
+
+      const failures = depthLimitFailures(welcome.playerId, username);
+      // Exactly one line for the whole chain, not one per bounce the way the
+      // unbounded version would have logged nothing at all until the stack
+      // itself gave out.
+      expect(failures).toHaveLength(1);
+
+      const failure = failures[0];
+      expect(failure?.data?.player).toBe(username);
+      // Whichever of the two rooms the player was standing in when the last
+      // hop was refused — the fixture bounces between exactly these two, so
+      // either is a correct answer and neither is guessed at.
+      expect(['bounce-a', 'bounce-b']).toContain(failure?.data?.room);
+      expect(['toBounceA', 'toBounceB']).toContain(failure?.data?.direction);
+      expect(asNumber(failure?.data?.limit)).toBeGreaterThan(0);
+    });
+
+    describe('the depth unwinds', () => {
+      it('after a chain that hits the limit, the same player moves normally again', async () => {
+        const username = 'UnwindLimitWalkerA';
+        const socket = await openHookClient();
+        const welcome = await joinHook(socket, username);
+
+        bounceFromHub(welcome.playerId);
+        await flush(socket, welcome.playerId);
+
+        const strandedIn = hooksEngine.getPlayerRoomId(welcome.playerId);
+        expect(['bounce-a', 'bounce-b']).toContain(strandedIn);
+
+        const updated = nextRoomUpdate(socket);
+        const result = hooksEngine.movePlayer(welcome.playerId, 'toHub');
+        const room = await updated;
+
+        expect(result).toEqual({ status: 'moved', room });
+        expect(room.id).toBe('hub');
+        // Still exactly the one failure the bounce itself produced — an
+        // ordinary move refused for a chain that already ended would add a
+        // second line here, not replace the first.
+        expect(depthLimitFailures(welcome.playerId, username)).toHaveLength(1);
+      });
+
+      it('after a hook that throws, the same player moves normally again', async () => {
+        const username = 'UnwindThrowWalkerA';
+        const socket = await openHookClient();
+        const welcome = await joinHook(socket, username);
+
+        const intoThrowRoom = nextRoomUpdate(socket);
+        hooksEngine.movePlayer(welcome.playerId, 'toThrow');
+        await intoThrowRoom;
+
+        expect(hooksEngine.getPlayerRoomId(welcome.playerId)).toBe('throw-room');
+
+        const backToHub = nextRoomUpdate(socket);
+        const result = hooksEngine.movePlayer(welcome.playerId, 'toHub');
+        const room = await backToHub;
+
+        expect(result).toEqual({ status: 'moved', room });
+        expect(room.id).toBe('hub');
+        expect(depthLimitFailures(welcome.playerId, username)).toHaveLength(0);
+      });
+
+      it('running the bounce a second time gives the same bounded count as the first, so the map is not accumulating', async () => {
+        const username = 'RepeatBounceWalkerA';
+        const socket = await openHookClient();
+        const welcome = await joinHook(socket, username);
+
+        const first = collectRoomUpdates(socket);
+        bounceFromHub(welcome.playerId);
+        await flush(socket, welcome.playerId);
+        first.stop();
+        const firstCount = first.rooms.length;
+
+        // Whichever of the two the first bounce left the player in, its own
+        // exit toward the other one runs the same chain a second time —
+        // there is no need to route back through hub first.
+        const landedIn = hooksEngine.getPlayerRoomId(welcome.playerId);
+        expect(['bounce-a', 'bounce-b']).toContain(landedIn);
+        const secondDirection = landedIn === 'bounce-a' ? 'toBounceB' : 'toBounceA';
+
+        const second = collectRoomUpdates(socket);
+        hooksEngine.movePlayer(welcome.playerId, secondDirection);
+        await flush(socket, welcome.playerId);
+        second.stop();
+        const secondCount = second.rooms.length;
+
+        expect(firstCount).toBeGreaterThan(0);
+        expect(secondCount).toBe(firstCount);
+      });
+    });
+
+    it("two players do not share the same move-depth budget: one player's bounce leaves the other's ordinary move untouched and unlogged", async () => {
+      const bouncerName = 'BudgetBouncerA';
+      const ordinaryName = 'BudgetOrdinaryA';
+
+      const bouncerSocket = await openHookClient();
+      const bouncerWelcome = await joinHook(bouncerSocket, bouncerName);
+
+      const ordinarySocket = await openHookClient();
+      const ordinaryWelcome = await joinHook(ordinarySocket, ordinaryName);
+
+      bounceFromHub(bouncerWelcome.playerId);
+      await flush(bouncerSocket, bouncerWelcome.playerId);
+
+      // Proof the two players actually competed for something: the bouncer
+      // really did trip the guard, so the ordinary move below is a test of
+      // isolation and not of two players who each moved once uneventfully.
+      expect(depthLimitFailures(bouncerWelcome.playerId, bouncerName)).toHaveLength(1);
+
+      const updated = nextRoomUpdate(ordinarySocket);
+      const result = hooksEngine.movePlayer(ordinaryWelcome.playerId, 'toRecord');
+      const room = await updated;
+
+      expect(result).toEqual({ status: 'moved', room });
+      expect(room.id).toBe('record-room');
+      expect(errorsForPlayer(ordinaryWelcome.playerId, ordinaryName)).toHaveLength(0);
     });
   });
 });

@@ -1,4 +1,8 @@
-import type { IRoomDef, IRoomState } from '@mudloom/shared';
+import type { IEngineAPI, IRoomDef, IRoomState } from '@mudloom/shared';
+
+import type { ILogger } from '../logging/logger.js';
+import type { EntityHook } from './entity-hooks.js';
+import { runHook } from './entity-hooks.js';
 
 // A room as the engine holds it: what the creator authored, plus the one thing
 // about a room that changes while the game runs — who is standing in it.
@@ -22,6 +26,13 @@ export class Room {
   // Occupancy is a question of identity, so adding the same player twice is a
   // no-op by construction. Ids, not players: there is no Player class yet.
   private readonly players = new Set<string>();
+  // The two hooks the definition declared, and the only part of a room that is
+  // code rather than data. Private, unlike every field above: the room is what
+  // holds them, so the room is what decides they are never called bare, and a
+  // field a caller could reach is an invitation to skip the containment the
+  // methods below exist to apply (§8.1).
+  private readonly onEnter?: EntityHook;
+  private readonly onLeave?: EntityHook;
 
   constructor(def: IRoomDef) {
     this.id = def.id;
@@ -39,6 +50,15 @@ export class Room {
     }
     this.exits = Object.freeze({ ...def.exits });
     this.start = def.start ?? false;
+    // Assigned only when declared, exactly as the optional strings are and for
+    // the same reason: exactOptionalPropertyTypes does not accept an undefined
+    // where an optional property is declared.
+    if (def.onEnter !== undefined) {
+      this.onEnter = def.onEnter;
+    }
+    if (def.onLeave !== undefined) {
+      this.onLeave = def.onLeave;
+    }
   }
 
   addPlayer(playerId: string): void {
@@ -56,6 +76,66 @@ export class Room {
 
   hasPlayer(playerId: string): boolean {
     return this.players.has(playerId);
+  }
+
+  // The only way onEnter is ever run. GameEngine.movePlayer and
+  // ConnectionHandler are designed never to reach a definition's hook
+  // themselves, and a method is what makes that hold rather than merely ask for
+  // it: with the containment behind the call instead of beside it, no call site
+  // — including the ones not written yet — gets the chance to forget it (§8.1).
+  //
+  // Silent when the room declares none. That is the ordinary room and not an
+  // incomplete one, so there is nothing to report and nobody expecting it.
+  //
+  // The logger is a parameter rather than a field, which is the one real choice
+  // here. A Room is built by WorldManager out of a definition and nothing else,
+  // so a field means threading a logger through the loader and storing the same
+  // reference on every room in the world for the sake of two methods, while
+  // both callers already hold the engine's own. Defaulting to consoleLogger
+  // instead would be worse than either: a caller who silenced the engine would
+  // still find the rooms writing to the stream they silenced.
+  //
+  // Positional and not an options object, unlike runHook's own arguments: these
+  // three types are pairwise distinct, so a swap does not compile, and in this
+  // order they read as the hook's own signature with the containment's one
+  // requirement behind it.
+  runEnterHook(playerId: string, engine: IEngineAPI, logger: ILogger): void {
+    if (this.onEnter === undefined) {
+      return;
+    }
+
+    // IEngineAPI and never GameEngine: the contract is what the hook signature
+    // takes, and a room reaching for the engine class would point the entity
+    // layer's dependency back at the thing that builds it.
+    runHook({
+      hook: this.onEnter,
+      hookName: 'onEnter',
+      entity: 'Room',
+      entityId: this.id,
+      playerId,
+      engine,
+      logger,
+    });
+  }
+
+  // The same for onLeave, written out rather than folded into one method taking
+  // the hook's name: a caller free to name the hook is a caller free to name
+  // the wrong one, and the two differ in when they are called, which is a fact
+  // about the mover's position that only the caller knows (§8.1).
+  runLeaveHook(playerId: string, engine: IEngineAPI, logger: ILogger): void {
+    if (this.onLeave === undefined) {
+      return;
+    }
+
+    runHook({
+      hook: this.onLeave,
+      hookName: 'onLeave',
+      entity: 'Room',
+      entityId: this.id,
+      playerId,
+      engine,
+      logger,
+    });
   }
 
   // Built as a fresh literal rather than spread from `this`, so what the room

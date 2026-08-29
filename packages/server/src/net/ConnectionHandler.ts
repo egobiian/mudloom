@@ -38,6 +38,21 @@ export interface ConnectionHandlerOptions {
   // entity-hooks.ts, and one name over two things in one call graph is a trap
   // for whoever reads it next.
   onCommand: (playerId: string, input: string) => void;
+  // The other half of what onCommand withholds, and withheld for the same
+  // reason. A room's hooks run against an IEngineAPI, and the IEngineAPI is
+  // GameEngine: a handler able to run one on its own is a handler holding the
+  // engine. It already has the other two arguments Room's methods take — the
+  // player, and this logger — so the one it must not have is supplied by
+  // whoever does, and the call still lands on Room's own method, which is the
+  // only route to the containment (§8.1).
+  //
+  // Two callbacks and not one taking the hook's name, which is the choice Room
+  // made in the same place: a caller free to name the hook is free to name the
+  // wrong one. Named after those methods and not after the moments that fire
+  // them, because a callback called onLogin invites the next login-time concern
+  // into it, and each of these runs one hook and nothing else.
+  runEnterHook: (room: Room, playerId: string) => void;
+  runLeaveHook: (room: Room, playerId: string) => void;
 }
 
 // The session lifecycle: who is connected, who they are, and where they stand.
@@ -50,6 +65,8 @@ export class ConnectionHandler {
   private readonly logger: ILogger;
   private readonly worldName: string;
   private readonly onCommand: (playerId: string, input: string) => void;
+  private readonly runEnterHook: (room: Room, playerId: string) => void;
+  private readonly runLeaveHook: (room: Room, playerId: string) => void;
   // Three views of the same players, each answering a question the others
   // cannot. socket.id is the teardown key, player.id is what the engine sends
   // to, and the folded name is what answers `name-taken` and what a resumeId is
@@ -65,6 +82,8 @@ export class ConnectionHandler {
     this.logger = options.logger;
     this.worldName = options.worldName;
     this.onCommand = options.onCommand;
+    this.runEnterHook = options.runEnterHook;
+    this.runLeaveHook = options.runLeaveHook;
 
     this.io.on('connection', (socket) => {
       // An exception thrown out of a socket.io listener is not caught by
@@ -134,6 +153,12 @@ export class ConnectionHandler {
   // Called when the engine stops, so it can be started again against the same
   // world: the rooms outlive the transport, and a room still holding yesterday's
   // occupants would greet the next session with a crowd of ghosts.
+  //
+  // No onLeave, unlike the teardown below. Closing the transport disconnects
+  // every client, so a player who was connected has already left through that
+  // path with their room told and their hook run; whatever this still finds is
+  // the residue of a server stopping, and a server stopping is not somebody
+  // walking out of a room (§8.1).
   clear(): void {
     for (const player of this.byPlayerId.values()) {
       this.roomOf(player)?.removePlayer(player.id);
@@ -219,6 +244,15 @@ export class ConnectionHandler {
     socket.to(room.id).emit('room:playerJoined', { player: player.toPublic() });
 
     this.logger.info('Player joined', { player: player.username, room: room.id });
+
+    // Last of everything above, and the welcome is the part that matters: a
+    // hook speaks to the player through game:output, and a client that has not
+    // been welcomed is still on the login screen with nowhere to print it
+    // (§8.1). By this line the newcomer is placed, indexed and in the room's
+    // group, so a hook that asks the engine about them is answered about a
+    // player who is already wholly in the world. Behind the log line too, so a
+    // hook that fails is reported after the join it belongs to.
+    this.runEnterHook(room, player.id);
   }
 
   // The trimmed name, or undefined once the socket has been told why not. Each
@@ -258,7 +292,8 @@ export class ConnectionHandler {
 
   // A reconnecting player reclaiming their own session. For the room nothing
   // happened, so it is told nothing: no room:playerLeft, no room:playerJoined
-  // and, from Phase 7, no onLeave either.
+  // and no onLeave either — a player who never left is not one the room says
+  // goodbye to.
   private async takeOver(player: Player, socket: PlayerSocket): Promise<void> {
     const previous = player.socket;
 
@@ -355,11 +390,15 @@ export class ConnectionHandler {
       return;
     }
 
-    // Phase 7 runs the room's onLeave here, before any part of the departure
-    // happens, so the hook still sees the player standing in the room (§8.1).
-
     const room = this.roomOf(player);
     if (room !== undefined) {
+      // Before any part of the departure, and the three indexes below are
+      // cleared after this whole block for the same reason: the player is still
+      // in the occupant list and still reachable by id, so a hook that asks the
+      // engine where they are is answered with this room rather than with
+      // nothing (§8.1).
+      this.runLeaveHook(room, player.id);
+
       room.removePlayer(player.id);
       // io.to and not socket.to: by now the socket has left its rooms, so the
       // sender-excluding form has nothing left to exclude. No `destination` —
