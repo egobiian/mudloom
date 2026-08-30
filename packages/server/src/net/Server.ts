@@ -7,6 +7,7 @@ import type { ClientToServerEvents, ServerToClientEvents } from '@mudloom/shared
 import { Server as IOServer } from 'socket.io';
 
 import type { ILogger } from '../logging/logger.js';
+import type { IHealthSnapshot } from './transport.js';
 
 // The extensions a client build actually ships. Everything else is handed over as
 // a download rather than guessed at: a Content-Type invented for an unknown file
@@ -27,16 +28,6 @@ const FALLBACK_MIME = 'application/octet-stream';
 const HEALTH_PATH = '/healthz';
 
 const INDEX_FILE = '/index.html';
-
-// What /healthz reports, read per request rather than held: readiness flips when
-// the world finishes loading and the counts change with every join. Counts and
-// nothing else — no names, no paths, no configuration — because the probe is
-// unauthenticated by design.
-export interface IHealthSnapshot {
-  ready: boolean;
-  players: number;
-  rooms: number;
-}
 
 // Server-owned configuration, so it stays out of @mudloom/shared: a filesystem
 // root, a logger and a health provider are none of the client's business.

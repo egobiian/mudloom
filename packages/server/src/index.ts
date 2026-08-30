@@ -6,3 +6,14 @@ export type { GameEngineConfig } from './engine/GameEngine.js';
 // The type only: the default console implementation is reached by leaving
 // `logger` out, and a caller who wants their own has to be able to declare it.
 export type { ILogger } from './logging/logger.js';
+// The transport seam. Public because it is what somebody bringing another
+// protocol implements: the engine declares what it needs from a transport, and
+// the implementation is constructed outside this package and handed in.
+export type {
+  ClientMessage,
+  IHealthSnapshot,
+  IPlayerConnection,
+  ITransport,
+  ITransportHost,
+  ServerMessage,
+} from './net/transport.js';
