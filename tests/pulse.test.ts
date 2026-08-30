@@ -15,7 +15,13 @@ import type { Socket } from 'socket.io-client';
 // packages/server having been built.
 import { GameEngine } from '../packages/server/src/engine/GameEngine.ts';
 import type { ILogger } from '../packages/server/src/logging/logger.ts';
+import type { ITransport } from '../packages/server/src/net/transport.ts';
 import { WorldManager } from '../packages/server/src/world/WorldManager.ts';
+// The transport the one describe block below that opens a socket needs.
+// Imported by its real .ts extension, the same reasoning as every relative
+// import above: this file runs as authored, and tests/tsconfig.json allows
+// the extension.
+import { SocketIOTransport } from '../transports/socketio/index.ts';
 
 // This file owns the engine's heartbeat: pulseMs, the loop start() runs and
 // stop() tears down, getPulseCount(), and what a room's onPulse hook is and
@@ -165,17 +171,42 @@ async function makeMinimalWorldDir(): Promise<string> {
   return dir;
 }
 
-// Builds an engine the same way every test below wants one: port 0, this
-// file's own silent-by-default logger, and pulseMs only when a test actually
-// wants one other than the built-in default. A conditional spread would read
-// the same but violate exactOptionalPropertyTypes the instant a caller wanted
-// the default — GameEngineConfig.pulseMs rejects an explicit undefined where
-// leaving the key out entirely is what asking for the default means.
-function makeEngine(name: string, gamePath: string, logger: ILogger, pulseMs?: number): GameEngine {
+// Builds an engine the same way almost every test below wants one: this
+// file's own silent-by-default logger, no transport at all unless a caller
+// hands one over, and pulseMs only when a test actually wants one other than
+// the built-in default. Every describe block below but "a room's onPulse
+// hook" drives the engine directly — movePlayer, getPulseCount — and never
+// opens a socket, so an empty transports list is what makes that honest
+// rather than a transport nothing ever connects to. A conditional spread
+// would read the same but violate exactOptionalPropertyTypes the instant a
+// caller wanted the default — GameEngineConfig.pulseMs rejects an explicit
+// undefined where leaving the key out entirely is what asking for the
+// default means.
+function makeEngine(
+  name: string,
+  gamePath: string,
+  logger: ILogger,
+  pulseMs?: number,
+  transports: readonly ITransport[] = [],
+): GameEngine {
   if (pulseMs === undefined) {
-    return new GameEngine({ name, port: 0, gamePath, logger });
+    return new GameEngine({ name, gamePath, logger, transports });
   }
-  return new GameEngine({ name, port: 0, gamePath, logger, pulseMs });
+  return new GameEngine({ name, gamePath, logger, pulseMs, transports });
+}
+
+// getPort() answers `number | undefined`, since the one way to be absent is
+// that nothing is listening. The one describe block below that connects a
+// client has nothing to do with that case but fail loudly at it: thrown here
+// rather than asserted with a non-null assertion, so a transport that never
+// bound a port fails at the line that proves it instead of three assertions
+// later with a confusing message about a connection that never opened.
+function requireBoundPort(transport: SocketIOTransport): number {
+  const boundPort = transport.getPort();
+  if (boundPort === undefined) {
+    throw new Error('Transport has no bound port; did start() run?');
+  }
+  return boundPort;
 }
 
 function constructWithPulseMs(pulseMs: number): () => GameEngine {
@@ -594,11 +625,12 @@ describe("a room's onPulse hook", () => {
     // way to check a creator would be sent to the right file is to read
     // exactly what they would be shown.
     logger = createRecordingLogger();
-    engine = makeEngine('Pulse Hooks World', dir, logger, 15);
+    const transport = new SocketIOTransport({ port: 0 });
+    engine = makeEngine('Pulse Hooks World', dir, logger, 15, [transport]);
     await engine.loadWorld();
     await engine.start();
 
-    const witness = await openClientOn(engine.getPort(), clients);
+    const witness = await openClientOn(requireBoundPort(transport), clients);
     await joinAndAwaitWelcome(witness, 'PulseWitness');
     witness.on('game:output', (output: GameOutput) => {
       const report = tryParseReport(output.content);

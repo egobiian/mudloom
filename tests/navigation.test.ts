@@ -16,6 +16,10 @@ import type { Socket } from 'socket.io-client';
 import { GameEngine } from '../packages/server/src/engine/GameEngine.ts';
 import { resolveDirection } from '../packages/server/src/world/directions.ts';
 import type { ILogger } from '../packages/server/src/logging/logger.ts';
+// The transport both engines in this file open sockets through. Imported by
+// its real .ts extension, the same reasoning as every relative import above:
+// this file runs as authored, and tests/tsconfig.json allows the extension.
+import { SocketIOTransport } from '../transports/socketio/index.ts';
 
 // Read-only, the same reasoning tests/commands.test.ts gives for its own
 // import of game/commands/look.ts: these are the one piece of world content
@@ -61,6 +65,21 @@ const tavernDetail: string = tavernDef.detail;
 // Parameterised on the port and the client list so both engines in this file
 // — the shared one and the throwaway broken-world one — can share one
 // implementation instead of two copies that could drift.
+// getPort() answers `number | undefined`, since the one way to be absent is
+// that nothing is listening. Both engines below connect a client right after
+// start(), and have nothing to do with that case but fail loudly at it:
+// thrown here rather than asserted with a non-null assertion, so a transport
+// that never bound a port fails at the line that proves it instead of three
+// assertions later with a confusing message about a connection that never
+// opened.
+function requireBoundPort(transport: SocketIOTransport): number {
+  const boundPort = transport.getPort();
+  if (boundPort === undefined) {
+    throw new Error('Transport has no bound port; did start() run?');
+  }
+  return boundPort;
+}
+
 function openClientOn(port: number, clients: TestSocket[]): Promise<TestSocket> {
   return new Promise((resolve, reject) => {
     const socket: TestSocket = ioClient(`http://localhost:${port}`, {
@@ -120,15 +139,16 @@ describe('navigation', () => {
   const clients: TestSocket[] = [];
 
   beforeAll(async () => {
+    const transport = new SocketIOTransport({ port: 0 });
     engine = new GameEngine({
       name: 'Navigation Test World',
-      port: 0,
       gamePath,
       logger: silentLogger,
+      transports: [transport],
     });
     await engine.loadWorld();
     await engine.start();
-    port = engine.getPort();
+    port = requireBoundPort(transport);
   });
 
   afterAll(async () => {
@@ -427,15 +447,16 @@ describe('a world whose exit names no room it declares', () => {
       'utf8',
     );
 
+    const brokenTransport = new SocketIOTransport({ port: 0 });
     brokenEngine = new GameEngine({
       name: 'Broken World',
-      port: 0,
       gamePath: brokenDir,
       logger: silentLogger,
+      transports: [brokenTransport],
     });
     await brokenEngine.loadWorld();
     await brokenEngine.start();
-    brokenPort = brokenEngine.getPort();
+    brokenPort = requireBoundPort(brokenTransport);
   });
 
   afterAll(async () => {

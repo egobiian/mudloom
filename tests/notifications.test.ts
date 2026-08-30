@@ -22,6 +22,10 @@ import type { Socket } from 'socket.io-client';
 // never depends on packages/server having been built.
 import { GameEngine } from '../packages/server/src/engine/GameEngine.ts';
 import type { ILogger } from '../packages/server/src/logging/logger.ts';
+// The transport both engines in this file open sockets through. Imported by
+// its real .ts extension, the same reasoning as every relative import above:
+// this file runs as authored, and tests/tsconfig.json allows the extension.
+import { SocketIOTransport } from '../transports/socketio/index.ts';
 
 // Read-only, the same reasoning tests/navigation.test.ts gives for its own
 // imports of game/rooms/*.ts: the three rooms this file's moves run between or
@@ -365,6 +369,21 @@ export default {
 
 type TestSocket = Socket;
 
+// getPort() answers `number | undefined`, since the one way to be absent is
+// that nothing is listening. Both engines in this file connect a client
+// right after start(), and have nothing to do with that case but fail loudly
+// at it: thrown here rather than asserted with a non-null assertion, so a
+// transport that never bound a port fails at the line that proves it instead
+// of three assertions later with a confusing message about a connection that
+// never opened.
+function requireBoundPort(transport: SocketIOTransport): number {
+  const boundPort = transport.getPort();
+  if (boundPort === undefined) {
+    throw new Error('Transport has no bound port; did start() run?');
+  }
+  return boundPort;
+}
+
 describe('room lifecycle notifications', () => {
   let engine: GameEngine;
   let port: number;
@@ -375,15 +394,16 @@ describe('room lifecycle notifications', () => {
   const clients: TestSocket[] = [];
 
   beforeAll(async () => {
+    const transport = new SocketIOTransport({ port: 0 });
     engine = new GameEngine({
       name: 'Notifications Test World',
-      port: 0,
       gamePath,
       logger: silentLogger,
+      transports: [transport],
     });
     await engine.loadWorld();
     await engine.start();
-    port = engine.getPort();
+    port = requireBoundPort(transport);
   });
 
   afterAll(async () => {
@@ -688,11 +708,12 @@ describe('lifecycle hooks: containment and timing on a fixture world', () => {
     // sent to the property in the file they wrote, and that is the only way to
     // check they would be.
     hooksLogger = createRecordingLogger();
+    const hooksTransport = new SocketIOTransport({ port: 0 });
     hooksEngine = new GameEngine({
       name: 'Hooks Test World',
-      port: 0,
       gamePath: hooksDir,
       logger: hooksLogger,
+      transports: [hooksTransport],
       // Short rather than the engine's own default: the guard on consecutive
       // world-ordered moves further down unfolds one hop per pulse, and this
       // is what keeps a chain of forty from making the suite itself slow —
@@ -702,7 +723,7 @@ describe('lifecycle hooks: containment and timing on a fixture world', () => {
     });
     await hooksEngine.loadWorld();
     await hooksEngine.start();
-    hooksPort = hooksEngine.getPort();
+    hooksPort = requireBoundPort(hooksTransport);
   });
 
   afterAll(async () => {

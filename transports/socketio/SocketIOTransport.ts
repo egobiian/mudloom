@@ -8,13 +8,13 @@ import { PROTOCOL_VERSION } from '@mudloom/shared';
 import { Server as IOServer } from 'socket.io';
 import type { Socket } from 'socket.io';
 
-import type { ILogger } from '../logging/logger.js';
 import type {
+  ILogger,
   IPlayerConnection,
   ITransport,
   ITransportHost,
   ServerMessage,
-} from './transport.js';
+} from '@mudloom/server';
 
 // The extensions a client build actually ships. Everything else is handed over as
 // a download rather than guessed at: a Content-Type invented for an unknown file
@@ -40,10 +40,11 @@ const INDEX_FILE = '/index.html';
 // typecheck and then reject every emit this file makes.
 type GameSocket = Socket<ClientToServerEvents, ServerToClientEvents>;
 
-// Server-owned configuration, so it stays out of @mudloom/shared: a port and a
-// filesystem root are none of the client's business. No logger and no health
-// provider — both belong to the engine and arrive with the host at start().
-export interface ServerOptions {
+// This transport's own configuration, and it stays out of @mudloom/shared: a
+// port and a filesystem root are none of the client's business. No logger and no
+// health provider — both belong to the engine and arrive with the host at
+// start().
+export interface SocketIOTransportOptions {
   // A port belongs to whoever has one, and this is the transport that has one.
   port: number;
   // Absent is a supported way to run rather than a mistake: in development Vite
@@ -54,16 +55,20 @@ export interface ServerOptions {
   clientPath?: string;
 }
 
-// The first ITransport, and while it is the only one it is also the only file
-// under packages/server that knows socket.io exists: one node:http server with a
-// static file handler of its own, and socket.io attached to it so the game and
-// the page it is played on share a port and an origin. Sharing the origin is why
+// The transport that serves the web client: one node:http server with a static
+// file handler of its own, and socket.io attached to it, so the game and the
+// page it is played on share a port and an origin. Sharing the origin is why
 // socket.io needs no CORS entry here.
 //
-// Internal to the package like Room and WorldManager. Everything the engine says
-// arrives as a ServerMessage and leaves as an emit; everything a client says is
-// read off the wire here and handed on as a ClientMessage.
-export class Server implements ITransport {
+// The port is this class's, taken as a construction option, because a port
+// belongs to whoever opens one and the engine opens none — it is handed a
+// transport and never learns what that transport listens on, or whether it
+// listens at all.
+//
+// Everything the engine says arrives as a ServerMessage and leaves as an emit;
+// everything a client says is read off the wire here and handed on as a
+// ClientMessage.
+export class SocketIOTransport implements ITransport {
   private readonly httpServer: HttpServer;
   private readonly io: IOServer<ClientToServerEvents, ServerToClientEvents>;
   private readonly port: number;
@@ -76,7 +81,7 @@ export class Server implements ITransport {
   // question can be asked yet.
   private host: ITransportHost | undefined = undefined;
 
-  constructor(options: ServerOptions) {
+  constructor(options: SocketIOTransportOptions) {
     this.port = options.port;
 
     // exactOptionalPropertyTypes, the same shape Room's constructor uses.
@@ -169,7 +174,7 @@ export class Server implements ITransport {
     host.logger.debug('HTTP server listening', { port: this.getPort() ?? this.port });
   }
 
-  // Safe to call on a Server that never started, so a startup that failed
+  // Safe to call on a transport that never started, so a startup that failed
   // halfway unwinds through the same shutdown path as a running one.
   async stop(): Promise<void> {
     await new Promise<void>((settle) => {

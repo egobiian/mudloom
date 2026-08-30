@@ -23,17 +23,9 @@ import type { Player } from '../entities/Player.js';
 import type { ILogger } from '../logging/logger.js';
 import { consoleLogger } from '../logging/logger.js';
 import { ConnectionHandler } from '../net/ConnectionHandler.js';
-import { Server } from '../net/Server.js';
+import type { ITransport, ITransportHost } from '../net/transport.js';
 import { resolveDirection } from '../world/directions.js';
 import { WorldManager } from '../world/WorldManager.js';
-
-const DEFAULT_PORT = 3000;
-
-// This monorepo's client build. Both the authored layout (src/engine/) and the
-// emitted one (dist/engine/) sit two levels below the package root, so one
-// expression is correct either way. Anchored to the module rather than to the
-// working directory, which differs between launch modes.
-const DEFAULT_CLIENT_PATH = join(import.meta.dirname, '..', '..', '..', 'client', 'dist');
 
 // How many moves in a row the world may make for a player who has not moved
 // themselves. A chain costs a whole pulse a step now that a hook's move waits
@@ -61,20 +53,31 @@ const DEFAULT_PULSE_MS = 250;
 const MAX_PULSE_MS = 2_147_483_647;
 
 // The engine's own options, which is why they live here and not in
-// @mudloom/shared: a port, a path on the server's disk and a directory of
-// static files are none of the client's business. It grows one field at a time,
-// as the code that reads a field arrives.
+// @mudloom/shared: the world's name, a path on the server's disk, the rate the
+// world beats at and the transports it is reachable through are none of the
+// client's business. It grows one field at a time, as the code that reads a
+// field arrives.
 export interface GameEngineConfig {
   name: string;
-  port?: number;
   gamePath: string;
-  clientPath?: string;
+  // Required, and with no default. A default would mean this file importing an
+  // implementation and choosing a protocol on the caller's behalf, which is the
+  // whole of what the seam in net/transport.ts exists to prevent: the engine
+  // declares what it needs from a transport and is handed one, exactly as it
+  // will be handed its stores.
+  //
+  // An empty list is legal and works. An engine nobody can reach still loads a
+  // world, beats it and answers every question asked of it in process — that is
+  // ordinary state, not a failure, and it is what a test that drives the engine
+  // directly passes.
+  transports: readonly ITransport[];
   // Defaulted rather than required, so the template runs unconfigured; replaced
   // by anyone who wants levels, structured fields or silence under test.
   logger?: ILogger;
-  // The creator's, and it belongs with the port rather than in the world files:
-  // a contemplative game and a nervous one do not beat at the same rate, and
-  // nothing the world declares can be read before an engine exists to read it.
+  // The creator's, and it belongs with the engine's own options rather than in
+  // the world files: a contemplative game and a nervous one do not beat at the
+  // same rate, and nothing the world declares can be read before an engine
+  // exists to read it.
   pulseMs?: number;
 }
 
@@ -97,33 +100,39 @@ interface ScheduledMove {
 
 export class GameEngine implements IEngineAPI {
   private readonly name: string;
-  private readonly port: number;
   private readonly gamePath: string;
-  private readonly clientPath: string;
   private readonly logger: ILogger;
   private readonly pulseMs: number;
+  // The caller's objects, held for the life of the engine rather than for the
+  // length of a run: they were chosen and built before this engine existed, and
+  // a run is only what start() and stop() do to them. Possibly none, which is an
+  // engine nothing can reach.
+  private readonly transports: readonly ITransport[];
   // Built empty and filled by loadWorld(), so an engine that has not loaded
   // holds a world with no rooms rather than no world at all.
   private readonly world = new WorldManager();
   // The whole vocabulary of this engine, the three defaults registered into it
   // below and the world's added by the loader during loadWorld(). It outlives
   // stop(): what a world can be told to do is a fact about the world, not about
-  // whether a port is open, exactly as the rooms are.
+  // whether anything is listening, exactly as the rooms are.
   private readonly commands = new CommandRegistry();
   // Built in the constructor because it needs the logger. It reads the registry
   // above rather than a copy, so being built before a single command registers
   // costs nothing: it resolves every one the loader adds later just the same.
   private readonly parser: CommandParser;
-  // What a running engine has and a stopped one does not. Absent until start()
-  // and absent again after stop(), because a stopped engine has to be startable:
-  // a transport left behind is the one the next start() would orphan.
-  private transport: Server | undefined = undefined;
+  // Whether this engine is running, which is what start() refuses a second of
+  // and stop() undoes: a stopped engine has to be startable, and a run left
+  // marked as one is a run nothing can ever begin again. A flag and not the
+  // transports themselves, which are the caller's and outlive every run — an
+  // engine handed an empty list starts exactly like any other, and there would
+  // be nothing held for the guard below to read.
+  private started = false;
   private connections: ConnectionHandler | undefined = undefined;
-  // The loop that beats the world, held for exactly as long as the transport
-  // above and for the same reason: it is what a running engine has, and the one
-  // left behind is the one the next start() would have no way to reach and
-  // stop(). ReturnType rather than a named handle type, so the field can only
-  // ever hold what this module's own setInterval returned.
+  // The loop that beats the world, held for exactly as long as the flag above
+  // and for the same reason: it is what a running engine has, and the one left
+  // behind is the one the next start() would have no way to reach and stop().
+  // ReturnType rather than a named handle type, so the field can only ever hold
+  // what this module's own setInterval returned.
   private pulseTimer: ReturnType<typeof setInterval> | undefined = undefined;
   // Which pulse the current run is on, monotonic from zero and never reset by
   // anything but a start(). It counts the run and not the object's life: stop()
@@ -134,8 +143,8 @@ export class GameEngine implements IEngineAPI {
   // number and not a flag, because what a world will count against this is
   // several rhythms at once, and only a count can tell them apart.
   private pulseCount = 0;
-  // A fact about the world rather than about the transport, which is why stop()
-  // leaves it alone: closing a port does not unload the rooms.
+  // A fact about the world rather than about the transports, which is why stop()
+  // leaves it alone: closing them does not unload the rooms.
   private worldLoaded = false;
   // How many moves in a row the world has made for each player, counted from
   // the last one they made themselves. Not how deep a move nests inside
@@ -162,9 +171,8 @@ export class GameEngine implements IEngineAPI {
 
   constructor(config: GameEngineConfig) {
     this.name = config.name;
-    this.port = config.port ?? DEFAULT_PORT;
     this.gamePath = config.gamePath;
-    this.clientPath = config.clientPath ?? DEFAULT_CLIENT_PATH;
+    this.transports = config.transports;
     this.logger = config.logger ?? consoleLogger;
     this.pulseMs = resolvePulseMs(config.pulseMs, this.name);
     this.parser = new CommandParser(this.commands, this.logger);
@@ -240,25 +248,22 @@ export class GameEngine implements IEngineAPI {
     });
   }
 
-  // Resolves once the port is accepting connections, which Server.listen
-  // guarantees: whoever holds the resolved promise may connect immediately.
+  // Resolves once every transport is accepting connections, which each one's
+  // own start() guarantees: whoever holds the resolved promise may connect on
+  // any of them. An engine handed none resolves having opened nothing, and beats
+  // a world nobody can reach — which is a way to run, not a failure.
   async start(): Promise<void> {
-    if (this.transport !== undefined) {
-      // A programming error, not a state to absorb: a second transport would bind
-      // its own port and leave the first serving nobody.
+    if (this.started) {
+      // A programming error, not a state to absorb: a second run would start
+      // transports that are already started, and leave behind a pulse loop with
+      // no field left holding it.
       throw new Error(
-        `Engine '${this.name}' is already started on port ${this.getPort()}. ` +
-          'Call stop() before starting it again.',
+        `Engine '${this.name}' is already started. Call stop() before starting it again.`,
       );
     }
 
-    const transport = new Server({
-      port: this.port,
-      clientPath: this.clientPath,
-    });
-
-    // Built before the transport is started, so the first client to arrive
-    // finds a session waiting for it rather than hanging on the login screen.
+    // Built before anything is started, so the first client to arrive finds a
+    // session waiting for it rather than hanging on the login screen.
     this.connections = new ConnectionHandler({
       world: this.world,
       logger: this.logger,
@@ -284,9 +289,11 @@ export class GameEngine implements IEngineAPI {
       },
     });
 
-    // Held before listen() rather than after, so a bind that fails leaves both
-    // pieces reachable and stop() unwinds them through the one shutdown path.
-    this.transport = transport;
+    // Set before anything is started, so a bind that fails leaves a started
+    // engine for stop() to unwind through the one shutdown path, and set before
+    // anything is awaited, so a second start() racing this one turns back at the
+    // throw above rather than reaching a transport.
+    this.started = true;
 
     // Zeroed here rather than in stop(), so the origin of the count is the
     // moment the run began: a stopped engine still answers with the number of
@@ -294,13 +301,13 @@ export class GameEngine implements IEngineAPI {
     // start() is what discards it.
     this.pulseCount = 0;
 
-    // Started on the same synchronous stretch as the field above and cleared by
+    // Started on the same synchronous stretch as the flag above and cleared by
     // the same stop(), which is the whole of why there can never be two. The
-    // only way past the throw at the top of this method is with no transport
-    // held, and the transport is held before anything is awaited — so a second
-    // start(), even one racing the first, turns back before reaching this line,
-    // and a stop() arriving while listen() is still pending clears a loop that
-    // is already running rather than one that is about to be.
+    // only way past the throw at the top of this method is with that flag
+    // false, and it is set before anything is awaited — so a second start(),
+    // even one racing the first, turns back before reaching this line, and a
+    // stop() arriving while a transport is still binding clears a loop that is
+    // already running rather than one that is about to be.
     //
     // Synchronous body, and it stays that way when something is attached to it.
     // setInterval never awaits what it called, so an asynchronous pulse would
@@ -348,13 +355,15 @@ export class GameEngine implements IEngineAPI {
       }
     }, this.pulseMs);
 
-    // What the transport is handed at the moment it starts, and the answer to
-    // the question the seam opens: the transport knows nothing of sessions,
-    // logs or health, so the engine supplies all three here. Both handlers
-    // read this.connections when they are called rather than a value captured
-    // now — a message arriving after stop() finds no session, which is the
-    // same answer as one arriving before start().
-    await transport.start({
+    // What every transport is handed at the moment it starts, and the answer to
+    // the question the seam opens: a transport knows nothing of sessions, logs
+    // or health, so the engine supplies all three here. Built once and given to
+    // each of them, because there is one engine behind all of them — two of
+    // these would be two answers to questions that have one. Both handlers read
+    // this.connections when they are called rather than a value captured now —
+    // a message arriving after stop() finds no session, which is the same
+    // answer as one arriving before start().
+    const host: ITransportHost = {
       received: (connection, message) => {
         this.connections?.received(connection, message);
       },
@@ -362,19 +371,39 @@ export class GameEngine implements IEngineAPI {
         this.connections?.disconnected(connection);
       },
       // The engine's own logger, so a caller who silenced the engine does not
-      // find the transport writing to the stream they silenced.
+      // find a transport writing to the stream they silenced.
       logger: this.logger,
       // A closure and not a snapshot, so the probe reads its answer at the
       // moment it is asked. It is what makes start() before loadWorld() a
-      // supported order that reports itself honestly: the port accepts and
-      // /healthz says 503, which is the entire distinction a readiness probe
-      // exists to make.
+      // supported order that reports itself honestly: a transport accepts
+      // connections and answers a readiness probe with 503, which is the entire
+      // distinction such a probe exists to make.
       health: () => ({
         ready: this.worldLoaded,
         players: this.connections?.getPlayerCount() ?? 0,
         rooms: this.world.getRoomCount(),
       }),
-    });
+    };
+
+    // In the order they were given, and all or nothing. One that cannot bind —
+    // an address already in use being the case that matters, and a likelier one
+    // with two transports than with one — would otherwise leave those before it
+    // listening on behalf of an engine whose caller has just been told it did
+    // not start: half a server, which is the state nobody asked for.
+    //
+    // Unwound through stop() rather than through a teardown written here, so
+    // there is one shutdown path rather than two: the transports that did start
+    // are closed by the same code that closes a running engine's, and the pulse
+    // loop and the session index go with them. The error is rethrown as it
+    // arrived, because why a transport could not start is already in it.
+    try {
+      for (const transport of this.transports) {
+        await transport.start(host);
+      }
+    } catch (error) {
+      await this.stop();
+      throw error;
+    }
   }
 
   // Safe and quiet on an engine that never started, so a startup that failed
@@ -396,11 +425,35 @@ export class GameEngine implements IEngineAPI {
     clearInterval(this.pulseTimer);
     this.pulseTimer = undefined;
 
-    // The transport next: it closes every connection, so nothing new reaches
-    // the handler after the indexes below have been emptied.
-    await this.transport?.stop();
+    // The transports next: each closes every connection it holds, so nothing
+    // new reaches the handler after the indexes below have been emptied.
+    //
+    // Every one of them is closed, and one that fails costs nobody else their
+    // close: a transport skipped here leaves a port alive with an engine behind
+    // it that has already let its world go. allSettled and not all, which
+    // abandons the rest at the first rejection — and each call wrapped in an
+    // async callback, so a transport that throws synchronously instead of
+    // returning a rejected promise is the same case rather than one that
+    // escapes map() before anything has been closed at all.
+    const closings = await Promise.allSettled(
+      this.transports.map(async (transport) => transport.stop()),
+    );
 
-    // The rooms outlive the transport — they are the loaded world, not the
+    // Reported once they have all settled, so no failure delays another's
+    // close. Named by its place in the list the caller gave and by the class
+    // behind it, because this line is read precisely when an engine holds more
+    // than one, and neither half alone would say which of them stayed open.
+    for (const [index, closing] of closings.entries()) {
+      if (closing.status === 'rejected') {
+        this.logger.error('A transport could not be stopped', {
+          transport: this.transports[index]?.constructor.name,
+          index,
+          error: messageOf(closing.reason),
+        });
+      }
+    }
+
+    // The rooms outlive the transports — they are the loaded world, not the
     // session — so the occupants come out by hand, or the next start() greets
     // its first player with a crowd of ghosts.
     this.connections?.clear();
@@ -415,26 +468,19 @@ export class GameEngine implements IEngineAPI {
     // next start() would open by moving the last run's ghosts.
     this.scheduledMoves.length = 0;
 
-    this.transport = undefined;
+    this.started = false;
     this.connections = undefined;
     // worldLoaded is deliberately not cleared: the rooms are still loaded, and a
     // probe answering 503 while joins succeed is a probe that lies. Once there is
     // a store for stop() to close, it becomes a fact stop() undoes.
   }
 
-  // The port actually bound when something is listening, the configured one
-  // otherwise. That first half is what makes `port: 0` usable: the OS picks, and
-  // the caller has to be able to find out what it picked.
-  getPort(): number {
-    return this.transport?.getPort() ?? this.port;
-  }
-
-  // Which pulse this run is on, in the shape of getPort() above: a fact about a
-  // running engine that a caller may ask for. Deliberately not on IEngineAPI —
-  // that interface is what world-authored code holds, and this change does not
-  // touch the contract; the world reads the pulse when there is something for it
-  // to read it from. Zero on an engine that has not started yet, and the last
-  // count reached on one that has stopped.
+  // Which pulse this run is on: a fact about a running engine that a caller may
+  // ask for, in the way a transport is asked which port it bound. Deliberately
+  // not on IEngineAPI — that interface is what world-authored code holds, and
+  // the pulse is not part of the contract; the world reads it when there is
+  // something for it to read it from. Zero on an engine that has not started
+  // yet, and the last count reached on one that has stopped.
   getPulseCount(): number {
     return this.pulseCount;
   }
@@ -813,4 +859,12 @@ function resolvePulseMs(configured: number | undefined, name: string): number {
   }
 
   return pulseMs;
+}
+
+// What a rejected close is worth putting in a log line. The engine's own copy of
+// the two lines entity-hooks.ts uses on a hook that threw: what a transport
+// rejects with is as unconstrained as what a creator's code throws, and an Error
+// handed to the logger whole renders as an empty object.
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
