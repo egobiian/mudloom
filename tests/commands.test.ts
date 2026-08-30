@@ -32,9 +32,10 @@ import type { ILogger } from '../packages/server/src/logging/logger.ts';
 import { SocketIOTransport } from '../transports/socketio/index.ts';
 
 // Read-only: this file imports the world's own `look` the same way it would
-// import any other module, to test the one piece of world content the task
-// calls out by name. It is never written to — every load-failure case below
-// builds its own throwaway world in a temp directory instead.
+// import any other module, because that command is the one piece of shipped
+// world content this suite asserts on by name. It is never written to — every
+// load-failure case below builds its own throwaway world in a temp directory
+// instead.
 import look from '../game/commands/look.ts';
 
 // ── Test doubles ──────────────────────────────────────

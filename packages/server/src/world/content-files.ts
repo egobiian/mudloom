@@ -45,7 +45,7 @@ export async function listContentFiles(dirPath: string): Promise<ContentFilesRes
   const files = names
     .filter(isContentFile)
     // By code unit and without a locale: load order is part of a world's
-    // behaviour — later phases resolve declared command aliases in it — so a
+    // behaviour — declared command aliases resolve in it — so a
     // world whose behaviour shifted with directory read order, or with the
     // machine's collation, would be unreproducible.
     .sort()

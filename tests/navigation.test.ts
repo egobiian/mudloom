@@ -43,7 +43,7 @@ const silentLogger: ILogger = {
 // tests/multiplayer.test.ts gives for its own gamePath. Points at the
 // repository's own game/, never a fixture copy: this suite has no world of
 // its own to author for the shipped rooms, and the real one already has the
-// four-room layout the task describes.
+// four-room layout these cases walk.
 const gamePath = join(import.meta.dirname, '..', 'game');
 
 type TestSocket = Socket;

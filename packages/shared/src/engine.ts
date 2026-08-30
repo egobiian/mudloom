@@ -37,9 +37,9 @@ export interface MoveOptions {
 }
 
 // IEngineAPI is a surface of capabilities, not one method per shipped
-// command. It grows one phase at a time as the engine gains more to offer
-// the world, and this is the phase that gives a world-authored command
-// something to call.
+// command. It grows a method at a time, as the engine gains more to offer
+// the world — never ahead of the first world-authored command with a
+// reason to call it.
 export interface IEngineAPI {
   sendTo(playerId: string, output: GameOutput): void;
   broadcastToRoom(roomId: string, output: GameOutput): void;
