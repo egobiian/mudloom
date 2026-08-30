@@ -189,11 +189,24 @@ export class GameEngine implements IEngineAPI {
       // captured now. The handler does not exist until start(), so a field read
       // in the constructor would be undefined for the life of the engine.
       createWho(() => this.connections?.listPlayers() ?? []),
-      // Closing the connection and nothing else. The teardown belongs to the
-      // disconnected() path this close arrives at, which is the one route a
-      // player leaving cannot avoid (§8.1).
+      // Said and then closed, in that order: a transport delivers what it was
+      // handed before it cuts and delivers in order, so the ending reaches the
+      // client ahead of the close rather than being inferred from the shape of
+      // one. Here and not in the command because the two lines belong to
+      // different owners — a world is free to replace 'Goodbye.' with its own
+      // send-off, while the statement that a session is over is the protocol's
+      // and belongs to whoever holds the connection.
+      //
+      // The teardown belongs to the disconnected() path this close arrives at,
+      // which is the one route a player leaving cannot avoid (§8.1).
       createQuit((playerId) => {
-        this.connections?.getPlayer(playerId)?.connection.close();
+        const connection = this.connections?.getPlayer(playerId)?.connection;
+        if (connection === undefined) {
+          return;
+        }
+
+        connection.send({ type: 'game:ended' });
+        connection.close();
       }),
     );
   }

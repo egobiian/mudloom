@@ -59,6 +59,13 @@ export interface ServerToClientEvents {
   'room:update': (data: IRoomState) => void;
   'room:playerJoined': (data: PlayerNotification) => void;
   'room:playerLeft': (data: PlayerNotification) => void;
+  // No payload: today a session only ends because the player asked, by
+  // quitting, so a reason field would be one nothing reads. A reason arrives
+  // with the first ending that needs telling apart from another — kicked, an
+  // idle timeout — and not before. Sent ahead of the close, so that a client
+  // is told the session is over rather than having to infer it from the shape
+  // of the closing — which is a thing every transport spells differently.
+  'game:ended': () => void;
 }
 
 export interface ClientToServerEvents {

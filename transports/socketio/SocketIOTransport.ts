@@ -316,8 +316,8 @@ class SocketConnection implements IPlayerConnection {
     }
 
     try {
-      // Seven cases and not one emit(message.type, message.data). That line
-      // would typecheck for ever and carry nothing the day an eighth message is
+      // A case each, and not one emit(message.type, message.data). That line
+      // would typecheck for ever and carry nothing the day another message is
       // added, which is precisely the failure the closed union exists to
       // prevent: written out, the compiler stops here until this file has been
       // taught to carry it.
@@ -350,10 +350,16 @@ class SocketConnection implements IPlayerConnection {
           this.socket.emit('room:playerLeft', message.data);
           return;
 
+        case 'game:ended':
+          // Emitted bare, like the event's own signature: there is nothing on
+          // this message to carry over.
+          this.socket.emit('game:ended');
+          return;
+
         default: {
-          // Unreachable while ServerMessage has seven members: `message` is
-          // never here, and the assignment is what turns an eighth into a
-          // compile error in this file.
+          // Unreachable while every member of ServerMessage has a case above:
+          // `message` is never here, and the assignment is what turns the next
+          // member added into a compile error in this file.
           const unsent: never = message;
           this.logger.error('Refused a message this transport cannot send', {
             connection: this.id,

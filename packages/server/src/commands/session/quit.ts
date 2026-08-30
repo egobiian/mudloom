@@ -1,6 +1,6 @@
 import type { ICommandDef } from '@mudloom/shared';
 
-// Leaving: a goodbye and a closed connection, and it tears nothing down.
+// Leaving: a goodbye, an ended session, and it tears nothing down.
 //
 // Removing the player from the room, the room:playerLeft broadcast and the
 // emptying of the three connection indexes all stay in the teardown the
@@ -12,8 +12,10 @@ import type { ICommandDef } from '@mudloom/shared';
 //
 // The closure takes a playerId and not a connection for the same reason. A
 // command holding one could send as that player or keep it open indefinitely;
-// closing it is the whole of what this one is allowed to do.
-export function createQuit(disconnect: (playerId: string) => void): ICommandDef {
+// asking for this player's session to end is the whole of what this one can
+// do, and what ending one consists of is the engine's to decide, not this
+// command's to spell out.
+export function createQuit(endSession: (playerId: string) => void): ICommandDef {
   return {
     name: 'quit',
     // The three ways people write this, and the plainest case for aliases
@@ -36,7 +38,7 @@ export function createQuit(disconnect: (playerId: string) => void): ICommandDef 
       // wants its own send-off replaces this command with it.
       engine.sendTo(playerId, { type: 'system', content: 'Goodbye.' });
 
-      disconnect(playerId);
+      endSession(playerId);
     },
   };
 }

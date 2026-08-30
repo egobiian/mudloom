@@ -19,14 +19,14 @@ import type { ILogger } from '../logging/logger.js';
 // TCP one, or on nothing at all under test implements the same declarations,
 // and everything the engine says leaves as a ServerMessage.
 
-// Everything the server says, as one closed union. The seven names are the ones
-// this project already uses on the wire: they are its own protocol vocabulary
-// rather than any library's, and keeping one vocabulary on both sides of the
-// seam is what stops an implementation from growing a second set of names for
-// the same seven things and drifting from the engine unnoticed.
+// Everything the server says, as one closed union. The names are the ones this
+// project already uses on the wire: they are its own protocol vocabulary rather
+// than any library's, and keeping one vocabulary on both sides of the seam is
+// what stops an implementation from growing a second set of names for the same
+// things and drifting from the engine unnoticed.
 //
 // Closed is the point of it. A transport switches over `type`, and the compiler
-// rejects a switch that misses a member, so the day an eighth message is added
+// rejects a switch that misses a member, so the day another message is added
 // nothing compiles until every transport has been taught to carry it. That is
 // what makes "another protocol can be added" something the compiler checks
 // rather than something documentation claims.
@@ -41,7 +41,12 @@ export type ServerMessage =
   | { type: 'room:chat'; data: ChatMessage }
   | { type: 'room:update'; data: IRoomState }
   | { type: 'room:playerJoined'; data: PlayerNotification }
-  | { type: 'room:playerLeft'; data: PlayerNotification };
+  | { type: 'room:playerLeft'; data: PlayerNotification }
+  // The one member with no `data`, and the absence is the contract's rather
+  // than a field forgotten here: @mudloom/shared declares 'game:ended' as a
+  // signature that takes nothing, so anything invented under `data` would be a
+  // payload no client is told to expect.
+  | { type: 'game:ended' };
 
 // Everything a client can say, once a transport has read it off the wire. A
 // union rather than methods on a handler, for the reason the seam exists at
