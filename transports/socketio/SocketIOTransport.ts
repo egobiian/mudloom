@@ -195,6 +195,12 @@ export class SocketIOTransport implements ITransport {
         this.httpServer.close(() => settle());
       });
     }
+
+    // So a transport started again does not end up with two listeners wrapping
+    // one socket, the older of them holding a host that has been torn down.
+    // Without this, a join after a restart is processed once per run the
+    // transport has had: one welcome, then name-taken for the same player.
+    this.io.removeAllListeners('connection');
   }
 
   // The port actually bound, which is what makes asking the OS for a free one by
