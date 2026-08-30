@@ -181,11 +181,11 @@ export class GameEngine implements IEngineAPI {
       // captured now. The handler does not exist until start(), so a field read
       // in the constructor would be undefined for the life of the engine.
       createWho(() => this.connections?.listPlayers() ?? []),
-      // Closing the socket and nothing else. The teardown belongs to the
-      // disconnect handler this close arrives at, which is the one path a
+      // Closing the connection and nothing else. The teardown belongs to the
+      // disconnected() path this close arrives at, which is the one route a
       // player leaving cannot avoid (§8.1).
       createQuit((playerId) => {
-        this.connections?.getPlayer(playerId)?.socket.disconnect(true);
+        this.connections?.getPlayer(playerId)?.connection.close();
       }),
     );
   }
@@ -214,7 +214,7 @@ export class GameEngine implements IEngineAPI {
     await loader.loadCommands(commandsPath);
 
     // Asked once and the answer thrown away, for the throw: from here every
-    // player:join needs a start room, and a throw inside a socket handler has
+    // player:join needs a start room, and a throw inside a session handler has
     // nobody to answer. A world with nowhere to begin fails here instead.
     this.world.getStartRoom();
 
@@ -253,25 +253,13 @@ export class GameEngine implements IEngineAPI {
     }
 
     const transport = new Server({
+      port: this.port,
       clientPath: this.clientPath,
-      // The engine's own logger, so a caller who silenced the engine does not
-      // find the transport writing to the stream they silenced.
-      logger: this.logger,
-      // A closure and not a snapshot, so the probe reads its answer at the moment
-      // it is asked. It is what makes start() before loadWorld() a supported
-      // order that reports itself honestly: the port accepts and /healthz says
-      // 503, which is the entire distinction a readiness probe exists to make.
-      health: () => ({
-        ready: this.worldLoaded,
-        players: this.connections?.getPlayerCount() ?? 0,
-        rooms: this.world.getRoomCount(),
-      }),
     });
 
-    // Wired on while nothing is listening yet: a connection arriving before the
-    // handler existed would hang on the login screen.
+    // Built before the transport is started, so the first client to arrive
+    // finds a session waiting for it rather than hanging on the login screen.
     this.connections = new ConnectionHandler({
-      io: transport.getIO(),
       world: this.world,
       logger: this.logger,
       // Only for the greeting; the world's name stays the engine's.
@@ -360,7 +348,33 @@ export class GameEngine implements IEngineAPI {
       }
     }, this.pulseMs);
 
-    await transport.listen(this.port);
+    // What the transport is handed at the moment it starts, and the answer to
+    // the question the seam opens: the transport knows nothing of sessions,
+    // logs or health, so the engine supplies all three here. Both handlers
+    // read this.connections when they are called rather than a value captured
+    // now — a message arriving after stop() finds no session, which is the
+    // same answer as one arriving before start().
+    await transport.start({
+      received: (connection, message) => {
+        this.connections?.received(connection, message);
+      },
+      disconnected: (connection) => {
+        this.connections?.disconnected(connection);
+      },
+      // The engine's own logger, so a caller who silenced the engine does not
+      // find the transport writing to the stream they silenced.
+      logger: this.logger,
+      // A closure and not a snapshot, so the probe reads its answer at the
+      // moment it is asked. It is what makes start() before loadWorld() a
+      // supported order that reports itself honestly: the port accepts and
+      // /healthz says 503, which is the entire distinction a readiness probe
+      // exists to make.
+      health: () => ({
+        ready: this.worldLoaded,
+        players: this.connections?.getPlayerCount() ?? 0,
+        rooms: this.world.getRoomCount(),
+      }),
+    });
   }
 
   // Safe and quiet on an engine that never started, so a startup that failed
@@ -377,14 +391,14 @@ export class GameEngine implements IEngineAPI {
     // Before the await below rather than after it, because that await yields: a
     // pulse firing in the gap would be new work starting inside a shutdown,
     // against rooms the lines under it are in the middle of emptying. The two
-    // ways work enters a running engine are a socket and this loop, and both are
-    // shut here before anything is taken apart.
+    // ways work enters a running engine are a connection and this loop, and both
+    // are shut here before anything is taken apart.
     clearInterval(this.pulseTimer);
     this.pulseTimer = undefined;
 
-    // The transport next: it disconnects the clients, so nothing new reaches
+    // The transport next: it closes every connection, so nothing new reaches
     // the handler after the indexes below have been emptied.
-    await this.transport?.close();
+    await this.transport?.stop();
 
     // The rooms outlive the transport — they are the loaded world, not the
     // session — so the occupants come out by hand, or the next start() greets
@@ -437,14 +451,15 @@ export class GameEngine implements IEngineAPI {
       return;
     }
 
-    player.socket.emit('game:output', output);
+    player.connection.send({ type: 'game:output', data: output });
   }
 
-  // A socket.io room is named by the room id, which is what ConnectionHandler
-  // joins players by, so there is no room to look up here. A no-op before
-  // start(), when there is nobody to reach.
+  // Through the connection handler, which is the only thing that can turn a
+  // room into the people standing in it: the room holds occupant ids and the
+  // handler holds the connection behind each. Nobody left out — everybody in
+  // the room hears this. A no-op before start(), when there is nobody to reach.
   broadcastToRoom(roomId: string, output: GameOutput): void {
-    this.transport?.getIO().to(roomId).emit('game:output', output);
+    this.connections?.sendToRoom(roomId, { type: 'game:output', data: output });
   }
 
   // The three readers below answer undefined rather than throwing, and the
@@ -472,14 +487,14 @@ export class GameEngine implements IEngineAPI {
   }
 
   broadcastChat(roomId: string, chat: ChatMessage): void {
-    this.transport?.getIO().to(roomId).emit('room:chat', chat);
+    this.connections?.sendToRoom(roomId, { type: 'room:chat', data: chat });
   }
 
   // The whole move, so that a command only asks for one and reacts to what came
-  // back. Everything below either touches a socket or edits a room's occupant
-  // list, and both are exactly what world-authored code is kept away from —
-  // nine direction commands re-deriving these steps is nine chances to get one
-  // of them wrong.
+  // back. Everything below either writes to a connection or edits a room's
+  // occupant list, and both are exactly what world-authored code is kept away
+  // from — nine direction commands re-deriving these steps is nine chances to
+  // get one of them wrong.
   //
   // Synchronous by contract, and it can be: every piece of state it changes is
   // in memory, and the one call that is allowed to answer with a promise is
@@ -531,7 +546,7 @@ export class GameEngine implements IEngineAPI {
 
     // A player who disconnected between typing a direction and this running,
     // and a move attempted on an engine that is not started, are one answer:
-    // there is no socket to move and none to answer on. Returned rather than
+    // there is nobody to move and nobody to answer. Returned rather than
     // thrown, because the first of those is ordinary operation.
     const player = connections?.getPlayer(playerId);
     if (connections === undefined || player === undefined) {
@@ -586,44 +601,46 @@ export class GameEngine implements IEngineAPI {
     // halves of when a farewell is owed: the move is certain from here, so a
     // no-exit or a dangling exit never says goodbye for a player who did not
     // go, and nothing has moved yet, so the hook still finds them in the
-    // origin's occupant list and in its broadcast group (§8.1).
+    // origin's occupant list, which is where a room's messages find them
+    // (§8.1).
     origin.runLeaveHook(player.id, this, this.logger);
 
     origin.removePlayer(player.id);
     destination.addPlayer(player.id);
     player.currentRoomId = destination.id;
 
-    // The broadcast groups follow the occupant lists, so from this line
-    // everything addressed to a room reaches the right set of people.
-    const socket = player.socket;
-    this.changeGroup(socket.leave(origin.id), player.username, origin.id);
-    this.changeGroup(socket.join(destination.id), player.username, destination.id);
-
     // The two rooms are told, each about the room on the other side, so that
     // every client but the mover's can patch the occupant list it already holds
     // (§6.3). Names and not ids on both: these fields exist to be printed.
     //
-    // socket.to() rather than io.to(), and on the arrival that is load-bearing:
-    // the socket joined the destination's group two lines above, so the
-    // non-excluding form would announce this player's arrival to this player.
-    // ConnectionHandler.leave uses io.to() for the opposite reason — there the
-    // socket is already out of every group, so there is nothing left to exclude.
-    // The mover's own view of all this is the room:update below, which carries
-    // the destination's whole state rather than a patch to it.
+    // The mover is left out of each, and on the arrival that is load-bearing:
+    // they were added to the destination's occupant list three lines above, so
+    // a fan-out that excluded nobody would announce this player's arrival to
+    // this player. Their own view of all this is the room:update below, which
+    // carries the destination's whole state rather than a patch to it.
     //
-    // Departure before arrival. They reach disjoint sets of sockets, so nothing
+    // Departure before arrival. They reach disjoint sets of people, so nothing
     // depends on the order, but it is the order the two events happened in, and
     // reversed they read in a log as a player arriving before they left.
     const mover = player.toPublic();
-    socket.to(origin.id).emit('room:playerLeft', { player: mover, destination: destination.name });
-    socket.to(destination.id).emit('room:playerJoined', { player: mover, origin: origin.name });
+    connections.sendToRoom(
+      origin.id,
+      { type: 'room:playerLeft', data: { player: mover, destination: destination.name } },
+      player.id,
+    );
+    connections.sendToRoom(
+      destination.id,
+      { type: 'room:playerJoined', data: { player: mover, origin: origin.name } },
+      player.id,
+    );
 
     // Through the connection handler, the only thing that can put usernames on
     // the occupant ids a room holds: Room.toState() leaves the list empty on
-    // purpose. Built once and both emitted and returned, so what the command
-    // sees is the state the client was sent rather than a second reading of it.
+    // purpose. Built once and both sent and returned, so what the command sees
+    // is the state the client was sent rather than a second reading of it.
     const room = connections.stateOf(destination);
-    socket.emit('room:update', room);
+    const connection = player.connection;
+    connection.send({ type: 'room:update', data: room });
 
     if (options?.announce === true) {
       // The name and not the description: room:update above has already handed
@@ -631,9 +648,13 @@ export class GameEngine implements IEngineAPI {
       // twice on any client that draws it. Left out, the move is silent, which
       // is what a teleport or a trapdoor needs.
       //
-      // On the same socket the state just went out on, so the client can never
-      // read the name before the room it names.
-      socket.emit('game:output', { type: 'narrative', content: destination.name });
+      // On the same connection the state just went out on, whose order is
+      // preserved, so the client can never read the name before the room it
+      // names.
+      connection.send({
+        type: 'game:output',
+        data: { type: 'narrative', content: destination.name },
+      });
     }
 
     // Last of everything above, the announce included, so the hook looks at a
@@ -703,7 +724,7 @@ export class GameEngine implements IEngineAPI {
       }
 
       // Nobody is waiting on this: the hook that asked returned a pulse ago,
-      // and the player never asked at all, so nothing here writes to a socket.
+      // and the player never asked at all, so nothing here writes to a connection.
       // Four of the five answers are done with by now. moved was counted just
       // above. broken-world was logged by the code that found the world broken,
       // and a line here would double every one of them. Neither scheduled nor
@@ -753,26 +774,6 @@ export class GameEngine implements IEngineAPI {
       direction,
       target: room === undefined || exit === undefined ? undefined : room.exits[exit],
       limit: MAX_CONSECUTIVE_WORLD_MOVES,
-    });
-  }
-
-  // socket.io types join and leave as `void | Promise<void>`: the default
-  // in-memory adapter changes membership before it returns, and a clustered one
-  // answers with a promise. movePlayer is synchronous by contract, so the
-  // promise is contained rather than awaited — and that is safe because nothing
-  // this engine does in the same call depends on group membership. The mover's
-  // own room:update and narrative go straight to their socket, which needs no
-  // group at all; every message that does address a group is sent later, by
-  // somebody else. What must not be left to chance is a rejection with nobody
-  // watching, which takes the process down with every player in it, so anything
-  // thenable gets a catch that logs and stops there.
-  private changeGroup(pending: void | Promise<void>, player: string, room: string): void {
-    void Promise.resolve(pending).catch((error: unknown) => {
-      this.logger.error('Could not move a player between room broadcast groups', {
-        player,
-        room,
-        error: error instanceof Error ? error.message : String(error),
-      });
     });
   }
 

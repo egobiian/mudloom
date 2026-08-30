@@ -60,10 +60,11 @@ export interface IEngineAPI {
   broadcastChat(roomId: string, chat: ChatMessage): void;
 
   // The whole move: validating the exit, updating both rooms' occupant
-  // lists, moving the socket between broadcast groups, and pushing the new
-  // room state to the mover. A command that performed one piece of this
-  // would have to touch the socket, and keeping the socket out of
-  // world-authored code is what this interface is for.
+  // lists, and pushing the new room state to the mover. A room's
+  // occupant list is now the whole record of who is there, and messages
+  // find a player by walking it — so a command that performed one piece
+  // of this would have to touch that bookkeeping itself, and keeping it
+  // out of world-authored code is what this interface is for.
   movePlayer(playerId: string, direction: string, options?: MoveOptions): MoveResult;
 
   // readonly so a command handed this API cannot register or remove

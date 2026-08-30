@@ -3,11 +3,18 @@ import { createServer } from 'node:http';
 import type { IncomingMessage, Server as HttpServer, ServerResponse } from 'node:http';
 import { extname, join, resolve, sep } from 'node:path';
 
-import type { ClientToServerEvents, ServerToClientEvents } from '@mudloom/shared';
+import type { ClientToServerEvents, JoinRejection, ServerToClientEvents } from '@mudloom/shared';
+import { PROTOCOL_VERSION } from '@mudloom/shared';
 import { Server as IOServer } from 'socket.io';
+import type { Socket } from 'socket.io';
 
 import type { ILogger } from '../logging/logger.js';
-import type { IHealthSnapshot } from './transport.js';
+import type {
+  IPlayerConnection,
+  ITransport,
+  ITransportHost,
+  ServerMessage,
+} from './transport.js';
 
 // The extensions a client build actually ships. Everything else is handed over as
 // a download rather than guessed at: a Content-Type invented for an unknown file
@@ -29,42 +36,48 @@ const HEALTH_PATH = '/healthz';
 
 const INDEX_FILE = '/index.html';
 
-// Server-owned configuration, so it stays out of @mudloom/shared: a filesystem
-// root, a logger and a health provider are none of the client's business.
+// Listen events first, emit events second: reversed, the generics still
+// typecheck and then reject every emit this file makes.
+type GameSocket = Socket<ClientToServerEvents, ServerToClientEvents>;
+
+// Server-owned configuration, so it stays out of @mudloom/shared: a port and a
+// filesystem root are none of the client's business. No logger and no health
+// provider — both belong to the engine and arrive with the host at start().
 export interface ServerOptions {
+  // A port belongs to whoever has one, and this is the transport that has one.
+  port: number;
   // Absent is a supported way to run rather than a mistake: in development Vite
   // serves the client on its own port and proxies /socket.io here, so nothing
   // asks this server for a file. A root that does not exist is the same case, and
   // it is discovered per request — a build directory can appear while the server
   // is already up.
   clientPath?: string;
-  // Required rather than defaulted, because whoever constructs this already holds
-  // the engine's logger: a transport that picked its own would write to a stream
-  // the caller had deliberately silenced.
-  logger: ILogger;
-  // A provider and not a value, because the answer changes while the process
-  // runs. Injected, which is what makes this class testable on its own.
-  health: () => IHealthSnapshot;
 }
 
-// The transport: one node:http server with a static file handler of its own, and
-// socket.io attached to it so the game and the page it is played on share a port
-// and an origin. Sharing the origin is why socket.io needs no CORS entry here.
+// The first ITransport, and while it is the only one it is also the only file
+// under packages/server that knows socket.io exists: one node:http server with a
+// static file handler of its own, and socket.io attached to it so the game and
+// the page it is played on share a port and an origin. Sharing the origin is why
+// socket.io needs no CORS entry here.
 //
-// Internal to the package like Room and WorldManager. What the client sees of
-// this is the socket, and the socket speaks the shared contract.
-export class Server {
+// Internal to the package like Room and WorldManager. Everything the engine says
+// arrives as a ServerMessage and leaves as an emit; everything a client says is
+// read off the wire here and handed on as a ClientMessage.
+export class Server implements ITransport {
   private readonly httpServer: HttpServer;
   private readonly io: IOServer<ClientToServerEvents, ServerToClientEvents>;
+  private readonly port: number;
   // Resolved once, at construction: a root resolved per request against a working
   // directory that differs by launch mode would move the boundary with it.
   private readonly staticRoot?: string;
-  private readonly logger: ILogger;
-  private readonly health: () => IHealthSnapshot;
+  // Held from start(), because the two things read outside it — the log line a
+  // failed request writes and the numbers /healthz publishes — are the host's.
+  // Absent before then, and nothing is listening before then either, so neither
+  // question can be asked yet.
+  private host: ITransportHost | undefined = undefined;
 
   constructor(options: ServerOptions) {
-    this.logger = options.logger;
-    this.health = options.health;
+    this.port = options.port;
 
     // exactOptionalPropertyTypes, the same shape Room's constructor uses.
     if (options.clientPath !== undefined) {
@@ -77,9 +90,9 @@ export class Server {
       // anyway — one that would take the process down on rejection. The handler
       // is written not to reject; this makes that a property of the class.
       void this.handleRequest(req, res).catch((error: unknown) => {
-        this.logger.error('Request handler failed', {
+        this.host?.logger.error('Request handler failed', {
           url: req.url ?? '',
-          error: error instanceof Error ? error.message : String(error),
+          error: messageOf(error),
         });
         // A request that got no answer is worse than a wrong one: the client
         // waits out its own timeout. Both guards cover the case where the failure
@@ -99,7 +112,40 @@ export class Server {
   // Resolves once the port is accepting connections, and rejects when binding
   // fails — EADDRINUSE being the case that matters. A caller holding a resolved
   // promise is entitled to assume there is something to connect to.
-  async listen(port: number): Promise<void> {
+  //
+  // The host is stored and the sockets are wired before anything listens, so the
+  // first client to arrive finds a session waiting for it rather than hanging on
+  // the login screen.
+  async start(host: ITransportHost): Promise<void> {
+    this.host = host;
+
+    this.io.on('connection', (socket) => {
+      // One wrapper per socket, made here and handed over on every message: the
+      // session indexes by this object, so a second wrapper for the same socket
+      // would be a second connection as far as it is concerned.
+      const connection = new SocketConnection(socket, host.logger);
+
+      // Typed as unknown against the event map on purpose. The map says what a
+      // well-behaved client sends; this is the side of the wire where a client
+      // sends whatever it likes, and the parsing below is what turns the one
+      // into the other.
+      socket.on('player:join', (data: unknown) => {
+        receiveJoin(host, connection, data);
+      });
+
+      socket.on('player:command', (data: unknown) => {
+        receiveCommand(host, connection, data);
+      });
+
+      // socket.io fires this for a close asked for on this side exactly as it
+      // does for a client that dropped, which is what gives obligation (1) for
+      // free: every connection that dies reaches the host here, once, whatever
+      // ended it. The whole teardown of a session hangs off that.
+      socket.on('disconnect', () => {
+        host.disconnected(connection);
+      });
+    });
+
     await new Promise<void>((settle, reject) => {
       const onListening = (): void => {
         this.httpServer.removeListener('error', onError);
@@ -116,16 +162,16 @@ export class Server {
 
       this.httpServer.once('listening', onListening);
       this.httpServer.once('error', onError);
-      this.httpServer.listen(port);
+      this.httpServer.listen(this.port);
     });
 
     // debug, not info: announcing the server is whoever started it.
-    this.logger.debug('HTTP server listening', { port: this.getPort() ?? port });
+    host.logger.debug('HTTP server listening', { port: this.getPort() ?? this.port });
   }
 
-  // Safe to call on a Server that never listened, so a startup that failed
+  // Safe to call on a Server that never started, so a startup that failed
   // halfway unwinds through the same shutdown path as a running one.
-  async close(): Promise<void> {
+  async stop(): Promise<void> {
     await new Promise<void>((settle) => {
       // io.close() disconnects socket.io's clients and then closes the HTTP
       // server it was attached to, whose callback waits for the last connection.
@@ -144,11 +190,6 @@ export class Server {
         this.httpServer.close(() => settle());
       });
     }
-  }
-
-  // The typed instance, for whoever wires the connection handling onto it.
-  getIO(): IOServer<ClientToServerEvents, ServerToClientEvents> {
-    return this.io;
   }
 
   // The port actually bound, which is what makes asking the OS for a free one by
@@ -177,7 +218,10 @@ export class Server {
   }
 
   private serveHealth(res: ServerResponse): void {
-    const snapshot = this.health();
+    // No host means start() has not run, and nothing is listening before it
+    // does, so this cannot be reached. The fallback is the answer it would
+    // deserve anyway: a server with no engine behind it takes no players.
+    const snapshot = this.host?.health() ?? { ready: false, players: 0, rooms: 0 };
 
     // 503 while the world is still loading is the whole reason a readiness probe
     // asks: a process whose port accepts but whose world is not loaded cannot
@@ -241,6 +285,193 @@ export class Server {
   }
 }
 
+// One socket as an IPlayerConnection, which is the whole of what the engine sees
+// of this transport: somewhere to send, and a way to end it.
+class SocketConnection implements IPlayerConnection {
+  // socket.io's own, so a line in the engine's log and a line in socket.io's
+  // name the same connection. For logs and nothing else — the session keys by
+  // this object.
+  readonly id: string;
+  private readonly socket: GameSocket;
+  private readonly logger: ILogger;
+  private closed = false;
+
+  constructor(socket: GameSocket, logger: ILogger) {
+    this.socket = socket;
+    this.id = socket.id;
+    this.logger = logger;
+  }
+
+  send(message: ServerMessage): void {
+    // (4) Nothing at all after close(). An emit on a socket socket.io has
+    // already disconnected does nothing anyway; the flag is what makes that a
+    // promise this class keeps rather than a property of the library under it.
+    if (this.closed) {
+      return;
+    }
+
+    try {
+      // Seven cases and not one emit(message.type, message.data). That line
+      // would typecheck for ever and carry nothing the day an eighth message is
+      // added, which is precisely the failure the closed union exists to
+      // prevent: written out, the compiler stops here until this file has been
+      // taught to carry it.
+      switch (message.type) {
+        case 'game:welcome':
+          this.socket.emit('game:welcome', message.data);
+          return;
+
+        case 'game:rejected':
+          this.socket.emit('game:rejected', message.data);
+          return;
+
+        case 'game:output':
+          this.socket.emit('game:output', message.data);
+          return;
+
+        case 'room:chat':
+          this.socket.emit('room:chat', message.data);
+          return;
+
+        case 'room:update':
+          this.socket.emit('room:update', message.data);
+          return;
+
+        case 'room:playerJoined':
+          this.socket.emit('room:playerJoined', message.data);
+          return;
+
+        case 'room:playerLeft':
+          this.socket.emit('room:playerLeft', message.data);
+          return;
+
+        default: {
+          // Unreachable while ServerMessage has seven members: `message` is
+          // never here, and the assignment is what turns an eighth into a
+          // compile error in this file.
+          const unsent: never = message;
+          this.logger.error('Refused a message this transport cannot send', {
+            connection: this.id,
+            message: unsent,
+          });
+          return;
+        }
+      }
+    } catch (error) {
+      // (4) send() never throws. A delivery that fails costs this one
+      // connection, never the caller and never the broadcast the caller was
+      // halfway through.
+      this.logger.error('Could not deliver a message to a player', {
+        connection: this.id,
+        message: message.type,
+        error: messageOf(error),
+      });
+    }
+  }
+
+  close(): void {
+    // (6) Idempotent, and in particular no second disconnected(): socket.io
+    // fires its disconnect event once for the socket it actually closed.
+    if (this.closed) {
+      return;
+    }
+
+    this.closed = true;
+
+    // (3) Flushes before it cuts: engine.io waits for a non-empty write buffer
+    // to drain before it shuts the transport down, which is what makes a
+    // goodbye followed by a close a goodbye the player actually reads. `true`
+    // closes the underlying connection rather than only leaving the namespace.
+    this.socket.disconnect(true);
+  }
+}
+
+// Everything a raw player:join has to survive before there is a session to hand
+// it to. The event map says what a well-behaved client sends and this is the
+// side of the wire where that is a hope, so each thing the type asserts is
+// checked here (§13.3) — which is exactly the work a transport owes the host:
+// by the time a ClientMessage exists, its fields are what they claim to be.
+function receiveJoin(host: ITransportHost, connection: IPlayerConnection, data: unknown): void {
+  if (typeof data !== 'object' || data === null) {
+    rejectJoin(host, connection, { reason: 'invalid-name', detail: 'A join carries a username.' });
+    return;
+  }
+
+  // Before the name, and before anything else about the join is considered: a
+  // client that does not agree on the protocol is one whose fields cannot be
+  // trusted to mean what they say. A client that sends no protocol at all fails
+  // here too, which is right: it predates the handshake.
+  //
+  // Here rather than in the session, because this answers one failure — a
+  // cached browser bundle outliving the deploy that changed the contract — and
+  // that is a fact about how a page is delivered rather than about a session.
+  const protocol = 'protocol' in data ? data.protocol : undefined;
+  if (protocol !== PROTOCOL_VERSION) {
+    rejectJoin(host, connection, { reason: 'stale-client', expected: PROTOCOL_VERSION });
+    return;
+  }
+
+  const username = 'username' in data ? data.username : undefined;
+  if (typeof username !== 'string') {
+    rejectJoin(host, connection, { reason: 'invalid-name', detail: 'A username has to be text.' });
+    return;
+  }
+
+  // What makes a name acceptable is the session's to judge and is judged there:
+  // all this says is that the field is text. A resumeId that is anything but
+  // text is no answer about the name being claimed, so it is left out entirely
+  // and the session reads a plain join — one of two literals rather than one
+  // with an undefined in it, because under exactOptionalPropertyTypes an absent
+  // property and one holding undefined are different things.
+  const resumeId = 'resumeId' in data ? data.resumeId : undefined;
+
+  host.received(
+    connection,
+    typeof resumeId === 'string'
+      ? { type: 'player:join', username, resumeId }
+      : { type: 'player:join', username },
+  );
+}
+
+// The same work for a command, and the answer differs because the sender does:
+// whoever sent this may already be in the world with a log to print into.
+function receiveCommand(host: ITransportHost, connection: IPlayerConnection, data: unknown): void {
+  // Two ways one payload is malformed — not an object at all, or an `input`
+  // that is not a string — and one answer for both, because there is nothing
+  // the player could do differently about either.
+  const input =
+    typeof data === 'object' && data !== null && 'input' in data ? data.input : undefined;
+
+  if (typeof input !== 'string') {
+    // Answered rather than dropped: whoever typed this is waiting on it, and in
+    // silence it would look exactly like a command that ran and did nothing, so
+    // they would type it again and again. The line names the client rather than
+    // the input, because a malformed payload is a client bug and no word they
+    // could pick instead would fix it.
+    connection.send({
+      type: 'game:output',
+      data: { type: 'error', content: 'Your client sent a command this server could not read.' },
+    });
+    host.logger.warn('Ignoring a malformed command payload', { connection: connection.id });
+    return;
+  }
+
+  host.received(connection, { type: 'player:command', input });
+}
+
+function rejectJoin(
+  host: ITransportHost,
+  connection: IPlayerConnection,
+  rejection: JoinRejection,
+): void {
+  // Answered, never dropped: the client is on the login screen with no log to
+  // print into, so a join that fails in silence cannot be told from one that
+  // hung (§13.3). The connection stays open, so the player can try again
+  // without reconnecting.
+  connection.send({ type: 'game:rejected', data: rejection });
+  host.logger.debug('Join rejected', { connection: connection.id, reason: rejection.reason });
+}
+
 function pathnameOf(url: string | undefined): string {
   // The query string is not part of the path. Left on, a cache-busting `?v=2`
   // becomes part of a filename and 404s a file sitting right there, and
@@ -257,4 +488,8 @@ function send(res: ServerResponse, status: number, mime: string, body: Buffer): 
 
 function notFound(res: ServerResponse): void {
   send(res, 404, 'text/plain', Buffer.from('Not found'));
+}
+
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }

@@ -6,7 +6,7 @@ import type { ICommandDef, IPlayerPublic } from '@mudloom/shared';
 // is engine state with no surface on the API (§6.4).
 //
 // A closure and not the ConnectionHandler: what this command needs is a list of
-// connected players, and taking the handler would let it reach a socket, a
+// connected players, and taking the handler would let it reach a connection, a
 // teardown and the name index besides. The narrowest dependency is also the
 // argument for this being an engine command at all.
 export function createWho(listPlayers: () => readonly IPlayerPublic[]): ICommandDef {
