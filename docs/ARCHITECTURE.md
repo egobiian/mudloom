@@ -1,6 +1,6 @@
 # Technical Analysis — Mudloom: MUD Engine/Toolkit (TypeScript)
 
-> **Last updated:** 2026-08-30
+> **Last updated:** 2026-08-31
 > **Status:** In development — this document describes the target architecture and deliberately runs ahead of what is built. To find out what actually exists, read the code.
 
 ## 1. Project Vision
@@ -700,6 +700,8 @@ None of the three engine commands touches world state or assumes what kind of wo
 
 **Registration and loading.** `loadWorld()` reads `game/commands/` through the same `content-files.ts` helper as every other `game/` subdirectory: dotfiles and `.d.ts` declarations are skipped, `.ts` and `.js` are accepted, and names come back sorted, so load order never depends on the filesystem. `game/rooms/` and `game/commands/` are the two directories whose absence is a startup failure — a world with no rooms cannot be entered, and a world whose only verbs are `help`, `who` and `quit` cannot be played. `game/npcs/`, `game/enemies/` and `game/items/` are optional.
 
+An absent directory and a broken placement inside one fail differently, because they are not the same mistake. `game/npcs/` or `game/enemies/` missing entirely places nothing and reports nothing wrong — a world with no characters made no error. A character whose own definition names a room no file under `game/rooms/` declares is a startup failure instead, naming the file, the character's id and the room it named, because that is a contradiction rather than an absence: either the room was renamed or the reference was mistyped, and only the creator knows which.
+
 **Navigation and abbreviation.** `movePlayer` is the engine primitive; which words reach it is the world's business. The template ships `go <direction>` plus the eight compass points — `north`, `south`, `east`, `west` and the four diagonals `northeast`, `northwest`, `southeast` and `southwest` — as nine files. Each is the same three lines around one `movePlayer` call, and each declares its abbreviation: `n`, `s`, `e`, `w`, `ne`, `nw`, `se`, `sw`. What a failed step tells the player is written once, in `game/behaviour/movement.ts`, and shared by all nine rather than copied into each — kept outside `game/commands/` because the loader requires every file there to default-export one `ICommandDef`.
 
 **Eight commands do not oblige a world to eight exits.** `IRoomDef.exits` is a map the room fills in, so a world laid out on four directions never names `northeast` and the command answers `no-exit` with the exits that room actually has — the same answer a player walking into a wall has always had. The diagonals cost such a world four files it never reaches; they save a world that wants them from discovering, one room at a time, that the template only ships half a compass. The client already draws all eight: `Minimap.tsx` walks every direction and every abbreviation into a coordinate, so a diagonal exit maps as a diagonal step with nothing further to add.
@@ -751,24 +753,49 @@ const fountain: IItemDef = {
 
 Every field beyond `id` and `name` is read by something: `description` and `image` reach the client, `detail` is printed by the world's `look`, `room` places a character, `exits` is walked by `movePlayer`, `dialogue.greeting` is spoken by `interact`, `spawn` seeds the database at load, `portable` is checked by `takeItem`, and the four hooks fire at defined moments. `IEnemyDef` has no `onDefeat` and no `loot` because nothing defeats an enemy until combat exists.
 
-**What the world composes on top.** The contract carries no game mechanics. A world that wants one writes it, out of primitives that already exist and with no engine surface added — taking a sword in a cave where a goblin is standing:
+**What the world composes on top.** The contract carries no game mechanics. A world that wants one writes it, out of primitives that already exist and with no engine surface added — a goblin in a cave that sometimes answers what a player just did to it:
 
 ```typescript
-// game/enemies/goblin.ts — the world extends the contract with what it needs
+// game/behaviour/provoke.ts — world source the loader never reads
 import type { IEnemyDef, IEngineAPI } from '@mudloom/shared';
 
-interface Reactive extends IEnemyDef {
+import goblin from '../enemies/goblin.ts';
+
+export interface IReactive extends IEnemyDef {
   react: (playerId: string, engine: IEngineAPI, action: string) => void;
 }
 
-const goblin: Reactive = {
+const enemies: readonly IEnemyDef[] = [goblin];
+const reactions = new Map<string, IReactive>(
+  enemies.filter(reacts).map((enemy): [string, IReactive] => [enemy.id, enemy]),
+);
+
+function reacts(enemy: IEnemyDef): enemy is IReactive {
+  return typeof (enemy as Partial<IReactive>).react === 'function';
+}
+
+export function provoke(playerId: string, engine: IEngineAPI, action: string): void {
+  const roomId = engine.getPlayerRoomId(playerId);
+  const room = roomId === undefined ? undefined : engine.getRoom(roomId);
+  if (room === undefined) return;
+  for (const present of room.enemies) reactions.get(present.id)?.react(playerId, engine, action);
+}
+```
+
+```typescript
+// game/enemies/goblin.ts — the world extends the contract with what it needs
+import type { IReactive } from '../behaviour/provoke.ts';
+
+const PROVOCATION: Record<string, number> = { look: 0.15, dance: 0.35, interact: 0.6 };
+
+const goblin: IReactive = {
   id: 'goblin',
   name: 'Goblin',
   room: 'dark-cave',
-  health: 30,
+  health: 20,
   react(playerId, engine, action) {
-    if (action === 'take' && Math.random() < 0.4) {
-      engine.sendTo(playerId, { type: 'combat', content: 'The goblin lunges at you!' });
+    if (Math.random() < (PROVOCATION[action] ?? 0)) {
+      engine.sendTo(playerId, { type: 'combat', content: 'The shape comes off the wall, fast, and is gone again.' });
     }
   },
 };
@@ -777,27 +804,10 @@ export default goblin;
 ```
 
 ```typescript
-// game/behaviour/provoke.ts — world source the loader never reads
-import type { IEngineAPI } from '@mudloom/shared';
-
-import goblin from '../enemies/goblin.ts';
-
-const REACTIONS: Record<string, typeof goblin.react> = { [goblin.id]: goblin.react };
-
-export function provoke(playerId: string, engine: IEngineAPI, action: string): void {
-  const roomId = engine.getPlayerRoomId(playerId);
-  const room = roomId === undefined ? undefined : engine.getRoom(roomId);
-  for (const enemy of room?.enemies ?? []) REACTIONS[enemy.id]?.(playerId, engine, action);
-}
-```
-
-```typescript
-// game/commands/take.ts
-const result = engine.takeItem(playerId, args.join(' '));
-if (result.status === 'taken') {
-  engine.sendTo(playerId, { type: 'narrative', content: `You take the ${result.item.name}.` });
-  provoke(playerId, engine, 'take');
-}
+// game/commands/interact.ts
+const result = engine.interactWith(playerId, target);
+report(playerId, target, result, engine);
+provoke(playerId, engine, 'interact');
 ```
 
 Three things already in the contract make that work:
@@ -805,10 +815,10 @@ Three things already in the contract make that work:
 | | |
 |---|---|
 | `getRoom` returns the room as data | including `enemies`, so the world sees who is standing there |
-| A `*Def` may be extended | `Reactive extends IEnemyDef`, the same move as `Weapon extends IItemDef` |
+| A `*Def` may be extended | `IReactive extends IEnemyDef`, the same move as `Weapon extends IItemDef` |
 | `game/` may hold directories the loader ignores | it walks `rooms/`, `npcs/`, `enemies/`, `items/` and `commands/` by name, so `game/behaviour/` is ordinary source the world imports itself |
 
-The cost is that every command the world wants provocative has to call `provoke` itself; the engine guarantees nothing here, as it does for `movePlayer`.
+The cost is that every command the world wants provocative has to call `provoke` itself; the engine guarantees nothing here, as it does for `movePlayer`. `look`, `dance` and `interact` each do, after their own output — a command that forgets simply never provokes anything, silently. `game/behaviour/provoke.ts` also names the enemies it reacts to by importing them directly, so deleting `game/enemies/goblin.ts` breaks that import and fails the build with an error naming the chain: a coupling the world carries, not the engine, and a world with no `game/enemies/` directory at all is unaffected by it.
 
 `IEnemyDef.health` and `damage` are the one field pair nothing reads. They are kept because an enemy cannot be written without them, and they change with combat if it lands in a different shape.
 
@@ -1016,11 +1026,11 @@ The shape is flat, and stays flat: a deeper hierarchy — an abstract `Entity`, 
 
 `Room` holds items with `addItem` / `removeItem`, and `Player` an `inventory` with the same pair. Both mirror `item_instances` in memory: loaded with the world, written through on every change (§9.4).
 
-`NPC.toPublic()` builds `INPCPublic`, with `kind: 'npc'`. `IEnemyPublic` is a sibling shape rather than an extension of it (§6.1), so `Enemy` overrides `toPublic()` rather than inheriting it, building `IEnemyPublic` with `kind: 'enemy'` instead. Dialogue, hooks, spawn room, health and damage stay server-side either way.
+`NPC.toPublic()` builds `INPCPublic`, with `kind: 'npc'` — but is declared to return `INPCPublic | IEnemyPublic`, not `INPCPublic` alone. That is a consequence of §6.1 rather than a loose signature: `IEnemyPublic` is a sibling of `INPCPublic`, not an extension of it, so a reference typed `NPC` may be holding an `Enemy`, and an override narrowing to `IEnemyPublic` only typechecks against a base declaration wide enough to contain it. `Enemy` overrides `toPublic()` rather than inheriting it, and its own signature narrows to `IEnemyPublic` alone, building `kind: 'enemy'` instead. Dialogue, hooks, spawn room, health and damage stay server-side either way.
 
 ### 8.1 Entity Lifecycle Hooks
 
-`onEnter`, `onLeave` and `onPulse` on `Room` exist and share one containment: `runHook`, beside the `runCommand` that lives in the same file, `packages/server/src/entities/entity-hooks.ts`. Neither `GameEngine.movePlayer` nor `ConnectionHandler` invokes a definition's hook directly; both call `room.runEnterHook` / `room.runLeaveHook`, and the engine's own pulse loop calls `room.runPulseHook` the same way, each the only route to `runHook` for its hook. A fourth hook, `onInteract` on `NPC`, is planned to reach `runHook` the same way once `NPC` exists — one shared function is meant to stop any call site, present or future, from forgetting to contain world-authored code.
+`onEnter`, `onLeave` and `onPulse` on `Room`, and `onInteract` on `NPC`, share one containment: `runHook`, beside the `runCommand` that lives in the same file, `packages/server/src/entities/entity-hooks.ts`. Neither `GameEngine.movePlayer`, `ConnectionHandler` nor `GameEngine.interactWith` invokes a definition's hook directly; the first two call `room.runEnterHook` / `room.runLeaveHook`, the engine's own pulse loop calls `room.runPulseHook` the same way, and `interactWith` calls `character.interact()`, which is `NPC`'s own route to `runHook` for `onInteract` — one shared function, so no call site, present or future, can forget to contain world-authored code.
 
 **Each hook fires at the point that leaves it looking at a settled world.**
 
@@ -1029,7 +1039,7 @@ The shape is flat, and stays flat: a deeper hierarchy — an abstract `Entity`, 
 | `onLeave` | Before any part of the move happens — the player is still in the origin room's occupant list and still indexed by the session. Also on disconnect, before removal from the room or from either connection index. |
 | `onEnter` | After every part of the move — both occupant lists updated, socket moved, the mover's own `room:update` already sent. Also at login, on the room the player joins in — today always the start room, since there is nowhere yet to read a returning player's last one from. Once persistence exists, `players.room_id` is what a move writes at this same point and what a returning login reads instead of the start room. |
 | `onPulse` | On every pulse, for every room that declares it, whether or not anyone is standing there. Runs after the pulse has carried out whatever moves the previous one deferred (below), and is handed the pulse count rather than a player id (§8.2). |
-| `onInteract` | Not yet built — `NPC` does not exist. Once it does, this fires the instant a player addresses the character. |
+| `onInteract` | The instant a player addresses the character, inside `NPC.interact()` — and only when the character's own definition declares one; failing that, `interact()` moves on to its other two tiers instead of calling `runHook` at all (below). |
 
 A hook that calls back into the engine therefore never catches a move half-done, with the player belonging to neither room or to both. `onEnter` runs after `game:welcome` at login because a hook speaks to the player through `game:output`, and a client without the welcome has nowhere to print it.
 
@@ -1037,7 +1047,7 @@ A hook that calls back into the engine therefore never catches a move half-done,
 
 **`NPC.interact()` answers in three tiers**, in order: an `onInteract` hook wins outright; failing that, `dialogue.greeting` is sent as the character speaking; with neither, the player is still told something, because they typed a command at somebody. `Enemy` inherits all three.
 
-**A hook can fail two ways, and `runHook` catches both.** A synchronous throw is caught around the call. A rejecting promise is caught too: the signature declares `void`, but `void` is bivariant as a return type, so an `async` hook typechecks against it and hands back a promise anyway — and an unhandled rejection terminates the Node process. Either failure is logged as structured fields rather than a composed sentence — `entity=Room id=dark-cave hook=onEnter` — so a caller with a log aggregator can filter on `entity=Room`, which prose would not let it do; `NPC` and `Enemy` will pass their own `entity` the same way once each exists, and `Enemy` overrides it so a failure is blamed on it rather than on the `NPC` class it extends. The move, join or interaction then carries on as if the hook had returned normally.
+**A hook can fail two ways, and `runHook` catches both.** A synchronous throw is caught around the call. A rejecting promise is caught too: the signature declares `void`, but `void` is bivariant as a return type, so an `async` hook typechecks against it and hands back a promise anyway — and an unhandled rejection terminates the Node process. Either failure is logged as structured fields rather than a composed sentence — `entity=Room id=dark-cave hook=onEnter` — so a caller with a log aggregator can filter on `entity=Room`, which prose would not let it do; `NPC` and `Enemy` pass their own `entity` the same way, and `Enemy` overrides it so a failure is blamed on it rather than on the `NPC` class it extends. The move, join or interaction then carries on as if the hook had returned normally.
 
 **Commands are contained the same way, by `runCommand`.** `ICommandDef.execute` is world-authored too — it lives in `game/commands/`, the creator wrote it, and it fails the same two ways a hook does, the bivariant `void` included. It is also by far the larger surface: four hooks against every verb the world has. Uncontained, a typo in `take.ts` does not break `take`, it takes the process down with every player inside it. `CommandParser.execute` therefore routes through `runCommand`, which catches both failures, logs the command name and the input that produced it, and answers the player rather than leaving them without a reply.
 
