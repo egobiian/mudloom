@@ -1,4 +1,6 @@
-import type { ICommandDef } from '@mudloom/shared';
+import type { ICommandDef, IEngineAPI, InteractResult } from '@mudloom/shared';
+
+import { provoke } from '../behaviour/provoke.ts';
 
 // Addressing somebody standing in the room. The engine supplies the primitive —
 // it resolves the name against who is actually there and runs whatever that
@@ -39,53 +41,77 @@ const interact: ICommandDef = {
     }
 
     const result = engine.interactWith(playerId, target);
+    report(playerId, target, result, engine);
 
-    // Read here rather than in game/behaviour/, and the difference from a move
-    // is the count: reportMove lives there because nine commands produce a
-    // MoveResult and nine copies of one switch is a rule that drifts in the
-    // ninth. This is the only word in the world that produces one of these.
+    // Last, behind whatever was said back, because everything above is the
+    // answer the player asked for and this is the room's opinion of their
+    // having asked. The refusal further up returns before reaching here: a
+    // player who was told what the command wants has not yet done anything in
+    // the room.
     //
-    // Four cases and not one of them unreachable, which is the other difference
-    // from a move: MoveResult's `scheduled` has to be written out and explained
-    // because no command can ever be handed it, while every answer below is one
-    // a player can produce from where they are standing.
-    switch (result.status) {
-      case 'interacted':
-        // Silence, and it is the whole answer. The character spoke before
-        // interactWith returned — the hook their creator wrote, the greeting
-        // they were given, or the engine's own line for somebody with nothing
-        // to say — and anything here would be this command talking over
-        // whichever of the three it was.
-        return;
-
-      case 'not-found':
-        engine.sendTo(playerId, {
-          type: 'error',
-          content: nobodyBy(target, result.present),
-        });
-        return;
-
-      case 'no-player':
-        // They disconnected between typing the name and this running, which is
-        // ordinary rather than exceptional. Nobody was addressed, and there is
-        // nobody left to answer.
-        return;
-
-      case 'broken-world':
-        engine.sendTo(playerId, {
-          type: 'error',
-          // The engine has already logged the room the player is filed under,
-          // which is what the creator needs and none of what the player can
-          // act on. What they are owed is to stop hunting for a mistake of
-          // their own in a world that contradicts itself.
-          content:
-            'You are not standing anywhere this world declares, so there is nobody here ' +
-            'to reach. That is a fault in this world, not a mistake of yours.',
-        });
-        return;
-    }
+    // interact provokes because it is the one verb that closes the distance. A
+    // player using it has picked something out of the room, walked up to it and
+    // put a voice on it, and nothing in this world promises that everything
+    // standing in a room wanted to be addressed.
+    provoke(playerId, engine, 'interact');
   },
 };
+
+// Lifted out of execute so that what the engine answered reaches the player
+// before the room gets its turn: every case below ends the answer with a
+// return, and a call written after one of those is a call that never happens.
+//
+// Read here rather than in game/behaviour/, and the difference from a move
+// is the count: reportMove lives there because nine commands produce a
+// MoveResult and nine copies of one switch is a rule that drifts in the
+// ninth. This is the only word in the world that produces one of these.
+//
+// Four cases and not one of them unreachable, which is the other difference
+// from a move: MoveResult's `scheduled` has to be written out and explained
+// because no command can ever be handed it, while every answer below is one
+// a player can produce from where they are standing.
+function report(
+  playerId: string,
+  target: string,
+  result: InteractResult,
+  engine: IEngineAPI,
+): void {
+  switch (result.status) {
+    case 'interacted':
+      // Silence, and it is the whole answer. The character spoke before
+      // interactWith returned — the hook their creator wrote, the greeting
+      // they were given, or the engine's own line for somebody with nothing
+      // to say — and anything here would be this command talking over
+      // whichever of the three it was.
+      return;
+
+    case 'not-found':
+      engine.sendTo(playerId, {
+        type: 'error',
+        content: nobodyBy(target, result.present),
+      });
+      return;
+
+    case 'no-player':
+      // They disconnected between typing the name and this running, which is
+      // ordinary rather than exceptional. Nobody was addressed, and there is
+      // nobody left to answer.
+      return;
+
+    case 'broken-world':
+      engine.sendTo(playerId, {
+        type: 'error',
+        // The engine has already logged the room the player is filed under,
+        // which is what the creator needs and none of what the player can
+        // act on. What they are owed is to stop hunting for a mistake of
+        // their own in a world that contradicts itself.
+        content:
+          'You are not standing anywhere this world declares, so there is nobody here ' +
+          'to reach. That is a fault in this world, not a mistake of yours.',
+      });
+      return;
+  }
+}
 
 // The refusal, and the whole reason the engine's answer carries the names of
 // who is present: a name that missed and a room with nobody in it are two
