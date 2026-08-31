@@ -195,7 +195,45 @@ export class ConnectionHandler {
 
       // An id with nobody connected behind it is skipped, the same case
       // occupantsOf() leaves out of a room's state.
-      this.byPlayerId.get(playerId)?.connection.send(message);
+      const player = this.byPlayerId.get(playerId);
+      if (player !== undefined) {
+        this.deliver(player, message);
+      }
+    }
+  }
+
+  // The one place the server hands a message to a connection, and the reason
+  // it is one place: a transport promises that send() never throws (obligation
+  // 4 in transport.ts), and this is what the server does about the transport
+  // that breaks the promise. Uncontained, one throwing connection would cut a
+  // room's broadcast off at whoever came before it in the list, skip the
+  // close() a quit issues after its last message, and — from a move the pulse
+  // carries out — reach the timer with nothing above it to catch, ending the
+  // process for every player on every other transport. The containment costs
+  // the failure exactly one connection, which is what it should have cost, and
+  // it is the lesson of entity-hooks.ts applied to the wire: code this class
+  // does not own never runs bare, whichever side of the seam it is on.
+  //
+  // Logged at error rather than debug, because a transport that throws here is
+  // a defect in that transport, not a player who left.
+  //
+  // The answers this class sends to a join — the welcome, a rejection, a
+  // resumed session's greeting — deliberately do not come through here. They
+  // run inside received(), whose join arm closes a connection that throws,
+  // and that is the right answer for that moment: a player whose welcome
+  // could not be delivered is one nobody can reach, and kept in the room
+  // they would stand there as a ghost. Once a player is in, a throw costs a
+  // message and not the session, which is what this method is for.
+  deliver(player: Player, message: ServerMessage): void {
+    try {
+      player.connection.send(message);
+    } catch (error) {
+      this.logger.error('A transport threw while delivering a message', {
+        player: player.username,
+        connection: player.connection.id,
+        message: message.type,
+        error: messageOf(error),
+      });
     }
   }
 

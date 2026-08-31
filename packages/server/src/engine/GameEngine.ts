@@ -200,13 +200,17 @@ export class GameEngine implements IEngineAPI {
       // The teardown belongs to the disconnected() path this close arrives at,
       // which is the one route a player leaving cannot avoid (§8.1).
       createQuit((playerId) => {
-        const connection = this.connections?.getPlayer(playerId)?.connection;
-        if (connection === undefined) {
+        const connections = this.connections;
+        const player = connections?.getPlayer(playerId);
+        if (connections === undefined || player === undefined) {
           return;
         }
 
-        connection.send({ type: 'game:ended' });
-        connection.close();
+        // Through deliver(), so that a transport throwing on the announcement
+        // cannot skip the close beneath it: a session that was told it ended
+        // and then stays open is one nobody can end.
+        connections.deliver(player, { type: 'game:ended' });
+        player.connection.close();
       }),
     );
   }
@@ -510,7 +514,7 @@ export class GameEngine implements IEngineAPI {
       return;
     }
 
-    player.connection.send({ type: 'game:output', data: output });
+    this.connections?.deliver(player, { type: 'game:output', data: output });
   }
 
   // Through the connection handler, which is the only thing that can turn a
@@ -698,8 +702,7 @@ export class GameEngine implements IEngineAPI {
     // purpose. Built once and both sent and returned, so what the command sees
     // is the state the client was sent rather than a second reading of it.
     const room = connections.stateOf(destination);
-    const connection = player.connection;
-    connection.send({ type: 'room:update', data: room });
+    connections.deliver(player, { type: 'room:update', data: room });
 
     if (options?.announce === true) {
       // The name and not the description: room:update above has already handed
@@ -710,7 +713,7 @@ export class GameEngine implements IEngineAPI {
       // On the same connection the state just went out on, whose order is
       // preserved, so the client can never read the name before the room it
       // names.
-      connection.send({
+      connections.deliver(player, {
         type: 'game:output',
         data: { type: 'narrative', content: destination.name },
       });
