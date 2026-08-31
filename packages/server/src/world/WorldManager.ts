@@ -1,12 +1,32 @@
 import { pathToFileURL } from 'node:url';
 
-import type { IRoomDef } from '@mudloom/shared';
+import type { INPCDef, IRoomDef } from '@mudloom/shared';
 
+import { Enemy } from '../entities/Enemy.js';
+import { NPC } from '../entities/NPC.js';
 import { Room } from '../entities/Room.js';
 import { listContentFiles } from './content-files.js';
 
+// What a message about one kind of character calls it, and the definition it
+// tells the creator to write. Both come from the same fact — which directory is
+// being read — so they travel together: a report about a goblin that called it
+// an NPC would send its author to game/npcs/, which is a directory their
+// mistake is not in.
+interface ICharacterKind {
+  readonly label: string;
+  readonly defName: string;
+}
+
+// Lowercase for the enemy and uppercase for the NPC because both are read as
+// prose in the middle of a sentence, and one of them is an acronym.
+const NPC_KIND: ICharacterKind = { label: 'NPC', defName: 'INPCDef' };
+const ENEMY_KIND: ICharacterKind = { label: 'enemy', defName: 'IEnemyDef' };
+
 // The loaded world: every room the creator authored, held by id, and the one
-// room a new player begins in.
+// room a new player begins in. The characters are loaded here too but not held
+// here — each is attached to the room its own definition names, because
+// placement is declared by the thing being placed (§6.1) and a room is what
+// a client asks for when it wants to know who is standing in it.
 //
 // What it refuses to decide is the point. A world that contradicts itself
 // throws at load naming the files that disagree, because the alternatives are
@@ -29,7 +49,17 @@ export class WorldManager {
   private startRoom: { room: Room; file: string } | undefined = undefined;
   // Read back only into an error message: getStartRoom fails after loading, and
   // by then "which directory did you read?" is the creator's first question.
+  // The rooms directory and no other: a character loader that pushed its own
+  // path here would have getStartRoom blame game/npcs/ for a missing start flag.
   private readonly loadedFrom: string[] = [];
+  // How many characters were placed, counted as they load rather than found
+  // again afterwards: a room answers getNPCs() with a fresh array, so measuring
+  // the world would mean allocating two copies of it to read two lengths. Two
+  // counters and not one, because what a creator reads back at startup has to
+  // be what they wrote — thirty NPCs and no enemies is a different world from
+  // fifteen of each, and one number cannot tell them apart.
+  private npcCount = 0;
+  private enemyCount = 0;
 
   // A failed load leaves a half-built world behind, which is correct: every
   // failure here is a startup failure, so the caller's next move is to stop,
@@ -80,6 +110,97 @@ export class WorldManager {
         this.pulsing.push(room);
       }
     }
+  }
+
+  // game/npcs/, which a world is free not to have. A missing directory is
+  // nothing here and a startup failure in loadRooms above, and the difference
+  // is a decision rather than an oversight: content-files reports an absent
+  // directory instead of throwing in one precisely so each caller keeps its own
+  // policy, and this one's is the opposite of the rule game/commands/ has. A
+  // world with no characters is a quiet world; a world with no rooms cannot be
+  // entered and one whose only verbs are help, who and quit cannot be played,
+  // which is what makes those two the exceptions.
+  //
+  // Every room the world has must already be loaded when this runs. A character
+  // is attached to the room its definition names, and that name is only
+  // answerable once the world is whole: read halfway, a room still waiting in a
+  // file further down the directory is indistinguishable from one that does not
+  // exist, and the loader would reject a placement that is perfectly correct.
+  async loadNPCs(dirPath: string): Promise<void> {
+    this.npcCount += await this.loadCharacters(dirPath, NPC_KIND, (def) => new NPC(def));
+  }
+
+  // The same read against game/enemies/, under the same policy. Two entry
+  // points rather than one taking a directory name, because what differs is the
+  // class that comes out: Room.addCharacter asks the object what it is instead
+  // of trusting the door it arrived through, so the constructor named here is
+  // what decides whether a client draws a shopkeeper or a threat.
+  //
+  // Enemy takes an IEnemyDef and the check below reads an INPCDef, which is the
+  // same statement twice: IEnemyDef adds health and damage, both optional, so
+  // every definition that passes as one passes as the other. Neither number is
+  // checked, for the reason a description is not — nothing reads them until
+  // combat lands, and the day it does they are checked here.
+  async loadEnemies(dirPath: string): Promise<void> {
+    this.enemyCount += await this.loadCharacters(dirPath, ENEMY_KIND, (def) => new Enemy(def));
+  }
+
+  // One body for both kinds, unlike Room's two hook methods written out side by
+  // side: those differ in when the caller runs them, which is a fact only the
+  // caller knows, while these differ in one constructor call and one word in a
+  // message. A second copy would be somewhere for the two policies to drift
+  // apart, and the policy is the whole of what this method is.
+  //
+  // Answers with how many it placed rather than counting for the callers, so
+  // each adds to the counter that is its own and neither has to classify what
+  // it just built a second time.
+  private async loadCharacters(
+    dirPath: string,
+    kind: ICharacterKind,
+    build: (def: INPCDef) => NPC,
+  ): Promise<number> {
+    const listing = await listContentFiles(dirPath);
+
+    // Nothing read, nothing placed, and nothing to say about it: a world that
+    // never wrote a character never made a mistake.
+    if (listing.status === 'missing') {
+      return 0;
+    }
+
+    let placed = 0;
+
+    // One file at a time, in the order content-files sorted them, exactly as
+    // the rooms are read: a room hands its characters out in the order they
+    // were added, and a client draws them in that order, so awaiting the
+    // imports together would order a room's occupants by how fast a disk
+    // answered.
+    for (const file of listing.files) {
+      const def = await importCharacterDef(file, kind);
+      const character = build(def);
+
+      const room = this.rooms.get(character.roomId);
+
+      // The other failure rule, and deliberately not the one above: not
+      // declaring a character is a decision, while declaring one into a room
+      // that is not there is a typo, and the two are not the same mistake. A
+      // world that carried on would leave that character nowhere — no error, an
+      // empty room where the creator put a merchant, and nothing to search for.
+      // Both ids are named because the fix is one of the two: either the room
+      // was renamed or the reference was mistyped, and only the author knows
+      // which.
+      if (room === undefined) {
+        throw new Error(
+          `${file}: ${kind.label} '${character.id}' is placed in room ` +
+            `'${character.roomId}', which no room in this world declares. A character's ` +
+            'room names one of the rooms loaded from game/rooms/.',
+        );
+      }
+
+      room.addCharacter(character);
+      placed += 1;
+    }
+
+    return placed;
   }
 
   // The rooms with something to do on a pulse, for the engine's loop. The array
@@ -141,6 +262,19 @@ export class WorldManager {
   // the whole world — a copy that exists to be measured and thrown away.
   getRoomCount(): number {
     return this.rooms.size;
+  }
+
+  // The two the loaders counted, for the line loadWorld() writes at startup.
+  // They are read off a field rather than off the world because the world does
+  // not hold them: the characters are in the rooms, each of which answers with
+  // a fresh array, so adding the lengths up would mean copying every character
+  // in the world to measure it and throwing the copies away.
+  getNPCCount(): number {
+    return this.npcCount;
+  }
+
+  getEnemyCount(): number {
+    return this.enemyCount;
   }
 }
 
@@ -248,6 +382,124 @@ function assertRoomDef(value: unknown, file: string): asserts value is IRoomDef 
     throw new Error(
       `${file}: room '${id}' has start set to ${describe(value.start)}, not a boolean. ` +
         'start: true marks the one room a new player begins in; leave it out otherwise.',
+    );
+  }
+}
+
+// The character equivalent of importRoomDef, and separate from it rather than
+// one function taking a checker: the two differ in what they assert and in
+// every word of what they say when it fails, which is most of what either does.
+async function importCharacterDef(file: string, kind: ICharacterKind): Promise<INPCDef> {
+  let module: unknown;
+
+  try {
+    // A file URL, not the path, for the reason importRoomDef converts one:
+    // import() takes a module specifier, and an absolute Windows path reads as
+    // one with a protocol on the front.
+    module = await import(pathToFileURL(file).href);
+  } catch (error) {
+    throw new Error(`Could not load ${kind.label} definition ${file}: ${messageOf(error)}`, {
+      cause: error,
+    });
+  }
+
+  if (typeof module !== 'object' || module === null || !('default' in module)) {
+    throw new Error(
+      `${file} has no default export. An ${kind.label} file exports one ${kind.defName} ` +
+        'as its default export: `export default myCharacter;`.',
+    );
+  }
+
+  const def = module.default;
+  assertCharacterDef(def, file, kind);
+  return def;
+}
+
+// The same reason assertRoomDef exists: Node type-strips game/, so a definition
+// reaches the loader having passed no check at all, and a mistyped export is a
+// runtime value rather than a compiler error.
+//
+// It checks the fields whose wrong value would corrupt the world in silence and
+// only those, so `description` and `image` are left alone here as they are
+// there — a number where prose belongs renders as a number, which the creator
+// sees the first time they walk in.
+function assertCharacterDef(
+  value: unknown,
+  file: string,
+  kind: ICharacterKind,
+): asserts value is INPCDef {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    throw new Error(
+      `${file} default-exports ${describe(value)}, not a character definition. An ` +
+        `${kind.label} file exports one ${kind.defName} object as its default export.`,
+    );
+  }
+
+  // The id is what every message about this character names, including the one
+  // about its room below, so without a usable one a placement failure would
+  // report a mistake in a file and be unable to say which character made it.
+  if (!('id' in value) || typeof value.id !== 'string' || value.id.trim() === '') {
+    throw new Error(
+      `${file} default-exports an ${kind.label} with no id. A character definition needs ` +
+        'a non-empty string id.',
+    );
+  }
+
+  const id = value.id;
+
+  // The name is the character, twice over: it is what a client draws, and it is
+  // what a player types to reach them, since name matching is the only handle
+  // anyone has on somebody standing in a room.
+  if (!('name' in value) || typeof value.name !== 'string' || value.name.trim() === '') {
+    throw new Error(
+      `${file}: ${kind.label} '${id}' has no name. A character definition needs a ` +
+        'non-empty string name — it is what a client shows and what a player types to ' +
+        'reach them.',
+    );
+  }
+
+  // Absent, this is the mistake the loader cannot tell from the other one: a
+  // character with no room would be reported as one placed in a room called
+  // 'undefined', sending its author to look for a room they never wrote.
+  if (!('room' in value) || typeof value.room !== 'string' || value.room.trim() === '') {
+    throw new Error(
+      `${file}: ${kind.label} '${id}' declares no room. room is the id of the room the ` +
+        'character stands in — placement is declared by the character, and a room lists ' +
+        'no occupants.',
+    );
+  }
+
+  // NPC spreads dialogue into a frozen record, and spreading anything but an
+  // object is quiet nonsense in the same way spreading a room's exits is: the
+  // string 'Hello.' becomes six lines keyed 0 to 5, none of them the greeting,
+  // and the character answers as though it had nothing to say.
+  if ('dialogue' in value && value.dialogue !== undefined) {
+    if (
+      typeof value.dialogue !== 'object' ||
+      value.dialogue === null ||
+      Array.isArray(value.dialogue)
+    ) {
+      throw new Error(
+        `${file}: ${kind.label} '${id}' has ${describe(value.dialogue)} where its dialogue ` +
+          'should be. dialogue maps a key to a line the character says, and the greeting ' +
+          'key is the one the engine reaches on its own.',
+      );
+    }
+  }
+
+  // NPC.interact takes the hook branch on the field being present rather than
+  // on it being callable, so anything else here silences the dialogue beneath
+  // it and reports once per interaction as a hook that threw — naming the
+  // engine's containment, and never the file with the mistake in it.
+  if (
+    'onInteract' in value &&
+    value.onInteract !== undefined &&
+    typeof value.onInteract !== 'function'
+  ) {
+    throw new Error(
+      `${file}: ${kind.label} '${id}' has ${describe(value.onInteract)} where its ` +
+        'onInteract should be. onInteract(playerId, engine) is what the character does ' +
+        'when a player interacts with them; leave it out for one that only talks.',
     );
   }
 }

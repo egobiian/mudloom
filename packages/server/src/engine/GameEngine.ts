@@ -218,7 +218,8 @@ export class GameEngine implements IEngineAPI {
   // The subdirectories are the engine's to name, not the creator's to
   // configure: the loaders walk game/ by fixed names, so the only path a world
   // declares is its own root. A missing rooms/ or commands/ throws from the
-  // loader that went looking, naming the path it looked in.
+  // loader that went looking, naming the path it looked in; a missing npcs/ or
+  // enemies/ is a world without characters, which is a world.
   async loadWorld(): Promise<void> {
     const roomsPath = join(this.gamePath, 'rooms');
     await this.world.loadRooms(roomsPath);
@@ -238,6 +239,24 @@ export class GameEngine implements IEngineAPI {
     const loader = new CommandLoader(this.commands);
     await loader.loadCommands(commandsPath);
 
+    // After the rooms because a character is attached to the room its own
+    // definition names, and that name is only answerable once every room is in:
+    // asked halfway through, a room still waiting in a file further down the
+    // directory looks exactly like one the world does not have, and a placement
+    // that is perfectly correct would be rejected on the strength of read
+    // order.
+    //
+    // After the commands for the same reason the commands come before
+    // getStartRoom(): the larger mistake goes first. A world with no commands/
+    // directory at all cannot be played, and a creator who also mistyped one
+    // room id would otherwise fix the typo only to be told the real problem
+    // afterwards.
+    const npcsPath = join(this.gamePath, 'npcs');
+    await this.world.loadNPCs(npcsPath);
+
+    const enemiesPath = join(this.gamePath, 'enemies');
+    await this.world.loadEnemies(enemiesPath);
+
     // Asked once and the answer thrown away, for the throw: from here every
     // player:join needs a start room, and a throw inside a session handler has
     // nobody to answer. A world with nowhere to begin fails here instead.
@@ -252,14 +271,20 @@ export class GameEngine implements IEngineAPI {
     // prefix on the message it is unfilterable, and formatted by the default
     // logger it would be information a replacement logger could never reach.
     //
-    // Both counts, because the argument for reporting one is the argument for
-    // the other: a world loading the rooms it expects and half the commands is
-    // a world that will misbehave once somebody types the missing verb. `from`
-    // is the root now that two directories were read — the subdirectory names
-    // are the engine's own, so the root is the only path carrying information.
+    // Every count, because the argument for reporting one is the argument for
+    // the rest: a world loading the rooms it expects and half the commands is a
+    // world that will misbehave once somebody types the missing verb. A zero is
+    // printed rather than left out, and for characters that is the whole value
+    // of the field — a renamed npcs/ directory is read as a world with no
+    // characters, exactly as an empty one is, and `npcs=0` beside the rooms is
+    // where a creator sees it. `from` is the root now that four directories
+    // were read — the subdirectory names are the engine's own, so the root is
+    // the only path carrying information.
     this.logger.info('World loaded', {
       world: this.name,
       rooms: this.world.getRoomCount(),
+      npcs: this.world.getNPCCount(),
+      enemies: this.world.getEnemyCount(),
       commands: loader.getCommandCount(),
       from: this.gamePath,
     });
