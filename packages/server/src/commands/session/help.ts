@@ -45,9 +45,8 @@ export function createHelp(registry: CommandRegistry): ICommandDef {
   };
 }
 
-// One output, two groups, one grammar. The player is not being told which side
-// of the socket a verb was written on — they cannot act on that and it is not
-// theirs to care about. The grouping is orientation only, which is why both
+// One output, two groups, one grammar. The player is not being told which hand
+// wrote a verb — they cannot act on that and it is not theirs to care about. The grouping is orientation only, which is why both
 // groups print the identical line and share one name column: lined up, the two
 // halves read as one list with a heading in the middle rather than as two kinds
 // of command.

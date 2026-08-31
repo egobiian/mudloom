@@ -16,6 +16,10 @@ import type { Socket } from 'socket.io-client';
 // straight from source by relative path, same as the other two suites.
 import { GameEngine } from '../packages/server/src/engine/GameEngine.ts';
 import type { ILogger } from '../packages/server/src/logging/logger.ts';
+// The transport this suite actually opens sockets through. Imported by its
+// real .ts extension, the same reasoning as every relative import above: this
+// file runs as authored, and tests/tsconfig.json allows the extension.
+import { SocketIOTransport } from '../transports/socketio/index.ts';
 
 // Injected so the suite never prints the engine's own output — that the
 // engine can be silenced this way is itself part of the contract under test.
@@ -33,6 +37,13 @@ const silentLogger: ILogger = {
 // author, and the real one already has exactly one room marked start: true.
 const gamePath = join(import.meta.dirname, '..', 'game');
 
+// This monorepo's own client build, resolved the same way gamePath above is:
+// anchored to this file's own location rather than the working directory. The
+// path traversal suite below needs a real static root to climb out of, since
+// escaping towards a root that does not exist would 404 whether or not the
+// guard being tested exists at all.
+const clientPath = join(import.meta.dirname, '..', 'packages', 'client', 'dist');
+
 // A socket.io-client Socket typed against the same event maps the server
 // speaks, so a correctly-shaped test reads normally. Several tests below
 // still need to send a payload that shape would reject at compile time — a
@@ -40,6 +51,20 @@ const gamePath = join(import.meta.dirname, '..', 'game');
 // server has to defend against from a client it does not control; those
 // calls go through emitUntyped() instead of socket.emit().
 type TestSocket = Socket;
+
+// getPort() answers `number | undefined`, since the one way to be absent is
+// that nothing is listening. A suite that is about to connect a client has
+// nothing to do with that case but fail loudly at it: thrown here rather than
+// asserted with a non-null assertion, so a transport that never bound a port
+// fails at the line that proves it instead of three assertions later with a
+// confusing message about a connection that never opened.
+function requireBoundPort(transport: SocketIOTransport): number {
+  const boundPort = transport.getPort();
+  if (boundPort === undefined) {
+    throw new Error('Transport has no bound port; did start() run?');
+  }
+  return boundPort;
+}
 
 describe('multiplayer', () => {
   let engine: GameEngine;
@@ -52,16 +77,21 @@ describe('multiplayer', () => {
   // players they placed there rather than that it holds only those players.
   const clients: TestSocket[] = [];
 
+  // Held so start() can be asked which port it actually bound: a port
+  // belongs to the transport that opened it, not to the engine handed one.
+  let transport: SocketIOTransport;
+
   beforeAll(async () => {
+    transport = new SocketIOTransport({ port: 0, clientPath });
     engine = new GameEngine({
       name: 'Multiplayer Test World',
-      port: 0,
       gamePath,
       logger: silentLogger,
+      transports: [transport],
     });
     await engine.loadWorld();
     await engine.start();
-    port = engine.getPort();
+    port = requireBoundPort(transport);
   });
 
   afterAll(async () => {

@@ -1,18 +1,11 @@
-import type {
-  ClientToServerEvents,
-  IPlayerPublic,
-  IRoomState,
-  JoinRejection,
-  ServerToClientEvents,
-} from '@mudloom/shared';
+import type { IPlayerPublic, IRoomState, JoinRejection } from '@mudloom/shared';
 import { PROTOCOL_VERSION } from '@mudloom/shared';
-import type { Server as IOServer } from 'socket.io';
 
 import { Player } from '../entities/Player.js';
-import type { PlayerSocket } from '../entities/Player.js';
 import type { Room } from '../entities/Room.js';
 import type { ILogger } from '../logging/logger.js';
 import type { WorldManager } from '../world/WorldManager.js';
+import type { ClientMessage, IPlayerConnection, ServerMessage } from './transport.js';
 
 // Counted in UTF-16 code units, which is what a client's own maxlength on the
 // input counts. A limit the two ends measure differently is one the player hits
@@ -25,7 +18,6 @@ const CONTROL_CHARACTERS = /\p{Cc}/u;
 
 // Server-owned, so it stays out of @mudloom/shared.
 export interface ConnectionHandlerOptions {
-  io: IOServer<ClientToServerEvents, ServerToClientEvents>;
   world: WorldManager;
   logger: ILogger;
   // Only for the greeting. The engine holds the name; the handler prints it.
@@ -56,11 +48,10 @@ export interface ConnectionHandlerOptions {
 }
 
 // The session lifecycle: who is connected, who they are, and where they stand.
-// Every rule about entering the world lives here, and every one of them is
-// checked on this side of the socket — the payload is typed at build time and
-// the client can still send anything at all.
+// Every rule about entering the world lives here, and none of them says anything
+// about a wire — this class is handed a connection and a message that has
+// already been read off one, so the same rules hold whatever carried them.
 export class ConnectionHandler {
-  private readonly io: IOServer<ClientToServerEvents, ServerToClientEvents>;
   private readonly world: WorldManager;
   private readonly logger: ILogger;
   private readonly worldName: string;
@@ -68,62 +59,93 @@ export class ConnectionHandler {
   private readonly runEnterHook: (room: Room, playerId: string) => void;
   private readonly runLeaveHook: (room: Room, playerId: string) => void;
   // Three views of the same players, each answering a question the others
-  // cannot. socket.id is the teardown key, player.id is what the engine sends
-  // to, and the folded name is what answers `name-taken` and what a resumeId is
-  // matched against. All three are emptied together: a name index that does not
-  // clear leaves the world uninhabitable by accumulated ghosts.
-  private readonly bySocketId = new Map<string, Player>();
+  // cannot. The connection is the teardown key, player.id is what the engine
+  // sends to, and the folded name is what answers `name-taken` and what a
+  // resumeId is matched against. All three are emptied together: a name index
+  // that does not clear leaves the world uninhabitable by accumulated ghosts.
+  //
+  // Keyed by the connection object and never by its id, which is the whole of
+  // why a transport is free to number its connections however reads best in its
+  // own logs: two of them minting ids independently can never collide here.
+  private readonly byConnection = new Map<IPlayerConnection, Player>();
   private readonly byPlayerId = new Map<string, Player>();
   private readonly byFoldedName = new Map<string, Player>();
 
   constructor(options: ConnectionHandlerOptions) {
-    this.io = options.io;
     this.world = options.world;
     this.logger = options.logger;
     this.worldName = options.worldName;
     this.onCommand = options.onCommand;
     this.runEnterHook = options.runEnterHook;
     this.runLeaveHook = options.runLeaveHook;
+  }
 
-    this.io.on('connection', (socket) => {
-      // An exception thrown out of a socket.io listener is not caught by
-      // socket.io: it surfaces as an uncaught exception and takes the process
-      // down with every player in it. All three listeners are wrapped so one
-      // malformed message costs one player rather than the world.
-      socket.on('player:join', (data) => {
-        void this.join(socket, data).catch((error: unknown) => {
-          this.logger.error('Join failed', { socket: socket.id, error: messageOf(error) });
-          // Disconnected rather than left waiting: this socket is owed an answer
-          // that is no longer coming, and it holds no session to protect.
-          socket.disconnect(true);
-        });
-      });
-
-      // The third door into the same building. runCommand already contains the
-      // world-authored execute, so what this catches is everything around it —
-      // the checks below, the parse, the lookup in the registry — none of which
-      // should ever throw, which is exactly why nothing downstream is watching
-      // for it. The socket is left open, unlike a failed join: it holds a live
-      // session, and one command lost to an engine bug is no reason to end it.
-      socket.on('player:command', (data) => {
+  // One of the two doors a transport knocks on, and everything a client can say
+  // arrives through it.
+  //
+  // An exception thrown in here would escape into the transport, which has
+  // nowhere to put it: it surfaces as an uncaught exception and
+  // takes the process down with every player in it. Both arms are contained, so
+  // one malformed message costs one player rather than the world.
+  received(connection: IPlayerConnection, message: ClientMessage): void {
+    switch (message.type) {
+      case 'player:join':
         try {
-          this.command(socket, data);
+          this.join(connection, message.username, message.resumeId);
         } catch (error) {
+          this.logger.error('Join failed', {
+            connection: connection.id,
+            error: messageOf(error),
+          });
+          // Closed rather than left waiting: this connection is owed an answer
+          // that is no longer coming, and it holds no session to protect.
+          connection.close();
+        }
+        return;
+
+      case 'player:command':
+        try {
+          this.command(connection, message.input);
+        } catch (error) {
+          // runCommand already contains the world-authored execute, so what
+          // this catches is everything around it — the lookup below, the parse,
+          // the registry — none of which should ever throw, which is exactly
+          // why nothing downstream is watching for it. The connection is left
+          // open, unlike a failed join: it holds a live session, and one
+          // command lost to an engine bug is no reason to end it.
           this.logger.error('Command dispatch failed', {
-            socket: socket.id,
+            connection: connection.id,
             error: messageOf(error),
           });
         }
-      });
+        return;
 
-      socket.on('disconnect', () => {
-        try {
-          this.leave(socket);
-        } catch (error) {
-          this.logger.error('Teardown failed', { socket: socket.id, error: messageOf(error) });
-        }
-      });
-    });
+      default: {
+        // Unreachable while ClientMessage has two members, and that is the
+        // point: `message` is never here, so the day a third arrives this
+        // assignment stops compiling and the session has to be taught what it
+        // means rather than dropping it in silence.
+        const unread: never = message;
+        this.logger.error('Ignoring a message this session does not understand', {
+          connection: connection.id,
+          message: unread,
+        });
+        return;
+      }
+    }
+  }
+
+  // The other door, and the one teardown: it lives on the path that cannot be
+  // designed away, a connection dying. Every other way out of the world — a
+  // quit command, the client's Exit button — closes the connection and arrives
+  // here, because teardown in two places runs onLeave twice and broadcasts the
+  // departure twice (§8.1). Contained for the same reason received() is.
+  disconnected(connection: IPlayerConnection): void {
+    try {
+      this.leave(connection);
+    } catch (error) {
+      this.logger.error('Teardown failed', { connection: connection.id, error: messageOf(error) });
+    }
   }
 
   // What GameEngine.sendTo addresses.
@@ -137,9 +159,9 @@ export class ConnectionHandler {
   }
 
   // What the session `who` reads. Public projections and not the Player
-  // objects: a command reaching a socket through the list it was handed would
-  // be a way around every rule about who may write to whom, and the whole of
-  // what `who` has to say is already in IPlayerPublic.
+  // objects: a command reaching a connection through the list it was handed
+  // would be a way around every rule about who may write to whom, and the whole
+  // of what `who` has to say is already in IPlayerPublic.
   listPlayers(): IPlayerPublic[] {
     const players: IPlayerPublic[] = [];
 
@@ -150,12 +172,77 @@ export class ConnectionHandler {
     return players;
   }
 
+  // Everything addressed to a room goes through here, and only this class can
+  // send it: a room holds occupant ids, and the connection behind an id is in
+  // the index above. `except` is the player left out — the newcomer whose own
+  // view of a join already arrived, or the mover who is being sent the whole
+  // destination instead — so an exclusion is read at the call site rather than
+  // inferred from the name of the method.
+  //
+  // A room nobody declares reaches nobody, which is the same answer as a room
+  // standing empty: this is a fan-out, not a lookup, and it has nothing to
+  // report about a name it was given.
+  sendToRoom(roomId: string, message: ServerMessage, except?: string): void {
+    const room = this.world.getRoom(roomId);
+    if (room === undefined) {
+      return;
+    }
+
+    for (const playerId of room.getPlayers()) {
+      if (playerId === except) {
+        continue;
+      }
+
+      // An id with nobody connected behind it is skipped, the same case
+      // occupantsOf() leaves out of a room's state.
+      const player = this.byPlayerId.get(playerId);
+      if (player !== undefined) {
+        this.deliver(player, message);
+      }
+    }
+  }
+
+  // The one place the server hands a message to a connection, and the reason
+  // it is one place: a transport promises that send() never throws (obligation
+  // 4 in transport.ts), and this is what the server does about the transport
+  // that breaks the promise. Uncontained, one throwing connection would cut a
+  // room's broadcast off at whoever came before it in the list, skip the
+  // close() a quit issues after its last message, and — from a move the pulse
+  // carries out — reach the timer with nothing above it to catch, ending the
+  // process for every player on every other transport. The containment costs
+  // the failure exactly one connection, which is what it should have cost, and
+  // it is the lesson of entity-hooks.ts applied to the wire: code this class
+  // does not own never runs bare, whichever side of the seam it is on.
+  //
+  // Logged at error rather than debug, because a transport that throws here is
+  // a defect in that transport, not a player who left.
+  //
+  // The answers this class sends to a join — the welcome, a rejection, a
+  // resumed session's greeting — deliberately do not come through here. They
+  // run inside received(), whose join arm closes a connection that throws,
+  // and that is the right answer for that moment: a player whose welcome
+  // could not be delivered is one nobody can reach, and kept in the room
+  // they would stand there as a ghost. Once a player is in, a throw costs a
+  // message and not the session, which is what this method is for.
+  deliver(player: Player, message: ServerMessage): void {
+    try {
+      player.connection.send(message);
+    } catch (error) {
+      this.logger.error('A transport threw while delivering a message', {
+        player: player.username,
+        connection: player.connection.id,
+        message: message.type,
+        error: messageOf(error),
+      });
+    }
+  }
+
   // Called when the engine stops, so it can be started again against the same
   // world: the rooms outlive the transport, and a room still holding yesterday's
   // occupants would greet the next session with a crowd of ghosts.
   //
-  // No onLeave, unlike the teardown below. Closing the transport disconnects
-  // every client, so a player who was connected has already left through that
+  // No onLeave, unlike the teardown below. Closing the transport ends every
+  // connection, so a player who was connected has already left through that
   // path with their room told and their hook run; whatever this still finds is
   // the residue of a server stopping, and a server stopping is not somebody
   // walking out of a room (§8.1).
@@ -164,38 +251,23 @@ export class ConnectionHandler {
       this.roomOf(player)?.removePlayer(player.id);
     }
 
-    this.bySocketId.clear();
+    this.byConnection.clear();
     this.byPlayerId.clear();
     this.byFoldedName.clear();
   }
 
-  private async join(socket: PlayerSocket, data: unknown): Promise<void> {
-    // A second join on one socket would leave the first player indexed and
+  private join(connection: IPlayerConnection, raw: string, resumeId: string | undefined): void {
+    // A second join on one connection would leave the first player indexed and
     // unreachable. There is no rejection reason for it and none should be
     // invented: JoinRejection is for what a player can act on, and this is a
     // client bug. §13.3's "never a silent drop" is about a client stuck on the
     // login screen with nowhere to print an error; this one has its welcome.
-    if (this.bySocketId.has(socket.id)) {
-      this.logger.warn('Ignoring a second join on one socket', { socket: socket.id });
+    if (this.byConnection.has(connection)) {
+      this.logger.warn('Ignoring a second join on one connection', { connection: connection.id });
       return;
     }
 
-    if (typeof data !== 'object' || data === null) {
-      this.reject(socket, { reason: 'invalid-name', detail: 'A join carries a username.' });
-      return;
-    }
-
-    // Before the name, because a client that does not agree on the protocol is
-    // one whose fields cannot be trusted to mean what they say. A client that
-    // sends no protocol at all fails here too, which is right: it predates the
-    // handshake.
-    const protocol = 'protocol' in data ? data.protocol : undefined;
-    if (protocol !== PROTOCOL_VERSION) {
-      this.reject(socket, { reason: 'stale-client', expected: PROTOCOL_VERSION });
-      return;
-    }
-
-    const username = this.validateUsername(socket, 'username' in data ? data.username : undefined);
+    const username = this.validateUsername(connection, raw);
     if (username === undefined) {
       return;
     }
@@ -204,75 +276,80 @@ export class ConnectionHandler {
     const folded = username.toLowerCase();
     const holder = this.byFoldedName.get(folded);
     if (holder !== undefined) {
-      const resumeId = 'resumeId' in data ? data.resumeId : undefined;
       // A resumeId is only ever an answer about the player already holding this
       // name, so it grants nothing a plain join would not.
-      if (typeof resumeId === 'string' && resumeId === holder.id) {
-        await this.takeOver(holder, socket);
+      if (resumeId === holder.id) {
+        this.takeOver(holder, connection);
         return;
       }
 
-      this.reject(socket, { reason: 'name-taken' });
+      this.reject(connection, { reason: 'name-taken' });
       return;
     }
 
     const room = this.world.getStartRoom();
-    const player = new Player(username, socket);
+    const player = new Player(username, connection);
     player.currentRoomId = room.id;
 
     // Indexed and placed before the welcome is sent, so the state the newcomer
     // receives includes the newcomer: room:update replaces the client's list
     // rather than merging into it, so a list missing its owner is a wrong list.
     room.addPlayer(player.id);
-    this.bySocketId.set(socket.id, player);
+    this.byConnection.set(connection, player);
     this.byPlayerId.set(player.id, player);
     this.byFoldedName.set(folded, player);
-    await socket.join(room.id);
 
-    socket.emit('game:welcome', {
-      room: this.stateOf(room),
-      playerId: player.id,
-      protocol: PROTOCOL_VERSION,
-      // A greeting and nothing more: the payload already carries the whole
-      // IRoomState, so a message repeating the description prints the room twice.
-      message: `Welcome to ${this.worldName}, ${player.username}.`,
+    connection.send({
+      type: 'game:welcome',
+      data: {
+        room: this.stateOf(room),
+        playerId: player.id,
+        protocol: PROTOCOL_VERSION,
+        // A greeting and nothing more: the payload already carries the whole
+        // IRoomState, so a message repeating the description prints the room
+        // twice.
+        message: `Welcome to ${this.worldName}, ${player.username}.`,
+      },
     });
 
-    // socket.to() excludes the sender, whose own view of this arrived above. No
-    // `origin`: it is absent exactly when a player spawns into the world rather
-    // than walking in from somewhere (§6.3).
-    socket.to(room.id).emit('room:playerJoined', { player: player.toPublic() });
+    // The newcomer left out, whose own view of this arrived above. No `origin`:
+    // it is absent exactly when a player spawns into the world rather than
+    // walking in from somewhere (§6.3).
+    this.sendToRoom(
+      room.id,
+      { type: 'room:playerJoined', data: { player: player.toPublic() } },
+      player.id,
+    );
 
     this.logger.info('Player joined', { player: player.username, room: room.id });
 
     // Last of everything above, and the welcome is the part that matters: a
     // hook speaks to the player through game:output, and a client that has not
     // been welcomed is still on the login screen with nowhere to print it
-    // (§8.1). By this line the newcomer is placed, indexed and in the room's
-    // group, so a hook that asks the engine about them is answered about a
-    // player who is already wholly in the world. Behind the log line too, so a
-    // hook that fails is reported after the join it belongs to.
+    // (§8.1). By this line the newcomer is placed and indexed, so a hook that
+    // asks the engine about them is answered about a player who is already
+    // wholly in the world. Behind the log line too, so a hook that fails is
+    // reported after the join it belongs to.
     this.runEnterHook(room, player.id);
   }
 
-  // The trimmed name, or undefined once the socket has been told why not. Each
+  // The trimmed name, or undefined once the player has been told why not. Each
   // detail names the rule rather than reporting a refusal, because this is the
   // one class of failure the player can fix from where they are standing.
-  private validateUsername(socket: PlayerSocket, raw: unknown): string | undefined {
-    if (typeof raw !== 'string') {
-      this.reject(socket, { reason: 'invalid-name', detail: 'A username has to be text.' });
-      return undefined;
-    }
-
+  //
+  // Nothing here asks whether the name is text: a ClientMessage exists, so it
+  // is. What a transport cannot judge is what makes a name acceptable, and that
+  // is the whole of what is left below.
+  private validateUsername(connection: IPlayerConnection, raw: string): string | undefined {
     const username = raw.trim();
 
     if (username === '') {
-      this.reject(socket, { reason: 'invalid-name', detail: 'A username cannot be blank.' });
+      this.reject(connection, { reason: 'invalid-name', detail: 'A username cannot be blank.' });
       return undefined;
     }
 
     if (username.length > MAX_USERNAME_LENGTH) {
-      this.reject(socket, {
+      this.reject(connection, {
         reason: 'invalid-name',
         detail: `A username is at most ${MAX_USERNAME_LENGTH} characters.`,
       });
@@ -280,7 +357,7 @@ export class ConnectionHandler {
     }
 
     if (CONTROL_CHARACTERS.test(username)) {
-      this.reject(socket, {
+      this.reject(connection, {
         reason: 'invalid-name',
         detail: 'A username cannot contain control characters.',
       });
@@ -294,22 +371,23 @@ export class ConnectionHandler {
   // happened, so it is told nothing: no room:playerLeft, no room:playerJoined
   // and no onLeave either — a player who never left is not one the room says
   // goodbye to.
-  private async takeOver(player: Player, socket: PlayerSocket): Promise<void> {
-    const previous = player.socket;
+  private takeOver(player: Player, connection: IPlayerConnection): void {
+    const previous = player.connection;
 
-    // Dropped from the socket index before the old socket is closed, and that
-    // order is the whole trick: the disconnect handler keys off this index, so
-    // once the entry is gone the teardown it would otherwise run finds nothing.
+    // Dropped from the connection index before the old one is closed, and that
+    // order is the whole trick: disconnected() keys off this index, so once the
+    // entry is gone the teardown it would otherwise run finds nothing.
     // Reversed, the reconnection tears down the session it came to rescue.
-    this.bySocketId.delete(previous.id);
-    previous.disconnect(true);
+    this.byConnection.delete(previous);
+    previous.close();
 
-    player.attach(socket);
-    this.bySocketId.set(socket.id, player);
+    player.attach(connection);
+    this.byConnection.set(connection, player);
 
     // The room the player never left. Unreachable as things stand — a tracked
     // player is a placed one — so it throws rather than relocating anybody: the
-    // containment above turns that into one logged line and one dropped socket.
+    // containment in received() turns that into one logged line and one closed
+    // connection.
     const room = this.roomOf(player);
     if (room === undefined) {
       throw new Error(
@@ -317,56 +395,31 @@ export class ConnectionHandler {
       );
     }
 
-    await socket.join(room.id);
-
-    socket.emit('game:welcome', {
-      room: this.stateOf(room),
-      playerId: player.id,
-      protocol: PROTOCOL_VERSION,
-      message: `Welcome back to ${this.worldName}, ${player.username}.`,
+    connection.send({
+      type: 'game:welcome',
+      data: {
+        room: this.stateOf(room),
+        playerId: player.id,
+        protocol: PROTOCOL_VERSION,
+        message: `Welcome back to ${this.worldName}, ${player.username}.`,
+      },
     });
 
     this.logger.info('Player resumed a session', { player: player.username, room: room.id });
   }
 
-  // Everything a player:command has to survive before there is a line to parse.
-  // The payload is typed at build time and the client can still send anything at
-  // all, so each of the two things that type asserts is checked here (§13.3).
-  private command(socket: PlayerSocket, data: unknown): void {
-    const player = this.bySocketId.get(socket.id);
+  // Everything a command has to survive before there is a line to parse, which
+  // is now one question: whose command is it?
+  private command(connection: IPlayerConnection, input: string): void {
+    const player = this.byConnection.get(connection);
 
-    // A command from a socket that never joined has no player to attribute it
-    // to and no session to run it against. Logged and dropped, exactly like the
-    // second join above: this client is still on the login screen, where a
+    // A command from a connection that never joined has no player to attribute
+    // it to and no session to run it against. Logged and dropped, exactly like
+    // the second join above: this client is still on the login screen, where a
     // game:output has nowhere to be printed.
     if (player === undefined) {
-      this.logger.warn('Ignoring a command from a socket that never joined', {
-        socket: socket.id,
-      });
-      return;
-    }
-
-    // Two ways one payload is malformed — not an object at all, or an `input`
-    // that is not a string — and one answer for both, because there is nothing
-    // the player could do differently about either.
-    const input =
-      typeof data === 'object' && data !== null && 'input' in data ? data.input : undefined;
-
-    if (typeof input !== 'string') {
-      // Answered, where the second join is not, and the difference is the
-      // player: this one has joined, so they have a log to print into and they
-      // typed something they are waiting on. Dropped in silence it would look
-      // exactly like a command that ran and did nothing, so they would type it
-      // again and again. The line names the client rather than the input,
-      // because a malformed payload is a client bug and no word they could pick
-      // instead would fix it.
-      socket.emit('game:output', {
-        type: 'error',
-        content: 'Your client sent a command this server could not read.',
-      });
-      this.logger.warn('Ignoring a malformed command payload', {
-        socket: socket.id,
-        player: player.username,
+      this.logger.warn('Ignoring a command from a connection that never joined', {
+        connection: connection.id,
       });
       return;
     }
@@ -377,14 +430,10 @@ export class ConnectionHandler {
     this.onCommand(player.id, input);
   }
 
-  // The one teardown, and it lives on the path that cannot be designed away: a
-  // connection dying. Every other way out of the world — a quit command, the
-  // client's Exit button — closes the socket and arrives here, because teardown
-  // in two places runs onLeave twice and broadcasts the departure twice (§8.1).
-  private leave(socket: PlayerSocket): void {
-    const player = this.bySocketId.get(socket.id);
+  private leave(connection: IPlayerConnection): void {
+    const player = this.byConnection.get(connection);
 
-    // Either this socket never joined, or its player was taken over by a
+    // Either this connection never joined, or its player was taken over by a
     // reconnection — which removed this entry on purpose.
     if (player === undefined) {
       return;
@@ -400,13 +449,17 @@ export class ConnectionHandler {
       this.runLeaveHook(room, player.id);
 
       room.removePlayer(player.id);
-      // io.to and not socket.to: by now the socket has left its rooms, so the
-      // sender-excluding form has nothing left to exclude. No `destination` —
-      // absent exactly when a player disconnects rather than walking out (§6.3).
-      this.io.to(room.id).emit('room:playerLeft', { player: player.toPublic() });
+      // Nobody left out: the line above took the leaver out of the occupant
+      // list, so the fan-out already reaches exactly the people staying. No
+      // `destination` — absent exactly when a player disconnects rather than
+      // walking out (§6.3).
+      this.sendToRoom(room.id, {
+        type: 'room:playerLeft',
+        data: { player: player.toPublic() },
+      });
     }
 
-    this.bySocketId.delete(socket.id);
+    this.byConnection.delete(connection);
     this.byPlayerId.delete(player.id);
     this.byFoldedName.delete(player.username.toLowerCase());
 
@@ -445,13 +498,13 @@ export class ConnectionHandler {
     return occupants;
   }
 
-  private reject(socket: PlayerSocket, rejection: JoinRejection): void {
+  private reject(connection: IPlayerConnection, rejection: JoinRejection): void {
     // Answered, never dropped: the client is on the login screen with no log to
     // print into, so a join that fails in silence cannot be told from one that
-    // hung (§13.3). The socket stays open, so the player can try another name
-    // without reconnecting.
-    socket.emit('game:rejected', rejection);
-    this.logger.debug('Join rejected', { socket: socket.id, reason: rejection.reason });
+    // hung (§13.3). The connection stays open, so the player can try another
+    // name without reconnecting.
+    connection.send({ type: 'game:rejected', data: rejection });
+    this.logger.debug('Join rejected', { connection: connection.id, reason: rejection.reason });
   }
 }
 

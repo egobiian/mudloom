@@ -2,6 +2,8 @@ import { join } from 'node:path';
 
 import { GameEngine } from '@mudloom/server';
 
+import { SocketIOTransport } from '../transports/socketio/index.ts';
+
 // Anchored to the module, not the working directory: the latter changes with
 // the launch mode. This file runs as authored in every mode, so its own
 // location never moves.
@@ -35,10 +37,24 @@ function envPort(name: string, fallback: number): number {
   return Number(value);
 }
 
+// The one file in the repository that names both the engine and a protocol,
+// and that is the arrangement rather than an accident: the engine is handed the
+// transports it runs on and never learns what any of them speaks, so choosing
+// one is the entry point's job — the same way it will one day choose a store.
 const engine = new GameEngine({
   name: envText('MUD_NAME', 'Mudloom'),
-  port: envPort('PORT', 3000),
   gamePath: join(root, 'game'),
+  transports: [
+    new SocketIOTransport({
+      // Read one layer out from where it used to be, and otherwise unchanged: a
+      // port belongs to whoever opens one, and that is this transport.
+      port: envPort('PORT', 3000),
+      // This repository's client build. Resolved from `root` above, because
+      // where this monorepo puts its client is something this file knows and
+      // the engine has no business knowing.
+      clientPath: join(root, 'packages', 'client', 'dist'),
+    }),
+  ],
 });
 
 // How long the teardown gets before the process leaves anyway: enough for open

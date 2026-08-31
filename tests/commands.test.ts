@@ -25,11 +25,17 @@ import type { ParseResult } from '../packages/server/src/commands/CommandParser.
 import { CommandRegistry } from '../packages/server/src/commands/CommandRegistry.ts';
 import { GameEngine } from '../packages/server/src/engine/GameEngine.ts';
 import type { ILogger } from '../packages/server/src/logging/logger.ts';
+// The transport this suite's "say over the wire" block opens sockets
+// through. Imported by its real .ts extension, the same reasoning as every
+// relative import above: this file runs as authored, and tests/tsconfig.json
+// allows the extension.
+import { SocketIOTransport } from '../transports/socketio/index.ts';
 
 // Read-only: this file imports the world's own `look` the same way it would
-// import any other module, to test the one piece of world content the task
-// calls out by name. It is never written to — every load-failure case below
-// builds its own throwaway world in a temp directory instead.
+// import any other module, because that command is the one piece of shipped
+// world content this suite asserts on by name. It is never written to — every
+// load-failure case below builds its own throwaway world in a temp directory
+// instead.
 import look from '../game/commands/look.ts';
 
 // ── Test doubles ──────────────────────────────────────
@@ -563,6 +569,20 @@ describe('look', () => {
 
 // ── say, over the wire: the one criterion that earns a real engine ────
 
+// getPort() answers `number | undefined`, since the one way to be absent is
+// that nothing is listening. A suite that is about to connect a client has
+// nothing to do with that case but fail loudly at it: thrown here rather than
+// asserted with a non-null assertion, so a transport that never bound a port
+// fails at the line that proves it instead of three assertions later with a
+// confusing message about a connection that never opened.
+function requireBoundPort(transport: SocketIOTransport): number {
+  const boundPort = transport.getPort();
+  if (boundPort === undefined) {
+    throw new Error('Transport has no bound port; did start() run?');
+  }
+  return boundPort;
+}
+
 // Not a fake IEngineAPI here on purpose: "two clients see the same say" is a
 // claim about broadcast reaching two sockets, which only a real engine and
 // real connections can prove. tests/multiplayer.test.ts already owns the
@@ -583,18 +603,22 @@ describe('say over the wire', () => {
 
   let engine: GameEngine;
   let port: number;
+  // Held so start() can be asked which port it actually bound: a port
+  // belongs to the transport that opened it, not to the engine handed one.
+  let transport: SocketIOTransport;
   const sockets: Socket[] = [];
 
   beforeAll(async () => {
+    transport = new SocketIOTransport({ port: 0 });
     engine = new GameEngine({
       name: 'Commands Test World',
-      port: 0,
       gamePath,
       logger: silentLogger,
+      transports: [transport],
     });
     await engine.loadWorld();
     await engine.start();
-    port = engine.getPort();
+    port = requireBoundPort(transport);
   });
 
   afterAll(async () => {

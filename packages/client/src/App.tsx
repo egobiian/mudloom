@@ -37,6 +37,12 @@ export default function App() {
   // not state: it is read inside socket handlers to decide what to emit, and it
   // never decides what renders.
   const sessionRef = useRef<{ username: string; playerId: string } | undefined>(undefined);
+  // Set by game:ended and read by the disconnect that follows it, since the
+  // server closes the socket right after sending that event. socket.io still
+  // only hands the disconnect handler its own reason string, and this is what
+  // stands in its place — true for an announced ending, false for anything
+  // else a transport can do to the connection.
+  const endedRef = useRef(false);
   // The name behind whichever join is in flight, so the welcome can be paired
   // with it. Set immediately before every emit, manual or automatic.
   const pendingNameRef = useRef<string | undefined>(undefined);
@@ -123,22 +129,13 @@ export default function App() {
       });
     };
 
-    // Two very different endings arrive on one event, and telling them apart is
-    // the whole of it. 'io server disconnect' is the server having closed the
-    // socket on purpose — which is what `quit` and the Disconnect button do —
-    // and socket.io deliberately does not reconnect from it. Everything else is
-    // the network, and socket.io comes back on its own; bouncing the player to
-    // the login screen for a lost signal would throw away the session that
-    // handleConnect above exists to reclaim.
-    //
-    // 'io client disconnect' is deliberately not treated as an ending either:
-    // nothing in this app closes its own socket except useSocket tearing down
-    // on unmount, and under StrictMode that happens on a mount React then
-    // replays.
-    const handleDisconnect = (reason: string): void => {
-      if (reason !== 'io server disconnect') {
-        return;
-      }
+    // The server sends this and only then closes the socket, in that order and
+    // guaranteed to arrive in that order — so by the time the close reaches
+    // handleDisconnect below, this has already had the chance to say the
+    // ending was announced rather than leaving it to guess from the close
+    // itself.
+    const handleEnded = (): void => {
+      endedRef.current = true;
 
       // The session is over, so everything that described it goes. sessionRef
       // above all: left behind, the reconnection below would quietly sign the
@@ -153,10 +150,31 @@ export default function App() {
       setEntries([]);
       setVisited(new Map());
       setRejection(undefined);
+    };
 
-      // Reopened by hand, because socket.io will not: a server-ordered close is
-      // taken as final. Without this the login screen would come back with its
-      // button disabled and nothing to wait for.
+    // This fires for a dropped network exactly as it does for the close that
+    // follows game:ended, and acting on every one of them would be wrong:
+    // socket.io comes back from a dropped network on its own, and calling
+    // connect() into that would fight its own reconnection rather than help
+    // it — handleConnect above is what reclaims the character once socket.io
+    // settles it. useSocket tearing down its own socket on unmount fires this
+    // too, including the extra time Strict Mode replays it, and the same
+    // reasoning leaves that alone as well.
+    //
+    // endedRef is what tells a server-ordered close apart from the rest,
+    // because the reason string socket.io hands this handler is one
+    // library's word for that close and a second transport never produces
+    // it — the server says the ending outright instead, and game:ended is
+    // read before this fires.
+    const handleDisconnect = (): void => {
+      if (!endedRef.current) {
+        return;
+      }
+      endedRef.current = false;
+
+      // Reopened by hand, because socket.io will not: a server-ordered close
+      // is taken as final. Without this the login screen would come back
+      // with its button disabled and nothing to wait for.
       socket.connect();
     };
 
@@ -201,6 +219,7 @@ export default function App() {
 
     socket.on('connect', handleConnect);
     socket.on('disconnect', handleDisconnect);
+    socket.on('game:ended', handleEnded);
     socket.on('game:welcome', handleWelcome);
     socket.on('game:rejected', handleRejected);
     socket.on('game:output', handleOutput);
@@ -212,6 +231,7 @@ export default function App() {
     return () => {
       socket.off('connect', handleConnect);
       socket.off('disconnect', handleDisconnect);
+      socket.off('game:ended', handleEnded);
       socket.off('game:welcome', handleWelcome);
       socket.off('game:rejected', handleRejected);
       socket.off('game:output', handleOutput);
