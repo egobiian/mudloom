@@ -365,6 +365,69 @@ input:focus-visible {
   color: oklch(0.88 0.07 200);
 }
 
+/* ── Room panel: characters and dangers ─────────────── */
+
+.room-panel-section {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+/* One accent per section, the same pairing the sidebar uses for its own NPC
+   and enemy panels, so the two views of the same room agree on what colour
+   means threat. */
+.room-panel-characters .section-label {
+  color: var(--npc);
+}
+
+.room-panel-dangers .section-label {
+  color: var(--enemy);
+}
+
+.room-panel-character-row {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  padding: 9px 0 0;
+  border-top: 1px solid var(--border-row);
+}
+
+.room-panel-character-image {
+  flex: 0 0 40px;
+  width: 40px;
+  height: 40px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  object-fit: cover;
+}
+
+.room-panel-character-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.room-panel-character-name {
+  align-self: flex-start;
+  font-family: var(--font-sans);
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.room-panel-character-name:hover {
+  color: var(--text-strong);
+}
+
+.room-panel-character-description {
+  margin: 0;
+  font-family: var(--font-sans);
+  font-size: 13px;
+  color: var(--text-body);
+  text-wrap: pretty;
+}
+
 /* ── Minimap ────────────────────────────────────────── */
 
 .minimap-grid {
