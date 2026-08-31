@@ -4,10 +4,11 @@
        glance, on purpose: the shape has to say "shopkeeper" before anyone
        reads a name, and enemy.svg is drawn to say the opposite.
 
-       The colours are the palette's --npc and the panel background, written
-       out instead of referenced: an <img> loads this as its own document,
-       where the page's custom properties do not reach. They are a copy, and
-       a copy can drift — if global.css moves --npc, this moves with it. -->
+       The colours are the palette's npc token and the panel background,
+       written out instead of referenced: an img element loads this as its
+       own document, where the page's custom properties do not reach. They
+       are a copy, and a copy can drift: if global.css moves that token,
+       this moves with it. -->
   <rect width="64" height="64" rx="10" fill="oklch(0.22 0.013 265)" />
   <circle cx="32" cy="24" r="11" fill="oklch(0.76 0.07 115)" />
   <path

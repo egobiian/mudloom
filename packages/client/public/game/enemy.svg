@@ -4,10 +4,11 @@
        round, so the two are told apart before anyone reads a name — a
        shopkeeper and a thing that attacks you cannot look alike.
 
-       The colours are the palette's --enemy and the panel background, written
-       out instead of referenced: an <img> loads this as its own document,
-       where the page's custom properties do not reach. They are a copy, and
-       a copy can drift — if global.css moves --enemy, this moves with it. -->
+       The colours are the palette's enemy token and the panel background,
+       written out instead of referenced: an img element loads this as its
+       own document, where the page's custom properties do not reach. They
+       are a copy, and a copy can drift: if global.css moves that token,
+       this moves with it. -->
   <rect width="64" height="64" rx="10" fill="oklch(0.22 0.013 265)" />
   <polygon points="26,15 29,5 31,16" fill="oklch(0.7 0.1 25)" />
   <polygon points="33,16 35,5 38,15" fill="oklch(0.7 0.1 25)" />
