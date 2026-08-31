@@ -1,11 +1,18 @@
-import type { IEngineAPI, IRoomDef, IRoomState } from '@mudloom/shared';
+import type { IEngineAPI, INPCPublic, IRoomDef, IRoomState } from '@mudloom/shared';
 
 import type { ILogger } from '../logging/logger.js';
+// A value import and not a type-only one, alone among the entity imports here:
+// addCharacter classifies with `instanceof`, which needs the class itself at
+// runtime rather than only its shape at compile time.
+import { Enemy } from './Enemy.js';
 import type { EntityHook } from './entity-hooks.js';
 import { runHook } from './entity-hooks.js';
+import type { NPC } from './NPC.js';
 
-// A room as the engine holds it: what the creator authored, plus the one thing
-// about a room that changes while the game runs — who is standing in it.
+// A room as the engine holds it: what the creator authored, plus who is
+// standing in it — the players, which is the one thing about a room that
+// changes while the game runs, and the characters, which their own definitions
+// placed here and nothing moves.
 //
 // Internal to the server, and not exported from the package: the client only
 // ever sees the IRoomState that toState() builds.
@@ -26,6 +33,17 @@ export class Room {
   // Occupancy is a question of identity, so adding the same player twice is a
   // no-op by construction. Ids, not players: there is no Player class yet.
   private readonly players = new Set<string>();
+  // Who else stands here, and stored differently from the players above on
+  // purpose. A character's placement is declared by its own definition and the
+  // definition is the source of truth (§9.1), so these fill as the world loads
+  // and nothing ever takes from them again: none of what makes `players` a Set
+  // applies — nobody leaves mid-run, and no reconnect offers the same character
+  // a second time. A list fixed for the run is an array.
+  //
+  // Two lists rather than one, split where the character arrives instead of on
+  // the way out: see addCharacter.
+  private readonly npcs: NPC[] = [];
+  private readonly enemies: Enemy[] = [];
   // The two hooks the definition declared, and the only part of a room that is
   // code rather than data. Private, unlike every field above: the room is what
   // holds them, so the room is what decides they are never called bare, and a
@@ -92,6 +110,44 @@ export class Room {
 
   hasPlayer(playerId: string): boolean {
     return this.players.has(playerId);
+  }
+
+  // One door for both kinds, and the classification is the whole reason there
+  // is only one. An addNPC beside an addEnemy would each accept an enemy —
+  // Enemy extends NPC, so to the compiler an enemy is an NPC — and filing one
+  // through the wrong door would typecheck, with the cost landing on a player:
+  // a monster listed calmly among the shopkeepers, drawn by the client as one.
+  // `instanceof Enemy` asks the object what it is instead of trusting the
+  // method it came through, which puts that mistake out of reach rather than
+  // merely discouraging it.
+  addCharacter(character: NPC): void {
+    if (character instanceof Enemy) {
+      this.enemies.push(character);
+      return;
+    }
+
+    this.npcs.push(character);
+  }
+
+  // A fresh array each call, exactly as getPlayers() hands one back and for the
+  // same reason: the room's own lists never leave the room. The two categories
+  // come back apart and correctly typed, because a caller after one of them
+  // never wants the other mixed in.
+  getNPCs(): readonly NPC[] {
+    return [...this.npcs];
+  }
+
+  getEnemies(): readonly Enemy[] {
+    return [...this.enemies];
+  }
+
+  // Both kinds together, for the caller holding a name rather than a category.
+  // Somebody who types a name has not said which list they meant, and reaching
+  // a goblin has to cost exactly what reaching a merchant costs — so name
+  // matching walks one list, and the split above stays what it is for, which is
+  // how the two are drawn.
+  getCharacters(): readonly NPC[] {
+    return [...this.npcs, ...this.enemies];
   }
 
   // The only way onEnter is ever run. GameEngine.movePlayer and
@@ -180,23 +236,46 @@ export class Room {
   }
 
   // Built as a fresh literal rather than spread from `this`, so what the room
-  // keeps to itself stays kept: `start` is the loader's business and the
-  // occupant set is not a wire shape.
+  // keeps to itself stays kept: `start` is the loader's business, and neither
+  // the occupant set nor the character lists are wire shapes — those hold
+  // server classes, with dialogue, hooks and health behind them.
   toState(): IRoomState {
+    // Projected before the literal, because the plain-NPC list needs a step the
+    // enemy list does not. These are typed NPC, and NPC.toPublic() is declared
+    // as the pair INPCPublic | IEnemyPublic — it has to be, since IEnemyPublic
+    // is a sibling of INPCPublic and not an extension of it, so Enemy's
+    // override can only narrow against a declaration wide enough to contain it
+    // (§6.1). This list holds no enemies by construction: addCharacter sent
+    // every one of them to the other one. That invariant lives in a branch the
+    // type system cannot follow, so it is narrowed on `kind`, which is the
+    // field's entire job. A cast would silence the same line while claiming
+    // nothing, and would put anything that slipped through on the wire under
+    // the wrong category; this leaves it out instead.
+    const npcs: INPCPublic[] = [];
+    for (const npc of this.npcs) {
+      const projected = npc.toPublic();
+      if (projected.kind === 'npc') {
+        npcs.push(projected);
+      }
+    }
+
     const state: IRoomState = {
       id: this.id,
       name: this.name,
       // The available directions, not the map: where a door leads is the
       // world's, and the client walks by naming the direction.
       exits: Object.keys(this.exits),
-      // npcs and enemies are empty because neither entity exists yet, and the
-      // contract already declares both fields. players is empty for a different
-      // reason: IPlayerPublic carries a username and a room tracks ids, so a
-      // name invented from an id would be a wrong name on someone's screen.
-      // Whoever holds the usernames is what projects them.
+      // players is empty because IPlayerPublic carries a username and a room
+      // tracks ids, so a name invented from an id would be a wrong name on
+      // someone's screen. Whoever holds the usernames is what projects them.
       players: [],
-      npcs: [],
-      enemies: [],
+      // Kept apart all the way to the wire, which is why the contract declares
+      // two lists: a client can present a shopkeeper differently from something
+      // that attacks you, and one list of the same shape would leave it
+      // guessing. Enemy's override already narrows, so this side needs none of
+      // the work above.
+      npcs,
+      enemies: this.enemies.map((enemy) => enemy.toPublic()),
     };
 
     // This literal is the last place absence can still be decided: a key set to

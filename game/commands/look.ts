@@ -1,5 +1,7 @@
 import type { ICommandDef } from '@mudloom/shared';
 
+import { provoke } from '../behaviour/provoke.ts';
+
 // The room, as this world tells it. The engine hands over data and stops there
 // — there is deliberately no describeRoom on IEngineAPI — so everything below
 // is formatting, and it is here to be rewritten until the world reads the way
@@ -45,6 +47,15 @@ const look: ICommandDef = {
     // narrative, because this is the world speaking rather than the engine
     // reporting on itself.
     engine.sendTo(playerId, { type: 'narrative', content: lines.join('\n') });
+
+    // After the room and not before it: the player reads where they are
+    // standing, then what standing there cost them.
+    //
+    // look provokes because standing still and reading a dark room end to end
+    // is, from the far side of the light, a person facing you and not moving.
+    // Whether that is worth answering belongs to whatever is doing the looking
+    // back — this command only says that it was seen.
+    provoke(playerId, engine, 'look');
   },
 };
 

@@ -6,6 +6,7 @@ import type {
   GameOutput,
   ICommandDef,
   IEngineAPI,
+  InteractResult,
   IPlayerPublic,
   IRoomState,
   MoveOptions,
@@ -24,6 +25,7 @@ import type { ILogger } from '../logging/logger.js';
 import { consoleLogger } from '../logging/logger.js';
 import { ConnectionHandler } from '../net/ConnectionHandler.js';
 import type { ITransport, ITransportHost } from '../net/transport.js';
+import { findCharacterIn } from '../world/characters.js';
 import { resolveDirection } from '../world/directions.js';
 import { WorldManager } from '../world/WorldManager.js';
 
@@ -218,7 +220,8 @@ export class GameEngine implements IEngineAPI {
   // The subdirectories are the engine's to name, not the creator's to
   // configure: the loaders walk game/ by fixed names, so the only path a world
   // declares is its own root. A missing rooms/ or commands/ throws from the
-  // loader that went looking, naming the path it looked in.
+  // loader that went looking, naming the path it looked in; a missing npcs/ or
+  // enemies/ is a world without characters, which is a world.
   async loadWorld(): Promise<void> {
     const roomsPath = join(this.gamePath, 'rooms');
     await this.world.loadRooms(roomsPath);
@@ -238,6 +241,24 @@ export class GameEngine implements IEngineAPI {
     const loader = new CommandLoader(this.commands);
     await loader.loadCommands(commandsPath);
 
+    // After the rooms because a character is attached to the room its own
+    // definition names, and that name is only answerable once every room is in:
+    // asked halfway through, a room still waiting in a file further down the
+    // directory looks exactly like one the world does not have, and a placement
+    // that is perfectly correct would be rejected on the strength of read
+    // order.
+    //
+    // After the commands for the same reason the commands come before
+    // getStartRoom(): the larger mistake goes first. A world with no commands/
+    // directory at all cannot be played, and a creator who also mistyped one
+    // room id would otherwise fix the typo only to be told the real problem
+    // afterwards.
+    const npcsPath = join(this.gamePath, 'npcs');
+    await this.world.loadNPCs(npcsPath);
+
+    const enemiesPath = join(this.gamePath, 'enemies');
+    await this.world.loadEnemies(enemiesPath);
+
     // Asked once and the answer thrown away, for the throw: from here every
     // player:join needs a start room, and a throw inside a session handler has
     // nobody to answer. A world with nowhere to begin fails here instead.
@@ -252,14 +273,20 @@ export class GameEngine implements IEngineAPI {
     // prefix on the message it is unfilterable, and formatted by the default
     // logger it would be information a replacement logger could never reach.
     //
-    // Both counts, because the argument for reporting one is the argument for
-    // the other: a world loading the rooms it expects and half the commands is
-    // a world that will misbehave once somebody types the missing verb. `from`
-    // is the root now that two directories were read — the subdirectory names
-    // are the engine's own, so the root is the only path carrying information.
+    // Every count, because the argument for reporting one is the argument for
+    // the rest: a world loading the rooms it expects and half the commands is a
+    // world that will misbehave once somebody types the missing verb. A zero is
+    // printed rather than left out, and for characters that is the whole value
+    // of the field — a renamed npcs/ directory is read as a world with no
+    // characters, exactly as an empty one is, and `npcs=0` beside the rooms is
+    // where a creator sees it. `from` is the root now that four directories
+    // were read — the subdirectory names are the engine's own, so the root is
+    // the only path carrying information.
     this.logger.info('World loaded', {
       world: this.name,
       rooms: this.world.getRoomCount(),
+      npcs: this.world.getNPCCount(),
+      enemies: this.world.getEnemyCount(),
       commands: loader.getCommandCount(),
       from: this.gamePath,
     });
@@ -837,6 +864,81 @@ export class GameEngine implements IEngineAPI {
       target: room === undefined || exit === undefined ? undefined : room.exits[exit],
       limit: MAX_CONSECUTIVE_WORLD_MOVES,
     });
+  }
+
+  // The whole interaction, so that a command only asks for one and reacts to
+  // what came back — the same division movePlayer draws, and for the same
+  // reason: resolving who somebody meant and running the code a creator wrote
+  // in answer are both engine work, and a command doing either itself is a
+  // command that reaches a goblin by different rules than it reaches a
+  // merchant.
+  //
+  // Synchronous by contract, as movePlayer is, and it can be for a stronger
+  // reason: nothing here changes any state at all. The one call that may
+  // answer with a promise is the creator's own onInteract, and it is contained
+  // behind NPC.interact rather than awaited.
+  //
+  // No deferral above the guards, and its absence is the contract's own:
+  // InteractResult declares no `scheduled` because there is nothing here for a
+  // second call to nest inside. A move is mid-flight while a hook runs — the
+  // player belongs to one room and is on their way to another — whereas an
+  // interaction moves nobody and edits no list, so one asked for from inside a
+  // hook settles before it returns, and the hook depth runHook keeps is a
+  // count precisely so a nested hook is ordinary rather than a case.
+  interactWith(playerId: string, target: string): InteractResult {
+    // The guard performMove opens with, and the same answer for the same two
+    // cases: a player who disconnected between typing a name and this running,
+    // and an interaction attempted on an engine that is not started, are both
+    // somebody to speak to who is not there and nobody to answer. One read
+    // covers both — before start() there is no connection index to ask.
+    const player = this.connections?.getPlayer(playerId);
+    if (player === undefined) {
+      return { status: 'no-player' };
+    }
+
+    const roomId = player.currentRoomId;
+    const room = roomId === undefined ? undefined : this.world.getRoom(roomId);
+    if (room === undefined) {
+      // Connected and standing nowhere the world declares — never placed, or
+      // placed in a room whose file has since been renamed. Logged here rather
+      // than answered on the player's screen, because the room id is what the
+      // creator needs and none of what the player can act on.
+      this.logger.error('Cannot interact for a player who is not in a room this world declares', {
+        player: player.username,
+        room: roomId,
+      });
+      return { status: 'broken-world' };
+    }
+
+    const character = findCharacterIn(room, target);
+    if (character === undefined) {
+      // Who is actually standing there, which is the whole reason this is a
+      // union and not a nullable character: it lets a command answer a name
+      // that missed with the names that would not have, exactly as no-exit
+      // answers with the room's real exits. Names and not ids, because a name
+      // is the currency the player paid in.
+      //
+      // The second walk of the room costs nothing worth avoiding: it happens
+      // only on the path where nobody was found, and never beside a match.
+      return {
+        status: 'not-found',
+        present: room.getCharacters().map((someone) => someone.name),
+      };
+    }
+
+    // The character speaking, and the last thing that happens here. How it
+    // answers is its own business — the hook a creator wrote, the greeting
+    // they gave it, or the engine's own line for somebody with nothing to say
+    // — and by the time this returns it has already been said. So nothing
+    // below sends anything: the result exists for a command to react to
+    // whether the interaction happened, not to say again what was said.
+    character.interact(playerId, this, this.logger);
+
+    // The public projection and not the character, which is the same boundary
+    // toState() keeps: dialogue, the hook, the spawn room and an enemy's
+    // health stay on this side of it, and `kind` is what tells a command which
+    // of the two it reached.
+    return { status: 'interacted', character: character.toPublic() };
   }
 
   // The registry's own frozen list, rebuilt on registration rather than per

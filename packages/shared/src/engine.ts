@@ -1,5 +1,5 @@
 import type { ICommandDef } from './commands.js';
-import type { IPlayerPublic, IRoomState } from './entities.js';
+import type { IEnemyPublic, INPCPublic, IPlayerPublic, IRoomState } from './entities.js';
 import type { ChatMessage, GameOutput } from './events.js';
 
 // What became of an attempted move. Three failures, not one boolean or a
@@ -36,6 +36,28 @@ export interface MoveOptions {
   announce?: boolean;
 }
 
+// What became of an attempted interaction. Two failures, not one boolean or
+// a nullable character, because each needs a different answer: not-found
+// carries present, the names of who is actually standing there, so a
+// command can tell the player who they could have addressed instead of
+// only that the name failed — exactly as no-exit carries the room's real
+// exits. Names, not ids, because a player typed what they saw written in
+// the room, and what comes back has to answer in that same currency.
+// no-player means they disconnected before the command ran; broken-world
+// means the world contradicts itself.
+//
+// interacted is a fourth answer, and a different kind: not a failure but a
+// success, carrying the character reached and nothing more. By the time
+// this returns, the character has already been spoken to — how it answers
+// is that character's business, not the engine's — so the result exists
+// for a command to react to whether the interaction happened, not to
+// re-say what was said.
+export type InteractResult =
+  | { status: 'interacted'; character: INPCPublic | IEnemyPublic }
+  | { status: 'not-found'; present: string[] }
+  | { status: 'no-player' }
+  | { status: 'broken-world' };
+
 // IEngineAPI is a surface of capabilities, not one method per shipped
 // command. It grows a method at a time, as the engine gains more to offer
 // the world — never ahead of the first world-authored command with a
@@ -66,6 +88,13 @@ export interface IEngineAPI {
   // of this would have to touch that bookkeeping itself, and keeping it
   // out of world-authored code is what this interface is for.
   movePlayer(playerId: string, direction: string, options?: MoveOptions): MoveResult;
+
+  // The whole interaction: resolving target against who is actually in the
+  // player's room, then running the world's own hook for what that
+  // character does in answer. Resolving the name is matchByName's job, not
+  // a findCharacterIn added here — a command never has to walk the room
+  // itself to reach it.
+  interactWith(playerId: string, target: string): InteractResult;
 
   // readonly so a command handed this API cannot register or remove
   // commands through it. The engine's own help reads the registry directly;

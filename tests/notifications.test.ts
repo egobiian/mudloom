@@ -81,6 +81,7 @@ function captureHookOutput(
     getRoom: () => undefined,
     broadcastChat: () => {},
     movePlayer: () => ({ status: 'no-player' }),
+    interactWith: () => ({ status: 'no-player' }),
     getCommands: () => [],
   };
 

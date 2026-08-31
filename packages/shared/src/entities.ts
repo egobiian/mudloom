@@ -37,7 +37,7 @@ export interface IRoomDef extends IEntityBase {
   // weather — counts them all off this one number, which is why the engine
   // ships a pulse and no second clock.
   //
-  // The engine comes last, as in onEnter(playerId, engine) and the planned
+  // The engine comes last, as in onEnter(playerId, engine) and
   // onInteract(playerId, engine): the subject of the invocation first, the
   // engine behind it. Here the subject is the pulse number.
   onPulse?: (pulse: number, engine: IEngineAPI) => void;

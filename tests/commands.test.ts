@@ -91,6 +91,11 @@ function createFakeEngine(overrides: Partial<IEngineAPI> = {}): FakeEngine {
     // asked about is a player it does not have. A test that needs a move to
     // succeed overrides it.
     movePlayer: () => ({ status: 'no-player' }),
+    // Answered the way movePlayer above is, and for the same reason: the
+    // suites here are about the parser, the registry and the loader, so a
+    // collaborator only has to be a legal one. A test that cares what an
+    // interaction did passes its own through `overrides`.
+    interactWith: () => ({ status: 'no-player' }),
     getCommands: () => [],
     ...overrides,
   };
