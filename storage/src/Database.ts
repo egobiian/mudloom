@@ -1,6 +1,7 @@
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import type { StatementSync } from 'node:sqlite';
 
 import type { ILogger } from '@mudloom/server';
 
@@ -39,6 +40,14 @@ export class Database {
   // engine closes its stores when it stops and opens them again when it starts,
   // so the handle outlives neither.
   private handle: DatabaseSync | undefined = undefined;
+  // Every statement prepared against the handle above, by its own SQL. A
+  // prepared statement belongs to the connection it was prepared on, so this map
+  // is emptied by close() and refilled by the first call after the next open():
+  // a store holding one across a restart would be holding a statement whose
+  // connection is gone. Keyed by the text because the text is what identifies a
+  // statement — a store asks for the same constant every time and is handed back
+  // the same object, which is what "prepared once and reused" means here.
+  private readonly statements = new Map<string, StatementSync>();
 
   constructor(options: DatabaseOptions) {
     this.dbPath = options.dbPath;
@@ -109,10 +118,42 @@ export class Database {
       return;
     }
 
+    // Before the handle goes, so nothing can hand a store a statement whose
+    // connection has already been released.
+    this.statements.clear();
+
     this.handle.close();
     this.handle = undefined;
 
     this.logger.debug('Database closed', { path: this.dbPath });
+  }
+
+  // The statement for this SQL, prepared the first time it is asked for and
+  // handed back on every call after that. Statements are cached rather than held
+  // as fields on the stores for one reason: a store built once outlives several
+  // connections — the engine closes its stores when it stops and opens them
+  // again when it starts — so a field assigned at construction would be stale
+  // from the first restart, and one assigned lazily would need each store to
+  // notice the reopen for itself.
+  //
+  // Throws on a closed database rather than opening one, because an implicit
+  // open here would be this class deciding that a write arriving after shutdown
+  // is worth reviving a connection for. The engine's own queue is what refuses
+  // those, and it reports the operation and its arguments when it does.
+  prepare(sql: string): StatementSync {
+    const handle = this.handle;
+    if (handle === undefined) {
+      throw new Error(`The database at ${this.dbPath} is closed, so nothing can be prepared on it.`);
+    }
+
+    const cached = this.statements.get(sql);
+    if (cached !== undefined) {
+      return cached;
+    }
+
+    const statement = handle.prepare(sql);
+    this.statements.set(sql, statement);
+    return statement;
   }
 
   // Runs the entries this database has not run, inside one transaction, and

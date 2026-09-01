@@ -1,9 +1,10 @@
 import type { IItemStore, INewItem, IStoredItem, ItemHolder } from '@mudloom/server';
 
-// The engine's IItemStore over SQLite, on exactly the terms PlayerStore.ts sets
-// out: four methods that will each be one prepared statement with every value
+// The engine's IItemStore over SQLite, on the terms PlayerStore.ts already
+// meets: four methods that will each be one prepared statement with every value
 // bound, and none of them can be yet, because the schema declares no table for
-// an item instance to live in.
+// an item instance to live in. The migration that brings one is what turns the
+// bodies below into the four statements, and the connection arrives with them.
 //
 // The pair kept for each instance is a prototype id and a holder, and neither
 // will be a foreign key when the table arrives: a prototype is a file in game/,
@@ -33,9 +34,12 @@ export class ItemStore implements IItemStore {
   }
 }
 
-// The same refusal PlayerStore.ts makes, for the same reason: a write that
-// returned quietly would leave the caller believing something is stored, and
-// nothing calls these until there is a schema for them to write into.
+// A write with no table to write to. It throws rather than returning quietly,
+// because quiet is the one answer that would be a lie: the caller would carry on
+// believing the change is stored, and would find out at the next start, when
+// storage wins. Nothing calls these — the engine makes no items yet — so this is
+// what the seam does until the migration that gives them a table, not a gap left
+// in a working store.
 function refuse(operation: string): never {
   throw new Error(
     `${operation} has nowhere to write: the schema declares no table yet, ` +

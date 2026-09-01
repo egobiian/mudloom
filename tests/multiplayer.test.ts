@@ -380,7 +380,7 @@ describe('multiplayer', () => {
       }
     });
 
-    it('frees the name once its holder disconnects, and the new session gets a different playerId', async () => {
+    it('frees the name once its holder disconnects, and the next session resumes that same player', async () => {
       const witness = await openClient();
       await joinAndExpectWelcome(witness, { username: 'Witness', protocol: PROTOCOL_VERSION });
 
@@ -407,7 +407,17 @@ describe('multiplayer', () => {
         protocol: PROTOCOL_VERSION,
       });
 
-      expect(secondWelcome.playerId).not.toBe(firstWelcome.playerId);
+      // Welcomed rather than refused, which is the half of this the name
+      // index answers: the disconnect released the name, so the second join
+      // is not told the player is already playing.
+      //
+      // And the same id, which is the half the store answers. It is the
+      // assertion this case used to make in reverse, and the reversal is the
+      // change rather than a weakening of it: a player id was minted per
+      // connection and is now read off the row the username claimed, so
+      // typing that name again is the same person coming back rather than a
+      // stranger who happens to be called the same thing.
+      expect(secondWelcome.playerId).toBe(firstWelcome.playerId);
     });
   });
 

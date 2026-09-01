@@ -1,4 +1,5 @@
 import { join } from 'node:path';
+import { setImmediate } from 'node:timers';
 
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
@@ -139,14 +140,26 @@ describe('a whole session on a MemoryTransport, with no socket anywhere in it', 
   // ClientMessage carries no protocol field at all, and net/transport.ts
   // says why: that check exists for a client bundle a browser cached past a
   // deploy, and a transport with no cache to go stale has nothing to check.
-  function joinAndWelcome(client: IMemoryClient, username: string): WelcomePayload {
+  //
+  // The one thing on this transport that does not answer inside send(): a
+  // join asks the store who this name belongs to, so the welcome lands on a
+  // later turn. Yielding to a macrotask is what waits for it without waiting
+  // on a duration — every promise the join awaits is resolved before it is
+  // handed back, the store under these engines being synchronous, so the
+  // whole chain has run by the time a setImmediate callback does. Every
+  // other assertion in this file still reads a list, because a command is
+  // still answered inside the call that sent it.
+  async function joinAndWelcome(client: IMemoryClient, username: string): Promise<WelcomePayload> {
     client.send({ type: 'player:join', username });
+    await new Promise<void>((settle) => {
+      setImmediate(settle);
+    });
     return welcomeDataOf(client.received[client.received.length - 1]);
   }
 
-  it('joining answers with game:welcome alone, and the start room it carries has no start flag on it', () => {
+  it('joining answers with game:welcome alone, and the start room it carries has no start flag on it', async () => {
     const amara = connect();
-    const welcome = joinAndWelcome(amara, 'Amara');
+    const welcome = await joinAndWelcome(amara, 'Amara');
 
     expect(amara.received).toHaveLength(1);
     expect(welcome.room.id).toBe('town-square');
@@ -168,9 +181,9 @@ describe('a whole session on a MemoryTransport, with no socket anywhere in it', 
     expect(Object.keys(self).sort()).toEqual(['id', 'username']);
   });
 
-  it('a command is answered with exactly one game:output naming the room', () => {
+  it('a command is answered with exactly one game:output naming the room', async () => {
     const boris = connect();
-    joinAndWelcome(boris, 'Boris');
+    await joinAndWelcome(boris, 'Boris');
 
     boris.send({ type: 'player:command', input: 'look' });
 
@@ -180,9 +193,9 @@ describe('a whole session on a MemoryTransport, with no socket anywhere in it', 
     expect(output.content).toContain('Town Square');
   });
 
-  it('a move delivers the mover their new room, then its name — in that order', () => {
+  it('a move delivers the mover their new room, then its name — in that order', async () => {
     const cara = connect();
-    joinAndWelcome(cara, 'Cara');
+    await joinAndWelcome(cara, 'Cara');
 
     cara.send({ type: 'player:command', input: 'north' });
 
@@ -192,11 +205,11 @@ describe('a whole session on a MemoryTransport, with no socket anywhere in it', 
     expect(outputDataOf(cara.received[2])).toEqual({ type: 'narrative', content: 'Tavern' });
   });
 
-  it('two players standing in the same room each hear the other say something, on their own connection', () => {
+  it('two players standing in the same room each hear the other say something, on their own connection', async () => {
     const dara = connect();
-    joinAndWelcome(dara, 'Dara');
+    await joinAndWelcome(dara, 'Dara');
     const elan = connect();
-    joinAndWelcome(elan, 'Elan');
+    await joinAndWelcome(elan, 'Elan');
 
     elan.send({ type: 'player:command', input: 'say hello, everyone' });
 
@@ -213,11 +226,11 @@ describe('a whole session on a MemoryTransport, with no socket anywhere in it', 
     expect(heardByElan).toEqual(heardByDara);
   });
 
-  it('a disconnecting player is told nothing on the way out, but the room they leave is told they left', () => {
+  it('a disconnecting player is told nothing on the way out, but the room they leave is told they left', async () => {
     const fara = connect();
-    joinAndWelcome(fara, 'Fara');
+    await joinAndWelcome(fara, 'Fara');
     const gus = connect();
-    joinAndWelcome(gus, 'Gus');
+    await joinAndWelcome(gus, 'Gus');
 
     gus.close();
 
@@ -229,11 +242,11 @@ describe('a whole session on a MemoryTransport, with no socket anywhere in it', 
     expect(gus.received).toHaveLength(1);
   });
 
-  it('quitting delivers the goodbye and then game:ended, in that order, before the connection is gone', () => {
+  it('quitting delivers the goodbye and then game:ended, in that order, before the connection is gone', async () => {
     const witness = connect();
-    joinAndWelcome(witness, 'Witness');
+    await joinAndWelcome(witness, 'Witness');
     const hana = connect();
-    joinAndWelcome(hana, 'Hana');
+    await joinAndWelcome(hana, 'Hana');
 
     hana.send({ type: 'player:command', input: 'quit' });
 
@@ -261,9 +274,9 @@ describe('a whole session on a MemoryTransport, with no socket anywhere in it', 
     expect(departure.player.username).toBe('Hana');
   });
 
-  it("a room's own hooks never reach the client, even for a room that declares two of them", () => {
+  it("a room's own hooks never reach the client, even for a room that declares two of them", async () => {
     const ivy = connect();
-    joinAndWelcome(ivy, 'Ivy');
+    await joinAndWelcome(ivy, 'Ivy');
 
     ivy.send({ type: 'player:command', input: 'east' });
     ivy.send({ type: 'player:command', input: 'northeast' });

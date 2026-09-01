@@ -277,10 +277,15 @@ export class GameEngine implements IEngineAPI {
     const enemiesPath = join(this.gamePath, 'enemies');
     await this.world.loadEnemies(enemiesPath);
 
-    // Asked once and the answer thrown away, for the throw: from here every
+    // Asked once and the answer kept, for the throw: from here every
     // player:join needs a start room, and a throw inside a session handler has
     // nobody to answer. A world with nowhere to begin fails here instead.
-    this.world.getStartRoom();
+    const startRoom = this.world.getStartRoom();
+
+    // Last, because it is the one step that reads the world rather than
+    // building it: every stored player is checked against the rooms that were
+    // just loaded.
+    await this.reconcilePlayers(startRoom.id);
 
     // Set only once nothing above threw: a world that failed to load is not one
     // a player can be let into, and this is what /healthz answers with.
@@ -310,6 +315,49 @@ export class GameEngine implements IEngineAPI {
     });
   }
 
+  // Every stored player's room, against the world that was just read. Half of
+  // every reference in this schema lives outside the database — a room is a file
+  // in game/, and files are edited between runs — so a stored room id is checked
+  // rather than trusted, and a player whose room the world no longer declares is
+  // put back at the start.
+  //
+  // Awaited, unlike the write a move makes: load is asynchronous already, and
+  // there is no synchronous method here to protect. It runs before anything is
+  // started, so nobody is connected for this to be about — what it repairs is
+  // the row a join will read later.
+  //
+  // This is not broken-world. A creator who renamed a room file has edited their
+  // world, which is what a world is for; broken-world is a world that
+  // contradicts itself, an exit naming a room nobody wrote. The difference is
+  // the difference between a log line and a mistake, and this is the log line.
+  private async reconcilePlayers(startRoomId: string): Promise<void> {
+    const stored = await this.stores.players.listAll();
+
+    let returned = 0;
+    for (const player of stored) {
+      if (this.world.getRoom(player.roomId) !== undefined) {
+        continue;
+      }
+
+      // One at a time and awaited, so a store that fails halfway stops the load
+      // rather than leaving some rows repaired and the rest silently not.
+      await this.stores.players.setRoom(player.id, startRoomId);
+      returned += 1;
+    }
+
+    // Only when something was actually moved. A load that finds every room
+    // still standing has nothing to report, and a zero printed at every boot is
+    // a line people learn to skip past — which is the line they will skip on
+    // the boot where it is not zero.
+    if (returned > 0) {
+      this.logger.info('Returned players to the start room: their own is no longer in the world', {
+        world: this.name,
+        players: returned,
+        start: startRoomId,
+      });
+    }
+  }
+
   // Resolves once every transport is accepting connections, which each one's
   // own start() guarantees: whoever holds the resolved promise may connect on
   // any of them. An engine handed none resolves having opened nothing, and beats
@@ -324,6 +372,12 @@ export class GameEngine implements IEngineAPI {
       );
     }
 
+    // Built before the session index rather than after it, and emptied by the
+    // same stop(): a disconnect hands this a write, so it has to exist before
+    // anything can connect and then drop.
+    const writes = new WriteQueue(this.logger);
+    this.writes = writes;
+
     // Built before anything is started, so the first client to arrive finds a
     // session waiting for it rather than hanging on the login screen.
     this.connections = new ConnectionHandler({
@@ -331,6 +385,17 @@ export class GameEngine implements IEngineAPI {
       logger: this.logger,
       // Only for the greeting; the world's name stays the engine's.
       worldName: this.name,
+      // The store itself and not a call taken off it, unlike everything below:
+      // deciding who may come in is the session's whole subject, and with
+      // persistence that decision reads a row. Three of the five methods are
+      // called from there; the other two belong to a move and to a load, which
+      // are this engine's own moments.
+      players: this.stores.players,
+      // The local and not the field, which would be `WriteQueue | undefined`
+      // for the length of a run in which it is never undefined. Per run, like
+      // the handler holding it: one carried across a stop() would hold writes
+      // whose turn came after the stores had closed.
+      writes,
       // Closed over the two things the handler is never given: the parser that
       // turns a line into a command, and the IEngineAPI it runs against — which
       // is this engine, and none of the transport layer's business to hold.
@@ -350,11 +415,6 @@ export class GameEngine implements IEngineAPI {
         room.runLeaveHook(playerId, this, this.logger);
       },
     });
-
-    // Built here beside the session index, and emptied by the same stop(): the
-    // first write of the run has a queue running under it before there is
-    // anything connected to produce one.
-    this.writes = new WriteQueue(this.logger);
 
     // Set before anything is started, so a bind that fails leaves a started
     // engine for stop() to unwind through the one shutdown path, and set before
@@ -751,6 +811,23 @@ export class GameEngine implements IEngineAPI {
     origin.removePlayer(player.id);
     destination.addPlayer(player.id);
     player.currentRoomId = destination.id;
+
+    // Below the three lines that moved them and below every failure above, so
+    // only a move that actually happened is written: a no-exit or a dangling
+    // exit left the player where they were, and a row saying otherwise would
+    // put them through a wall at the next start.
+    //
+    // Queued rather than awaited, because this method is synchronous by
+    // contract and every command in game/ depends on that. What it costs is
+    // named in WriteQueue's own comment: a failure here is logged with the two
+    // ids, and until the next start memory and storage disagree about one room.
+    this.writes?.enqueue(
+      'players.setRoom',
+      { player: player.id, room: destination.id },
+      async () => {
+        await this.stores.players.setRoom(player.id, destination.id);
+      },
+    );
 
     // The two rooms are told, each about the room on the other side, so that
     // every client but the mover's can patch the occupant list it already holds

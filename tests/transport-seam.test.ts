@@ -1,4 +1,5 @@
 import { join } from 'node:path';
+import { setImmediate } from 'node:timers';
 
 import { describe, expect, it } from 'vitest';
 
@@ -99,10 +100,23 @@ function lastRoomOf(client: IMemoryClient): IRoomState {
   return roomOf(candidates[candidates.length - 1]);
 }
 
-function joinAs(transport: MemoryTransport, username: string): IMemoryClient {
+// A join asks the store who this name belongs to, so its welcome lands on a
+// later turn rather than inside send(). Yielding to a macrotask is what waits
+// for it without waiting on a duration: every promise the join awaits is
+// resolved before it is handed back, the stores under these engines being
+// synchronous, so the whole chain has run by the time a setImmediate callback
+// does. Every command below is still answered inside the call that sent it.
+async function joinAs(transport: MemoryTransport, username: string): Promise<IMemoryClient> {
   const client = transport.connect();
   client.send({ type: 'player:join', username });
+  await settled();
   return client;
+}
+
+function settled(): Promise<void> {
+  return new Promise((settle) => {
+    setImmediate(settle);
+  });
 }
 
 // A transport that breaks obligation (4) on purpose: every connection it opens
@@ -234,8 +248,8 @@ describe('the transport seam, with a real engine behind it', () => {
     await engine.loadWorld();
     await engine.start();
 
-    const one = joinAs(first, 'One');
-    const two = joinAs(second, 'Two');
+    const one = await joinAs(first, 'One');
+    const two = await joinAs(second, 'Two');
 
     // The second player's welcome already lists the first: one occupant list,
     // whichever transport each of them arrived on.
@@ -270,7 +284,12 @@ describe('the transport seam, with a real engine behind it', () => {
     // is the one message their wire carries; the arrival notice that Steady's
     // join sends them is already a throw.
     brittle.joinAs('Brittle');
-    const witness = joinAs(steady, 'Steady');
+    // Settled before the second join rather than left to interleave with it:
+    // BrittleTransport has no client handle to await, and what this test needs
+    // is for Brittle to already be in the occupant list when Steady's arrival
+    // is announced to it.
+    await settled();
+    const witness = await joinAs(steady, 'Steady');
     expect(lastRoomOf(witness).players.map((player) => player.username)).toEqual([
       'Brittle',
       'Steady',
@@ -314,9 +333,9 @@ describe('the transport seam, with a real engine behind it', () => {
     await engine.loadWorld();
     await engine.start();
 
-    const speaker = joinAs(transport, 'Speaker');
-    const neighbour = joinAs(transport, 'Neighbour');
-    const traveller = joinAs(transport, 'Traveller');
+    const speaker = await joinAs(transport, 'Speaker');
+    const neighbour = await joinAs(transport, 'Neighbour');
+    const traveller = await joinAs(transport, 'Traveller');
 
     traveller.send({ type: 'player:command', input: 'north' });
     const startRoom = lastRoomOf(speaker).id;

@@ -1,6 +1,7 @@
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setImmediate } from 'node:timers';
 
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
@@ -300,12 +301,23 @@ describe("the shipped world's own reaction, wired through provoke()", () => {
     return message.data;
   }
 
-  it("look's own output reaches the player before the goblin's combat line, in that order", () => {
+  it("look's own output reaches the player before the goblin's combat line, in that order", async () => {
     const originalRandom = Math.random;
 
     try {
       const client = connect();
       client.send({ type: 'player:join', username: 'Spelunker' });
+      // A join asks the store who this name belongs to, so its welcome lands
+      // on a later turn rather than inside send(). A macrotask is what waits
+      // for it without waiting on a duration: every promise the join awaits
+      // is resolved before it is handed back, the store under this engine
+      // being synchronous, so the whole chain has run by the time a
+      // setImmediate callback does. The commands below are still answered
+      // inside the call that sent them, which is what the assertion on their
+      // order reads.
+      await new Promise<void>((settle) => {
+        setImmediate(settle);
+      });
       welcomeDataOf(client.received[0]);
 
       // Into the cave: east to the forest path, northeast up to the goblin.

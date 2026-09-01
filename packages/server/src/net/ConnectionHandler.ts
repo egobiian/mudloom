@@ -4,6 +4,8 @@ import { PROTOCOL_VERSION } from '@mudloom/shared';
 import { Player } from '../entities/Player.js';
 import type { Room } from '../entities/Room.js';
 import type { ILogger } from '../logging/logger.js';
+import type { IPlayerStore } from '../persistence/stores.js';
+import type { WriteQueue } from '../persistence/WriteQueue.js';
 import type { WorldManager } from '../world/WorldManager.js';
 import type { ClientMessage, IPlayerConnection, ServerMessage } from './transport.js';
 
@@ -22,6 +24,18 @@ export interface ConnectionHandlerOptions {
   logger: ILogger;
   // Only for the greeting. The engine holds the name; the handler prints it.
   worldName: string;
+  // The record behind a name, which is the session's own business: this class
+  // is what decides whether somebody may come in, and with persistence that
+  // question is answered by a row rather than by an index in memory. The store
+  // and not the engine that holds it — three of the five methods are called
+  // from here, and the other two belong to the moments the engine owns, a move
+  // and a load.
+  players: IPlayerStore;
+  // Where a write goes when there is no promise for the caller to await. The
+  // teardown below is one of those: a transport calls disconnected() and reads
+  // nothing back, so the last_seen_at it produces is handed over rather than
+  // waited on. The join has the opposite shape and awaits its writes directly.
+  writes: WriteQueue;
   // One call, and deliberately nothing larger. This class needs a command run;
   // it does not need the parser that resolves one, and it certainly does not
   // need the engine that command runs against — GameEngine holds both and
@@ -55,6 +69,8 @@ export class ConnectionHandler {
   private readonly world: WorldManager;
   private readonly logger: ILogger;
   private readonly worldName: string;
+  private readonly players: IPlayerStore;
+  private readonly writes: WriteQueue;
   private readonly onCommand: (playerId: string, input: string) => void;
   private readonly runEnterHook: (room: Room, playerId: string) => void;
   private readonly runLeaveHook: (room: Room, playerId: string) => void;
@@ -70,11 +86,22 @@ export class ConnectionHandler {
   private readonly byConnection = new Map<IPlayerConnection, Player>();
   private readonly byPlayerId = new Map<string, Player>();
   private readonly byFoldedName = new Map<string, Player>();
+  // The folded names a join is currently waiting on the store for, which is the
+  // window the three indexes above cannot cover: between reading a name off a
+  // message and putting a Player under it, this class awaits, and a second join
+  // for the same name arriving in that gap would find every index empty. Held
+  // for exactly the length of those awaits, so a name is in here for less than
+  // one turn of the loop and never for the length of a session.
+  //
+  // Names and not connections, because what is being claimed is the name.
+  private readonly joining = new Set<string>();
 
   constructor(options: ConnectionHandlerOptions) {
     this.world = options.world;
     this.logger = options.logger;
     this.worldName = options.worldName;
+    this.players = options.players;
+    this.writes = options.writes;
     this.onCommand = options.onCommand;
     this.runEnterHook = options.runEnterHook;
     this.runLeaveHook = options.runLeaveHook;
@@ -90,17 +117,25 @@ export class ConnectionHandler {
   received(connection: IPlayerConnection, message: ClientMessage): void {
     switch (message.type) {
       case 'player:join':
-        try {
-          this.join(connection, message.username, message.resumeId);
-        } catch (error) {
+        // The join reads the store, so it hands back a promise, and a promise
+        // is what has to be caught here: an unhandled rejection is not an
+        // exception a try/catch around this line would ever see — it reaches
+        // the process itself and ends it, with every other player in it. One
+        // handler and no try/catch, because there is nothing left for a
+        // try/catch to do: an async method whose body throws before its first
+        // await rejects the promise rather than throwing out of the call, so
+        // both failures arrive here.
+        void this.join(connection, message.username, message.resumeId).catch((error: unknown) => {
           this.logger.error('Join failed', {
             connection: connection.id,
             error: messageOf(error),
           });
           // Closed rather than left waiting: this connection is owed an answer
-          // that is no longer coming, and it holds no session to protect.
+          // that is no longer coming. If the failure came late enough that a
+          // session was already indexed, the close reaches disconnected() and
+          // that session is torn down through the one path that does it.
           connection.close();
-        }
+        });
         return;
 
       case 'player:command':
@@ -219,11 +254,11 @@ export class ConnectionHandler {
   //
   // The answers this class sends to a join — the welcome, a rejection, a
   // resumed session's greeting — deliberately do not come through here. They
-  // run inside received(), whose join arm closes a connection that throws,
-  // and that is the right answer for that moment: a player whose welcome
-  // could not be delivered is one nobody can reach, and kept in the room
-  // they would stand there as a ghost. Once a player is in, a throw costs a
-  // message and not the session, which is what this method is for.
+  // run inside the join, whose failures received() answers by closing the
+  // connection, and that is the right answer for that moment: a player whose
+  // welcome could not be delivered is one nobody can reach, and kept in the
+  // room they would stand there as a ghost. Once a player is in, a throw costs
+  // a message and not the session, which is what this method is for.
   deliver(player: Player, message: ServerMessage): void {
     try {
       player.connection.send(message);
@@ -254,9 +289,30 @@ export class ConnectionHandler {
     this.byConnection.clear();
     this.byPlayerId.clear();
     this.byFoldedName.clear();
+    // With them, so a name a join was still waiting on the store for is not
+    // left claimed by an attempt that has nothing left to finish against.
+    this.joining.clear();
   }
 
-  private join(connection: IPlayerConnection, raw: string, resumeId: string | undefined): void {
+  // Asynchronous because the answer is in the store: whether this name has ever
+  // been played, and if so where it left off. Nothing is said to the player
+  // until every write behind that answer has been made — a client told it is in
+  // and a database that does not know it are two states nothing later can
+  // reconcile.
+  //
+  // Registration is the username and nothing else. A player claims a name the
+  // first time they type it and resumes it by typing it again; there is no
+  // password, and the players table has no column for one. That is the identity
+  // model this version chose rather than half of a larger one left unfinished,
+  // and what it means is worth saying plainly: a name belongs to whoever types
+  // it first, and afterwards to whoever types it. Authentication is what adds a
+  // credential, alongside the account row that would let one person own several
+  // characters.
+  private async join(
+    connection: IPlayerConnection,
+    raw: string,
+    resumeId: string | undefined,
+  ): Promise<void> {
     // A second join on one connection would leave the first player indexed and
     // unreachable. There is no rejection reason for it and none should be
     // invented: JoinRejection is for what a player can act on, and this is a
@@ -272,7 +328,9 @@ export class ConnectionHandler {
       return;
     }
 
-    // Case-folded, so User1, user1 and USER1 are one name.
+    // Case-folded, so User1, user1 and USER1 are one name. The same fold the
+    // store's unique index is built on, which is what makes the two agree about
+    // who is who.
     const folded = username.toLowerCase();
     const holder = this.byFoldedName.get(folded);
     if (holder !== undefined) {
@@ -283,12 +341,81 @@ export class ConnectionHandler {
         return;
       }
 
+      // name-taken, and what it now means is that this player is already
+      // playing — not that somebody else is using the name. One session per
+      // player: the second one would be the same character in two places, each
+      // walking out from under the other.
       this.reject(connection, { reason: 'name-taken' });
       return;
     }
 
-    const room = this.world.getStartRoom();
-    const player = new Player(username, connection);
+    // The same answer for a name whose own join is still waiting on the store.
+    // Without it, two joins for one name in the same turn would both read an
+    // empty index, and either both index the same player — one of them a
+    // session nothing can ever reach by name — or the second is refused by the
+    // store's unique index and loses its connection to a failed write instead
+    // of being told plainly that it is already playing.
+    if (this.joining.has(folded)) {
+      this.reject(connection, { reason: 'name-taken' });
+      return;
+    }
+
+    this.joining.add(folded);
+    try {
+      await this.admit(connection, username, folded);
+    } finally {
+      // Released once the player is indexed under their own name, or once the
+      // attempt has failed — in a finally rather than at the end, so a store
+      // that throws does not leave a name claimed by a join that is over.
+      this.joining.delete(folded);
+    }
+  }
+
+  // The half of a join that touches the store, split out so the guards above
+  // read as the rules they are. By the time this is called the name is claimed
+  // in `joining`, so everything it awaits is awaited alone.
+  private async admit(
+    connection: IPlayerConnection,
+    username: string,
+    folded: string,
+  ): Promise<void> {
+    // Read before anything is written, and that order is the point: a world
+    // with nowhere to begin throws here rather than after a row has been
+    // created for somebody who was never let in.
+    const startRoom = this.world.getStartRoom();
+
+    const found = await this.players.findByUsername(username);
+    // A name nobody has claimed becomes a player, in the start room. A name
+    // somebody has is that player, wherever they left off.
+    const stored = found ?? (await this.players.create({ username, roomId: startRoom.id }));
+
+    if (found !== undefined) {
+      // Only for a player who was already stored: create() stamped the row it
+      // just made, and a player who came into existence a line ago has been
+      // seen as recently as anyone can be.
+      await this.players.touch(stored.id);
+    }
+
+    // getRoom answers undefined for a room this world does not declare, and
+    // that answer has to be handled even though the ordinary path never
+    // produces it: reconciliation at load has already pointed every stored room
+    // at one that exists. So this is not a second decision about an edited
+    // world — it is the rule load applies, applied at the one other moment a
+    // stored room is read. The row is written back so it stops lying, and the
+    // line is logged because a player who finds themselves at the start without
+    // having walked there is owed an explanation somewhere.
+    let room = this.world.getRoom(stored.roomId);
+    if (room === undefined) {
+      this.logger.warn('Returned a player to the start room: the world no longer has theirs', {
+        player: stored.username,
+        room: stored.roomId,
+        start: startRoom.id,
+      });
+      room = startRoom;
+      await this.players.setRoom(stored.id, startRoom.id);
+    }
+
+    const player = new Player(stored, connection);
     player.currentRoomId = room.id;
 
     // Indexed and placed before the welcome is sent, so the state the newcomer
@@ -303,6 +430,9 @@ export class ConnectionHandler {
       type: 'game:welcome',
       data: {
         room: this.stateOf(room),
+        // The stored id, so a player who played yesterday is the same player
+        // today: what a client remembers of a previous session still names
+        // them.
         playerId: player.id,
         protocol: PROTOCOL_VERSION,
         // A greeting and nothing more: the payload already carries the whole
@@ -314,7 +444,8 @@ export class ConnectionHandler {
 
     // The newcomer left out, whose own view of this arrived above. No `origin`:
     // it is absent exactly when a player spawns into the world rather than
-    // walking in from somewhere (§6.3).
+    // walking in from somewhere (§6.3) — which is what returning to the room
+    // you logged out of is, however far from the start it happens to be.
     this.sendToRoom(
       room.id,
       { type: 'room:playerJoined', data: { player: player.toPublic() } },
@@ -330,6 +461,11 @@ export class ConnectionHandler {
     // asks the engine about them is answered about a player who is already
     // wholly in the world. Behind the log line too, so a hook that fails is
     // reported after the join it belongs to.
+    //
+    // The room they actually entered, which for a returning player is the one
+    // they left: a room's onEnter is what that room does about somebody
+    // standing in it, and firing the start room's for a player who arrived
+    // somewhere else would run the wrong room's code and skip the right one's.
     this.runEnterHook(room, player.id);
   }
 
@@ -462,6 +598,16 @@ export class ConnectionHandler {
     this.byConnection.delete(connection);
     this.byPlayerId.delete(player.id);
     this.byFoldedName.delete(player.username.toLowerCase());
+
+    // The last thing the record hears about this session, and the reason it is
+    // a write rather than nothing: the name is no longer held in memory, so
+    // when they come back the row is the whole of what says they were ever
+    // here. Handed to the queue and not awaited, because a transport calls
+    // disconnected() and reads nothing back — the queue drains before the
+    // stores close, so an orderly shutdown still records everybody it dropped.
+    this.writes.enqueue('players.touch', { player: player.id }, async () => {
+      await this.players.touch(player.id);
+    });
 
     this.logger.info('Player left', { player: player.username });
   }
