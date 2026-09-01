@@ -102,6 +102,9 @@ function createFakeEngine(overrides: Partial<IEngineAPI> = {}): FakeEngine {
     // collaborator only has to be a legal one. A test that cares what an
     // interaction did passes its own through `overrides`.
     interactWith: () => ({ status: 'no-player' }),
+    getInventory: () => undefined,
+    takeItem: () => ({ status: 'no-player' }),
+    dropItem: () => ({ status: 'no-player' }),
     getCommands: () => [],
     ...overrides,
   };
@@ -566,6 +569,7 @@ describe('look', () => {
               players: [],
               npcs: [],
               enemies: [],
+              items: [],
               description: 'A damp, dark cave.',
             }
           : undefined,

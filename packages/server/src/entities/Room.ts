@@ -276,6 +276,11 @@ export class Room {
       // the work above.
       npcs,
       enemies: this.enemies.map((enemy) => enemy.toPublic()),
+      // Empty like players, and for a cousin of its reason: a room tracks
+      // what the world declares in it, and an item instance is not declared —
+      // it is recorded, by the store that knows where each one is. Whoever
+      // holds the instances projects them here.
+      items: [],
     };
 
     // This literal is the last place absence can still be decided: a key set to

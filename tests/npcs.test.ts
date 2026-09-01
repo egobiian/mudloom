@@ -60,6 +60,9 @@ function createRecordingEngine(): { engine: IEngineAPI; sent: SentMessage[] } {
     broadcastChat: () => {},
     movePlayer: () => ({ status: 'no-player' }),
     interactWith: () => ({ status: 'no-player' }),
+    getInventory: () => undefined,
+    takeItem: () => ({ status: 'no-player' }),
+    dropItem: () => ({ status: 'no-player' }),
     getCommands: () => [],
   };
   return { engine, sent };

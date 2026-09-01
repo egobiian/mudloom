@@ -3,14 +3,17 @@ import { clearInterval, setInterval } from 'node:timers';
 
 import type {
   ChatMessage,
+  DropResult,
   GameOutput,
   ICommandDef,
   IEngineAPI,
+  IItemPublic,
   InteractResult,
   IPlayerPublic,
   IRoomState,
   MoveOptions,
   MoveResult,
+  TakeResult,
 } from '@mudloom/shared';
 
 import { CommandLoader } from '../commands/CommandLoader.js';
@@ -1069,6 +1072,58 @@ export class GameEngine implements IEngineAPI {
     // health stay on this side of it, and `kind` is what tells a command which
     // of the two it reached.
     return { status: 'interacted', character: character.toPublic() };
+  }
+
+  // The three below answer for a world that holds no item instance yet, and
+  // the answers are the truth rather than stubs: nothing seeds an instance, so
+  // every inventory is empty and every room has nothing to pick up. What
+  // changes when instances arrive is where these look, not what they promise.
+
+  getInventory(playerId: string): IItemPublic[] | undefined {
+    // Undefined for a player who is gone, an empty list for one who is here —
+    // the distinction the contract draws, kept even while the list cannot be
+    // anything but empty.
+    if (this.connections?.getPlayer(playerId) === undefined) {
+      return undefined;
+    }
+
+    return [];
+  }
+
+  takeItem(playerId: string, target: string): TakeResult {
+    const player = this.connections?.getPlayer(playerId);
+    if (player === undefined) {
+      return { status: 'no-player' };
+    }
+
+    const roomId = player.currentRoomId;
+    const room = roomId === undefined ? undefined : this.world.getRoom(roomId);
+    if (room === undefined) {
+      // The answer performMove and interactWith give from the same spot, for
+      // the same reason: logged with the room id the creator needs, reported
+      // to the caller only as broken.
+      this.logger.error('Cannot take for a player who is not in a room this world declares', {
+        player: player.username,
+        room: roomId,
+      });
+      return { status: 'broken-world' };
+    }
+
+    // The room genuinely holds nothing: present is the empty truth, not a
+    // placeholder, and target goes unexamined because there is nothing to
+    // match it against.
+    return { status: 'not-found', present: [] };
+  }
+
+  dropItem(playerId: string, target: string): DropResult {
+    const player = this.connections?.getPlayer(playerId);
+    if (player === undefined) {
+      return { status: 'no-player' };
+    }
+
+    // Nobody carries anything yet, so what the player typed cannot name a
+    // carried thing: carried is the same empty truth as present above.
+    return { status: 'not-carried', carried: [] };
   }
 
   // The registry's own frozen list, rebuilt on registration rather than per
