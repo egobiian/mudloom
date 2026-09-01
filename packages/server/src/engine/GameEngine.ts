@@ -25,6 +25,8 @@ import type { ILogger } from '../logging/logger.js';
 import { consoleLogger } from '../logging/logger.js';
 import { ConnectionHandler } from '../net/ConnectionHandler.js';
 import type { ITransport, ITransportHost } from '../net/transport.js';
+import type { IStores } from '../persistence/stores.js';
+import { WriteQueue } from '../persistence/WriteQueue.js';
 import { findCharacterIn } from '../world/characters.js';
 import { resolveDirection } from '../world/directions.js';
 import { WorldManager } from '../world/WorldManager.js';
@@ -65,14 +67,21 @@ export interface GameEngineConfig {
   // Required, and with no default. A default would mean this file importing an
   // implementation and choosing a protocol on the caller's behalf, which is the
   // whole of what the seam in net/transport.ts exists to prevent: the engine
-  // declares what it needs from a transport and is handed one, exactly as it
-  // will be handed its stores.
+  // declares what it needs from a transport and is handed one, exactly as it is
+  // handed its stores below.
   //
   // An empty list is legal and works. An engine nobody can reach still loads a
   // world, beats it and answers every question asked of it in process — that is
   // ordinary state, not a failure, and it is what a test that drives the engine
   // directly passes.
   transports: readonly ITransport[];
+  // Required, and with no default, for the reason `transports` has none: a
+  // default would be this file importing an implementation and choosing where
+  // the caller's data lives. The engine declares what it needs from a store in
+  // persistence/stores.ts and is handed one — already opened and already
+  // migrated, so loadWorld() receives something that works — and it never learns
+  // what is underneath.
+  stores: IStores;
   // Defaulted rather than required, so the template runs unconfigured; replaced
   // by anyone who wants levels, structured fields or silence under test.
   logger?: ILogger;
@@ -110,6 +119,14 @@ export class GameEngine implements IEngineAPI {
   // a run is only what start() and stop() do to them. Possibly none, which is an
   // engine nothing can reach.
   private readonly transports: readonly ITransport[];
+  // The caller's too, and held the same way: built and opened before this engine
+  // existed, so a run is only what start() and stop() do to it.
+  private readonly stores: IStores;
+  // The queue for the writes that happen inside a synchronous IEngineAPI method.
+  // Per run, like the session index below and for the same reason: it drains
+  // into the stores this run opened, and one carried across a stop() would hold
+  // writes whose turn came after they had closed.
+  private writes: WriteQueue | undefined = undefined;
   // Built empty and filled by loadWorld(), so an engine that has not loaded
   // holds a world with no rooms rather than no world at all.
   private readonly world = new WorldManager();
@@ -175,6 +192,7 @@ export class GameEngine implements IEngineAPI {
     this.name = config.name;
     this.gamePath = config.gamePath;
     this.transports = config.transports;
+    this.stores = config.stores;
     this.logger = config.logger ?? consoleLogger;
     this.pulseMs = resolvePulseMs(config.pulseMs, this.name);
     this.parser = new CommandParser(this.commands, this.logger);
@@ -333,6 +351,11 @@ export class GameEngine implements IEngineAPI {
       },
     });
 
+    // Built here beside the session index, and emptied by the same stop(): the
+    // first write of the run has a queue running under it before there is
+    // anything connected to produce one.
+    this.writes = new WriteQueue(this.logger);
+
     // Set before anything is started, so a bind that fails leaves a started
     // engine for stop() to unwind through the one shutdown path, and set before
     // anything is awaited, so a second start() racing this one turns back at the
@@ -441,6 +464,14 @@ export class GameEngine implements IEngineAPI {
     // loop and the session index go with them. The error is rethrown as it
     // arrived, because why a transport could not start is already in it.
     try {
+      // The stores before the first transport, because the order is the same
+      // argument: a transport that started would be taking players the engine
+      // has nowhere to write for. Ordinarily this does nothing at all — an
+      // implementation hands over stores that already work, which is what lets
+      // loadWorld() read them long before start() — and after a stop() it is the
+      // reopen that makes this engine startable rather than merely started.
+      await this.stores.open();
+
       for (const transport of this.transports) {
         await transport.start(host);
       }
@@ -512,11 +543,33 @@ export class GameEngine implements IEngineAPI {
     // next start() would open by moving the last run's ghosts.
     this.scheduledMoves.length = 0;
 
+    // Drained here, after everything above that could still add to it and before
+    // the stores close under it. Closing a transport disconnects every client, a
+    // disconnect runs the room's onLeave, and what a hook does is the world's
+    // business — so this is the last moment at which a write can arrive. A queue
+    // abandoned instead would lose a change a player was already told about, and
+    // one drained after the close would fail every write it was holding.
+    await this.writes?.stop();
+    this.writes = undefined;
+
+    // Closed like a transport, and a failure treated like one: reported and
+    // absorbed, because an engine that cannot let go of its stores still has to
+    // finish stopping — the lines below are what make it startable again, and
+    // they have to run. Safe on stores this engine never opened, which is what a
+    // stop() before the first start() reaches.
+    try {
+      await this.stores.close();
+    } catch (error) {
+      this.logger.error('The stores could not be closed', { error: messageOf(error) });
+    }
+
     this.started = false;
     this.connections = undefined;
     // worldLoaded is deliberately not cleared: the rooms are still loaded, and a
-    // probe answering 503 while joins succeed is a probe that lies. Once there is
-    // a store for stop() to close, it becomes a fact stop() undoes.
+    // probe answering 503 while joins succeed is a probe that lies. Closing the
+    // stores does not unload them either — the rooms are read from game/ and the
+    // next start() opens the stores again, which is the whole of what makes a
+    // stopped engine startable.
   }
 
   // Which pulse this run is on: a fact about a running engine that a caller may

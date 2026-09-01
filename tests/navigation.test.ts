@@ -16,6 +16,12 @@ import type { Socket } from 'socket.io-client';
 import { GameEngine } from '../packages/server/src/engine/GameEngine.ts';
 import { resolveDirection } from '../packages/server/src/world/directions.ts';
 import type { ILogger } from '../packages/server/src/logging/logger.ts';
+// Every engine in this file gets its own in-memory database: isolation with
+// nothing on disk, no shared state between test files and no cleanup step, the
+// same way port: 0 gets an isolated port. Nothing here ever reaches the
+// project's own data/.
+import { makeSqliteStores } from '../storage/src/index.ts';
+
 // The transport both engines in this file open sockets through. Imported by
 // its real .ts extension, the same reasoning as every relative import above:
 // this file runs as authored, and tests/tsconfig.json allows the extension.
@@ -144,6 +150,7 @@ describe('navigation', () => {
       name: 'Navigation Test World',
       gamePath,
       logger: silentLogger,
+      stores: makeSqliteStores({ dbPath: ':memory:', logger: silentLogger }),
       transports: [transport],
     });
     await engine.loadWorld();
@@ -452,6 +459,7 @@ describe('a world whose exit names no room it declares', () => {
       name: 'Broken World',
       gamePath: brokenDir,
       logger: silentLogger,
+      stores: makeSqliteStores({ dbPath: ':memory:', logger: silentLogger }),
       transports: [brokenTransport],
     });
     await brokenEngine.loadWorld();

@@ -17,6 +17,12 @@ import type {
 import { GameEngine } from '../packages/server/src/engine/GameEngine.ts';
 import type { ILogger } from '../packages/server/src/logging/logger.ts';
 import type { ServerMessage } from '../packages/server/src/net/transport.ts';
+// Every engine in this file gets its own in-memory database: isolation with
+// nothing on disk, no shared state between test files and no cleanup step, the
+// same way port: 0 gets an isolated port. Nothing here ever reaches the
+// project's own data/.
+import { makeSqliteStores } from '../storage/src/index.ts';
+
 // The one transport this file drives, and the only thing it has in common
 // with the suites beside it that open a real one: the interface. connect()
 // is a plain function call, send() is a synchronous array push, and a close
@@ -108,6 +114,7 @@ describe('a whole session on a MemoryTransport, with no socket anywhere in it', 
       name: 'Memory Session Test World',
       gamePath,
       logger: silentLogger,
+      stores: makeSqliteStores({ dbPath: ':memory:', logger: silentLogger }),
       transports: [transport],
     });
     await engine.loadWorld();

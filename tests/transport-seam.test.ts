@@ -15,6 +15,12 @@ import type {
   ITransportHost,
   ServerMessage,
 } from '../packages/server/src/net/transport.ts';
+// Every engine in this file gets its own in-memory database: isolation with
+// nothing on disk, no shared state between test files and no cleanup step, the
+// same way port: 0 gets an isolated port. Nothing here ever reaches the
+// project's own data/.
+import { makeSqliteStores } from '../storage/src/index.ts';
+
 import { MemoryTransport } from '../transports/memory/index.ts';
 import type { IMemoryClient } from '../transports/memory/index.ts';
 
@@ -195,6 +201,7 @@ describe('the transport seam, with a real engine behind it', () => {
       gamePath,
       transports: [],
       logger: silentLogger,
+      stores: makeSqliteStores({ dbPath: ':memory:', logger: silentLogger }),
       pulseMs: QUICK_PULSE_MS,
     });
 
@@ -221,6 +228,7 @@ describe('the transport seam, with a real engine behind it', () => {
       gamePath,
       transports: [first, second],
       logger: silentLogger,
+      stores: makeSqliteStores({ dbPath: ':memory:', logger: silentLogger }),
     });
 
     await engine.loadWorld();
@@ -251,6 +259,7 @@ describe('the transport seam, with a real engine behind it', () => {
       gamePath,
       transports: [brittle, steady],
       logger: recordingLogger(errors),
+      stores: makeSqliteStores({ dbPath: ':memory:', logger: silentLogger }),
     });
 
     await engine.loadWorld();
@@ -299,6 +308,7 @@ describe('the transport seam, with a real engine behind it', () => {
       gamePath,
       transports: [transport],
       logger: silentLogger,
+      stores: makeSqliteStores({ dbPath: ':memory:', logger: silentLogger }),
     });
 
     await engine.loadWorld();
@@ -329,6 +339,7 @@ describe('the transport seam, with a real engine behind it', () => {
       gamePath,
       transports: [healthy, unbindable],
       logger: silentLogger,
+      stores: makeSqliteStores({ dbPath: ':memory:', logger: silentLogger }),
     });
 
     await engine.loadWorld();

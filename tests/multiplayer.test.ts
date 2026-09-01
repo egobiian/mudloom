@@ -16,6 +16,12 @@ import type { Socket } from 'socket.io-client';
 // straight from source by relative path, same as the other two suites.
 import { GameEngine } from '../packages/server/src/engine/GameEngine.ts';
 import type { ILogger } from '../packages/server/src/logging/logger.ts';
+// Every engine in this file gets its own in-memory database: isolation with
+// nothing on disk, no shared state between test files and no cleanup step, the
+// same way port: 0 gets an isolated port. Nothing here ever reaches the
+// project's own data/.
+import { makeSqliteStores } from '../storage/src/index.ts';
+
 // The transport this suite actually opens sockets through. Imported by its
 // real .ts extension, the same reasoning as every relative import above: this
 // file runs as authored, and tests/tsconfig.json allows the extension.
@@ -87,6 +93,7 @@ describe('multiplayer', () => {
       name: 'Multiplayer Test World',
       gamePath,
       logger: silentLogger,
+      stores: makeSqliteStores({ dbPath: ':memory:', logger: silentLogger }),
       transports: [transport],
     });
     await engine.loadWorld();

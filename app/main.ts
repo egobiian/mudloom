@@ -1,7 +1,8 @@
 import { join } from 'node:path';
 
-import { GameEngine } from '@mudloom/server';
+import { consoleLogger, GameEngine } from '@mudloom/server';
 
+import { makeSqliteStores } from '../storage/src/index.ts';
 import { SocketIOTransport } from '../transports/socketio/index.ts';
 
 // Anchored to the module, not the working directory: the latter changes with
@@ -37,13 +38,31 @@ function envPort(name: string, fallback: number): number {
   return Number(value);
 }
 
-// The one file in the repository that names both the engine and a protocol,
-// and that is the arrangement rather than an accident: the engine is handed the
-// transports it runs on and never learns what any of them speaks, so choosing
-// one is the entry point's job — the same way it will one day choose a store.
+// One logger for the process, chosen here and handed to both the libraries that
+// have something to say. Neither the engine nor the store implementation picks
+// its own stream — a library that writes to stdout has taken a decision that was
+// not its to take — so the decision is made once, in the file that runs.
+const logger = consoleLogger;
+
+// The one file in the repository that names both the engine and a protocol, and
+// now the engine and a database as well. That is the arrangement rather than an
+// accident: the engine is handed the transports it runs on and the stores it
+// writes to, and never learns what either is made of, so choosing them is the
+// entry point's job.
 const engine = new GameEngine({
   name: envText('MUD_NAME', 'Mudloom'),
   gamePath: join(root, 'game'),
+  logger,
+  // Built here and handed over already open and already migrated, which is what
+  // lets loadWorld() read it below. The path gets the same treatment as the port
+  // — an environment variable with the repository's own default behind it — so a
+  // deployment that keeps its data on a mounted volume needs no edit to source.
+  // Anchored to this module like every other path here, and defaulting under
+  // data/, which .gitignore already ignores.
+  stores: makeSqliteStores({
+    dbPath: envText('MUD_DB_PATH', join(root, 'data', 'mudloom.db')),
+    logger,
+  }),
   transports: [
     new SocketIOTransport({
       // Read one layer out from where it used to be, and otherwise unchanged: a
@@ -58,8 +77,9 @@ const engine = new GameEngine({
 });
 
 // How long the teardown gets before the process leaves anyway: enough for open
-// sockets to close and, once there is one, a write queue to drain, and inside
-// the 10 seconds Docker and Kubernetes both wait before sending SIGKILL.
+// sockets to close, for the engine's write queue to drain and for the database
+// to close behind it, and inside the 10 seconds Docker and Kubernetes both wait
+// before sending SIGKILL.
 const GRACE_MS = 5000;
 
 // Wired here and not inside the engine: which signals a process answers, and

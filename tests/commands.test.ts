@@ -25,6 +25,12 @@ import type { ParseResult } from '../packages/server/src/commands/CommandParser.
 import { CommandRegistry } from '../packages/server/src/commands/CommandRegistry.ts';
 import { GameEngine } from '../packages/server/src/engine/GameEngine.ts';
 import type { ILogger } from '../packages/server/src/logging/logger.ts';
+// Every engine in this file gets its own in-memory database: isolation with
+// nothing on disk, no shared state between test files and no cleanup step, the
+// same way port: 0 gets an isolated port. Nothing here ever reaches the
+// project's own data/.
+import { makeSqliteStores } from '../storage/src/index.ts';
+
 // The transport this suite's "say over the wire" block opens sockets
 // through. Imported by its real .ts extension, the same reasoning as every
 // relative import above: this file runs as authored, and tests/tsconfig.json
@@ -619,6 +625,7 @@ describe('say over the wire', () => {
       name: 'Commands Test World',
       gamePath,
       logger: silentLogger,
+      stores: makeSqliteStores({ dbPath: ':memory:', logger: silentLogger }),
       transports: [transport],
     });
     await engine.loadWorld();
