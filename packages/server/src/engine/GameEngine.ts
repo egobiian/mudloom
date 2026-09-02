@@ -23,6 +23,7 @@ import { createHelp } from '../commands/session/help.js';
 import { createQuit } from '../commands/session/quit.js';
 import { createWho } from '../commands/session/who.js';
 import { isHookRunning } from '../entities/entity-hooks.js';
+import { Item } from '../entities/Item.js';
 import type { Player } from '../entities/Player.js';
 import type { ILogger } from '../logging/logger.js';
 import { consoleLogger } from '../logging/logger.js';
@@ -190,6 +191,15 @@ export class GameEngine implements IEngineAPI {
   // queue with one drain — two hooks moving two players are one beat of the
   // world, not two.
   private readonly scheduledMoves: ScheduledMove[] = [];
+  // The inventories of players who are not connected, keyed by the stored
+  // player id. The instances live in memory from load — the store is read once,
+  // in loadWorld() — but a Player object lives only as long as its session, so
+  // what an offline player holds needs a home that outlives one, and this map
+  // is it. Entries move rather than copy: onto the Player when their session is
+  // seated, back here when it is torn down, so at any moment each instance has
+  // exactly one in-memory holder. Not a WeakMap like the move counts above,
+  // because the whole point is surviving the object that would key one.
+  private readonly offlineInventories = new Map<string, Item[]>();
 
   constructor(config: GameEngineConfig) {
     this.name = config.name;
@@ -280,15 +290,28 @@ export class GameEngine implements IEngineAPI {
     const enemiesPath = join(this.gamePath, 'enemies');
     await this.world.loadEnemies(enemiesPath);
 
+    // After the rooms for the reason the characters come after them: a
+    // prototype that declares spawn names rooms, and the loader checks each
+    // name against a world that has to be whole before the answer means
+    // anything. Prototypes only — which instances exist is the stores'
+    // knowledge, read further down once everything an instance stands in or
+    // was made from has been loaded.
+    const itemsPath = join(this.gamePath, 'items');
+    await this.world.loadItems(itemsPath);
+
     // Asked once and the answer kept, for the throw: from here every
     // player:join needs a start room, and a throw inside a session handler has
     // nobody to answer. A world with nowhere to begin fails here instead.
     const startRoom = this.world.getStartRoom();
 
-    // Last, because it is the one step that reads the world rather than
-    // building it: every stored player is checked against the rooms that were
-    // just loaded.
+    // From here down nothing builds the world; it is read, against the stores.
+    // The players first and the items behind them, which is the order their
+    // subjects reference each other in: an instance can be held by a player,
+    // and a player cannot hold an instance — so once the player rows are
+    // settled, everything the item rows say has something to stand against.
     await this.reconcilePlayers(startRoom.id);
+
+    await this.loadItemInstances();
 
     // Set only once nothing above threw: a world that failed to load is not one
     // a player can be let into, and this is what /healthz answers with.
@@ -305,14 +328,18 @@ export class GameEngine implements IEngineAPI {
     // printed rather than left out, and for characters that is the whole value
     // of the field — a renamed npcs/ directory is read as a world with no
     // characters, exactly as an empty one is, and `npcs=0` beside the rooms is
-    // where a creator sees it. `from` is the root now that four directories
+    // where a creator sees it. `from` is the root now that five directories
     // were read — the subdirectory names are the engine's own, so the root is
-    // the only path carrying information.
+    // the only path carrying information. items counts prototypes, because
+    // prototypes are what was loaded from disk here: what became of the
+    // instances is reported by loadItemInstances itself, on the boots where
+    // something did.
     this.logger.info('World loaded', {
       world: this.name,
       rooms: this.world.getRoomCount(),
       npcs: this.world.getNPCCount(),
       enemies: this.world.getEnemyCount(),
+      items: this.world.getItemPrototypeCount(),
       commands: loader.getCommandCount(),
       from: this.gamePath,
     });
@@ -357,6 +384,131 @@ export class GameEngine implements IEngineAPI {
         world: this.name,
         players: returned,
         start: startRoomId,
+      });
+    }
+  }
+
+  // Every stored item instance, against the world that was just read — the one
+  // read of the item store a run makes, and the three decisions it feeds:
+  // which instances the world can still hold, which prototypes therefore need
+  // seeding, and where each surviving instance stands in memory. From here on
+  // the rooms and the inventories are the record, written through on change
+  // and never read back.
+  //
+  // Reconciliation deletes on the two references that live outside the
+  // database: a prototype is a file in game/items/ and a floor is a file in
+  // game/rooms/, and either may be gone by the next boot. A player holder is
+  // deliberately not checked — the players row is inside the same database and
+  // nothing deletes one, so it cannot drift the way a file does. That is also
+  // what makes somebody offline a legitimate holder: their instances go into
+  // offlineInventories, keyed by the stored player id, and wait there for the
+  // session that claims them.
+  //
+  // This is reconcilePlayers' kind of ordinary operation, not broken-world: a
+  // creator who removed an item file has edited their world, and the log line
+  // with the count is what that edit cost.
+  private async loadItemInstances(): Promise<void> {
+    const stored = await this.stores.items.listAll();
+
+    // Which prototypes have any instance at all, floor or inventory. Seeding
+    // reads this and not a per-room count, because that is the rule: a
+    // prototype with one surviving instance anywhere seeds nothing, which is
+    // what keeps a sword somebody picked up from duplicating at every boot.
+    const instanced = new Set<string>();
+
+    const lostPrototypes = new Set<string>();
+    const lostRooms = new Set<string>();
+    let deletedForPrototype = 0;
+    let deletedForRoom = 0;
+
+    for (const row of stored) {
+      const proto = this.world.getItemPrototype(row.prototypeId);
+      if (proto === undefined) {
+        // One at a time and awaited, like reconcilePlayers' own repairs: a
+        // store that fails halfway stops the load rather than leaving some
+        // rows repaired and the rest silently not.
+        await this.stores.items.delete(row.id);
+        lostPrototypes.add(row.prototypeId);
+        deletedForPrototype += 1;
+        continue;
+      }
+
+      if (row.holder.kind === 'room') {
+        const room = this.world.getRoom(row.holder.id);
+        if (room === undefined) {
+          await this.stores.items.delete(row.id);
+          lostRooms.add(row.holder.id);
+          deletedForRoom += 1;
+          continue;
+        }
+        room.addItem(new Item(row, proto));
+      } else {
+        const inventory = this.offlineInventories.get(row.holder.id);
+        if (inventory === undefined) {
+          this.offlineInventories.set(row.holder.id, [new Item(row, proto)]);
+        } else {
+          inventory.push(new Item(row, proto));
+        }
+      }
+
+      instanced.add(row.prototypeId);
+    }
+
+    // Seeding, after the walk above so `instanced` is complete: a prototype
+    // that declares spawn and has no instance anywhere receives one in each
+    // room listed, which is what makes an item file added to a live world
+    // appear on the next boot. Created before it is stood in the room, because
+    // the store is what mints the id.
+    let seeded = 0;
+    for (const proto of this.world.getItemPrototypes().values()) {
+      if (proto.spawn === undefined || instanced.has(proto.id)) {
+        continue;
+      }
+
+      for (const roomId of proto.spawn) {
+        const room = this.world.getRoom(roomId);
+        // loadItems already refused any world whose spawn names a missing
+        // room, so this guards that invariant rather than deciding policy: a
+        // quiet skip here would be a creator's declared item silently never
+        // appearing.
+        if (room === undefined) {
+          throw new Error(
+            `Item '${proto.id}' spawns in room '${roomId}', which the loaded world ` +
+              'does not hold.',
+          );
+        }
+
+        const created = await this.stores.items.create({
+          prototypeId: proto.id,
+          holder: { kind: 'room', id: roomId },
+        });
+        room.addItem(new Item(created, proto));
+        seeded += 1;
+      }
+    }
+
+    // Each line only when something happened, on reconcilePlayers' reasoning:
+    // a zero printed at every boot is the line people learn to skip. The lost
+    // ids ride along beside the counts because they name the files the creator
+    // touched — a count alone says what it cost, the ids say where.
+    if (deletedForPrototype > 0) {
+      this.logger.info('Deleted item instances: their prototype is no longer in the world', {
+        world: this.name,
+        instances: deletedForPrototype,
+        prototypes: [...lostPrototypes],
+      });
+    }
+    if (deletedForRoom > 0) {
+      this.logger.info('Deleted item instances: the room holding them is no longer in the world', {
+        world: this.name,
+        instances: deletedForRoom,
+        rooms: [...lostRooms],
+      });
+    }
+    if (seeded > 0) {
+      this.logger.info('Seeded item instances for prototypes that had none', {
+        world: this.name,
+        instances: seeded,
       });
     }
   }
@@ -416,6 +568,34 @@ export class GameEngine implements IEngineAPI {
       },
       runLeaveHook: (room, playerId) => {
         room.runLeaveHook(playerId, this, this.logger);
+      },
+      // The inventory mirror changing hands at the two edges of a session.
+      // Closures over offlineInventories rather than the map itself, for the
+      // reason the parser and the hooks are closed over above: the map is the
+      // engine's, and the handler holds the one operation it needs.
+      attachInventory: (player) => {
+        const items = this.offlineInventories.get(player.id);
+        if (items === undefined) {
+          return;
+        }
+
+        // Deleted rather than copied: while a session holds this inventory,
+        // the Player is its one home, and a copy left here would be a fork
+        // the first take or drop makes wrong.
+        this.offlineInventories.delete(player.id);
+        for (const item of items) {
+          player.addItem(item);
+        }
+      },
+      detachInventory: (player) => {
+        const items = player.getItems();
+        // Nothing carried, nothing kept: an empty entry would say only what
+        // a missing one already says.
+        if (items.length === 0) {
+          return;
+        }
+
+        this.offlineInventories.set(player.id, [...items]);
       },
     });
 
@@ -1074,20 +1254,20 @@ export class GameEngine implements IEngineAPI {
     return { status: 'interacted', character: character.toPublic() };
   }
 
-  // The three below answer for a world that holds no item instance yet, and
-  // the answers are the truth rather than stubs: nothing seeds an instance, so
-  // every inventory is empty and every room has nothing to pick up. What
-  // changes when instances arrive is where these look, not what they promise.
+  // The three below read the mirror loadItemInstances dealt out — floor
+  // instances to their rooms, carried ones to the sessions and the offline
+  // keeping — so every answer is a memory read, and nothing here ever asks
+  // the store where something is.
 
   getInventory(playerId: string): IItemPublic[] | undefined {
-    // Undefined for a player who is gone, an empty list for one who is here —
-    // the distinction the contract draws, kept even while the list cannot be
-    // anything but empty.
-    if (this.connections?.getPlayer(playerId) === undefined) {
+    // Undefined for a player who is gone, a list for one who is here — the
+    // distinction the contract draws.
+    const player = this.connections?.getPlayer(playerId);
+    if (player === undefined) {
       return undefined;
     }
 
-    return [];
+    return player.getItems().map((item) => item.toPublic());
   }
 
   takeItem(playerId: string, target: string): TakeResult {
@@ -1109,10 +1289,12 @@ export class GameEngine implements IEngineAPI {
       return { status: 'broken-world' };
     }
 
-    // The room genuinely holds nothing: present is the empty truth, not a
-    // placeholder, and target goes unexamined because there is nothing to
-    // match it against.
-    return { status: 'not-found', present: [] };
+    // What the floor actually holds, which the mirror now answers truthfully.
+    // target still goes unexamined: resolving it and acting on the resolution
+    // are one operation — a match this method could not carry out would be
+    // answered with a lie whichever status carried it — and that operation is
+    // the take itself, which arrives whole.
+    return { status: 'not-found', present: room.getItems().map((item) => item.name) };
   }
 
   dropItem(playerId: string, target: string): DropResult {
@@ -1121,9 +1303,10 @@ export class GameEngine implements IEngineAPI {
       return { status: 'no-player' };
     }
 
-    // Nobody carries anything yet, so what the player typed cannot name a
-    // carried thing: carried is the same empty truth as present above.
-    return { status: 'not-carried', carried: [] };
+    // carried is the truth of the inventory mirror, and target goes
+    // unexamined for takeItem's reason: the resolution and the move it
+    // answers arrive together, as the drop itself.
+    return { status: 'not-carried', carried: player.getItems().map((item) => item.name) };
   }
 
   // The registry's own frozen list, rebuilt on registration rather than per

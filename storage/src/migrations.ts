@@ -17,10 +17,10 @@
 // loses its data in silence, because a column left out of a SELECT list is not
 // an error anywhere.
 //
-// One entry so far, and it brought the first thing the engine has to remember:
-// who a player is, and where they were standing. Item instances are not here,
-// because nothing makes one yet — they arrive as a second entry, appended, when
-// something does.
+// Two entries so far: the first brought who a player is and where they were
+// standing, and the second brought which concrete items exist and who holds
+// each one — appended when the engine gained something that makes instances,
+// exactly as the first entry's comment promised.
 export const MIGRATIONS: readonly string[] = [
   // Two columns for one name, which is the only part of this table that is not
   // obvious. The UNIQUE is on the folded name, so User1, user1 and USER1 are one
@@ -48,4 +48,30 @@ export const MIGRATIONS: readonly string[] = [
     created_at      INTEGER NOT NULL,
     last_seen_at    INTEGER NOT NULL
   )`,
+
+  // One row per concrete object in the world: the sword on this floor, not the
+  // sword in general. The definitions stay in game/items/, so this table
+  // records only what changes — which instances exist and who holds each one.
+  //
+  // proto_id references a file, not a table. Prototypes are authored and
+  // re-read at every boot, exactly as players.room_id's rooms are, so the
+  // database holds no copy of a name or a description that could drift from
+  // the file that defines it; an instance whose file is gone is deleted by
+  // reconciliation at load.
+  //
+  // holder_kind and holder_id are a deliberate pair without a foreign key: a
+  // holder is a room, which exists only as a file in game/, or a player, which
+  // is a row in players, and no foreign key can point at both. The CHECK is
+  // what constrains the pair — it is the whole of what the database can
+  // enforce about a reference half of whose targets live outside it.
+  //
+  // The index matches how this table is addressed: writes go by id, which the
+  // primary key covers, and everything else asks what one holder holds.
+  `CREATE TABLE item_instances (
+    id          TEXT PRIMARY KEY,
+    proto_id    TEXT NOT NULL,
+    holder_kind TEXT NOT NULL CHECK (holder_kind IN ('room', 'player')),
+    holder_id   TEXT NOT NULL
+  );
+  CREATE INDEX item_instances_by_holder ON item_instances (holder_kind, holder_id)`,
 ];

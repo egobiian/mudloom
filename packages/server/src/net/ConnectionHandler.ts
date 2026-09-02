@@ -59,6 +59,16 @@ export interface ConnectionHandlerOptions {
   // into it, and each of these runs one hook and nothing else.
   runEnterHook: (room: Room, playerId: string) => void;
   runLeaveHook: (room: Room, playerId: string) => void;
+  // The inventory mirror changing hands, in both directions. A Player object
+  // lives exactly as long as its session, while the item instances a player
+  // holds outlive every session — so the engine keeps the inventories of
+  // players who are offline, and these two calls are the moments one moves:
+  // onto the Player when their session is seated, back into the engine's
+  // keeping when it is torn down. Callbacks for the reason the hook runners
+  // above are: the mirror's other home is a field on the engine, and a handler
+  // able to reach it on its own would be a handler holding the engine.
+  attachInventory: (player: Player) => void;
+  detachInventory: (player: Player) => void;
 }
 
 // The session lifecycle: who is connected, who they are, and where they stand.
@@ -74,6 +84,8 @@ export class ConnectionHandler {
   private readonly onCommand: (playerId: string, input: string) => void;
   private readonly runEnterHook: (room: Room, playerId: string) => void;
   private readonly runLeaveHook: (room: Room, playerId: string) => void;
+  private readonly attachInventory: (player: Player) => void;
+  private readonly detachInventory: (player: Player) => void;
   // Three views of the same players, each answering a question the others
   // cannot. The connection is the teardown key, player.id is what the engine
   // sends to, and the folded name is what answers `name-taken` and what a
@@ -105,6 +117,8 @@ export class ConnectionHandler {
     this.onCommand = options.onCommand;
     this.runEnterHook = options.runEnterHook;
     this.runLeaveHook = options.runLeaveHook;
+    this.attachInventory = options.attachInventory;
+    this.detachInventory = options.detachInventory;
   }
 
   // One of the two doors a transport knocks on, and everything a client can say
@@ -284,6 +298,11 @@ export class ConnectionHandler {
   clear(): void {
     for (const player of this.byPlayerId.values()) {
       this.roomOf(player)?.removePlayer(player.id);
+      // The one piece of a session that outlives the run it belongs to: what
+      // this player carries mirrors rows that still name them, so it survives
+      // the stop the way the rooms' floors do — in the engine's keeping,
+      // waiting for the next session that claims it.
+      this.detachInventory(player);
     }
 
     this.byConnection.clear();
@@ -417,6 +436,11 @@ export class ConnectionHandler {
 
     const player = new Player(stored, connection);
     player.currentRoomId = room.id;
+
+    // Before the player is indexed or placed, so from the first moment
+    // anything can reach them they are carrying what the record says they
+    // carry: the enter hook at the bottom of this method reads a whole player.
+    this.attachInventory(player);
 
     // Indexed and placed before the welcome is sent, so the state the newcomer
     // receives includes the newcomer: room:update replaces the client's list
@@ -598,6 +622,12 @@ export class ConnectionHandler {
     this.byConnection.delete(connection);
     this.byPlayerId.delete(player.id);
     this.byFoldedName.delete(player.username.toLowerCase());
+
+    // After the leave hook above, which still read a carried inventory, and
+    // before the Player object goes out of reach with the indexes: the items
+    // it holds mirror rows that still name this player, so they go back to the
+    // engine's keeping rather than out with the session.
+    this.detachInventory(player);
 
     // The last thing the record hears about this session, and the reason it is
     // a write rather than nothing: the name is no longer held in memory, so

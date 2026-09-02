@@ -1,48 +1,106 @@
+import { randomUUID } from 'node:crypto';
+import type { SQLOutputValue } from 'node:sqlite';
+
 import type { IItemStore, INewItem, IStoredItem, ItemHolder } from '@mudloom/server';
 
+import type { Database } from './Database.ts';
+
 // The engine's IItemStore over SQLite, on the terms PlayerStore.ts already
-// meets: four methods that will each be one prepared statement with every value
-// bound, and none of them can be yet, because the schema declares no table for
-// an item instance to live in. The migration that brings one is what turns the
-// bodies below into the four statements, and the connection arrives with them.
+// meets: four methods, each one prepared statement with every value bound. No
+// name a player typed ever reaches this table — an item's name lives in its
+// prototype file — but the rule is kept whole anyway, because a rule with a
+// "does not apply here" is a rule the next column change quietly repeals.
 //
-// The pair kept for each instance is a prototype id and a holder, and neither
-// will be a foreign key when the table arrives: a prototype is a file in game/,
-// and a holder is either a room, which is also a file, or a player, which is a
-// row. Half of every reference lives outside the database, so what keeps them
-// honest is reconciliation at load rather than a constraint.
+// The statements are constants below and are fetched through Database.prepare(),
+// which prepares each once per connection and hands the same object back
+// afterwards; they are not fields here because a store outlives several
+// connections, exactly as PlayerStore's comment lays out.
+const LIST_ALL = 'SELECT id, proto_id, holder_kind, holder_id FROM item_instances';
+
+const INSERT =
+  'INSERT INTO item_instances (id, proto_id, holder_kind, holder_id) VALUES (?, ?, ?, ?)';
+
+const SET_HOLDER = 'UPDATE item_instances SET holder_kind = ?, holder_id = ? WHERE id = ?';
+
+const DELETE = 'DELETE FROM item_instances WHERE id = ?';
+
 export class ItemStore implements IItemStore {
-  // Nothing has been made yet, and with no table nothing can have been: a load
-  // that finds no instances is a load with nothing to reconcile and nothing to
-  // put in anybody's hands.
+  private readonly database: Database;
+
+  constructor(database: Database) {
+    this.database = database;
+  }
+
   async listAll(): Promise<readonly IStoredItem[]> {
-    return [];
+    const rows = this.database.prepare(LIST_ALL).all();
+    return rows.map(toStoredItem);
   }
 
-  // The three writes below keep the full signature of the method they will be,
-  // so the day the table lands the change is a body rather than a shape.
+  // The id is minted here rather than accepted, as PlayerStore.create mints its
+  // own: the caller has no id to offer, and learns this one from the row handed
+  // back.
   async create(item: INewItem): Promise<IStoredItem> {
-    return refuse('items.create');
+    const stored: IStoredItem = {
+      id: randomUUID(),
+      prototypeId: item.prototypeId,
+      holder: item.holder,
+    };
+
+    this.database
+      .prepare(INSERT)
+      .run(stored.id, stored.prototypeId, stored.holder.kind, stored.holder.id);
+
+    return stored;
   }
 
+  // No answer, and no check that a row was actually updated, for the reason
+  // setRoom gives on the player side: the engine has already moved the item in
+  // memory and is writing that through, so an id that matches nothing updates
+  // nothing, which is the same silence SQLite gives it.
   async setHolder(itemId: string, holder: ItemHolder): Promise<void> {
-    refuse('items.setHolder');
+    this.database.prepare(SET_HOLDER).run(holder.kind, holder.id, itemId);
   }
 
   async delete(itemId: string): Promise<void> {
-    refuse('items.delete');
+    this.database.prepare(DELETE).run(itemId);
   }
 }
 
-// A write with no table to write to. It throws rather than returning quietly,
-// because quiet is the one answer that would be a lie: the caller would carry on
-// believing the change is stored, and would find out at the next start, when
-// storage wins. Nothing calls these — the engine makes no items yet — so this is
-// what the seam does until the migration that gives them a table, not a gap left
-// in a working store.
-function refuse(operation: string): never {
-  throw new Error(
-    `${operation} has nowhere to write: the schema declares no table yet, ` +
-      'and one arrives with the first migration.',
-  );
+// A row as the driver answers it, turned into the shape the engine declared —
+// checked rather than cast, for the reason PlayerStore.toStoredPlayer checks:
+// a value of the wrong type would otherwise travel as far as the room or
+// prototype lookup that fails on it, a long way from the schema that is wrong.
+function toStoredItem(row: Record<string, SQLOutputValue>): IStoredItem {
+  const kind = requireText(row, 'holder_kind');
+
+  // The CHECK on the table already refuses anything else, so this branch is
+  // about a schema this code does not know rather than a row it should repair:
+  // a kind the union does not name cannot become an ItemHolder, and inventing
+  // one would put the instance in a place nothing can reach.
+  if (kind !== 'room' && kind !== 'player') {
+    throw new Error(
+      `The item_instances table answered holder_kind with '${kind}', which is neither ` +
+        "'room' nor 'player'.",
+    );
+  }
+
+  return {
+    id: requireText(row, 'id'),
+    prototypeId: requireText(row, 'proto_id'),
+    holder: { kind, id: requireText(row, 'holder_id') },
+  };
+}
+
+function requireText(row: Record<string, SQLOutputValue>, column: string): string {
+  const value = row[column];
+  if (typeof value !== 'string') {
+    throw new Error(
+      `The item_instances table answered ${column} with ${describe(value)}, not text.`,
+    );
+  }
+  return value;
+}
+
+function describe(value: SQLOutputValue | undefined): string {
+  return value === null ? 'null' : typeof value;
 }

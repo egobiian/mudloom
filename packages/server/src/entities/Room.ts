@@ -7,6 +7,7 @@ import type { ILogger } from '../logging/logger.js';
 import { Enemy } from './Enemy.js';
 import type { EntityHook } from './entity-hooks.js';
 import { runHook } from './entity-hooks.js';
+import type { Item } from './Item.js';
 import type { NPC } from './NPC.js';
 
 // A room as the engine holds it: what the creator authored, plus who is
@@ -44,6 +45,14 @@ export class Room {
   // the way out: see addCharacter.
   private readonly npcs: NPC[] = [];
   private readonly enemies: Enemy[] = [];
+  // The instances standing on this floor: the in-memory mirror of the rows
+  // whose stored holder is this room. The engine deals them out once, at load,
+  // and from then on this list is the record — a take edits it and writes the
+  // change through, and nothing ever asks the store where an item is between
+  // boots. Not a Set like the players and not fixed like the characters,
+  // because two instances of one prototype are distinct objects that come and
+  // go: an array, removed from by id.
+  private readonly items: Item[] = [];
   // The two hooks the definition declared, and the only part of a room that is
   // code rather than data. Private, unlike every field above: the room is what
   // holds them, so the room is what decides they are never called bare, and a
@@ -139,6 +148,27 @@ export class Room {
 
   getEnemies(): readonly Enemy[] {
     return [...this.enemies];
+  }
+
+  addItem(item: Item): void {
+    this.items.push(item);
+  }
+
+  // By id, because that is what the caller holds by the time it wants one gone:
+  // a name was already resolved to an instance, and two copies of one prototype
+  // share the name that would otherwise be ambiguous. Quiet on an id this room
+  // does not hold, the same silence removePlayer gives one.
+  removeItem(itemId: string): void {
+    const index = this.items.findIndex((item) => item.id === itemId);
+    if (index !== -1) {
+      this.items.splice(index, 1);
+    }
+  }
+
+  // A fresh array each call, like every list this room hands out: its own
+  // never leaves the room.
+  getItems(): readonly Item[] {
+    return [...this.items];
   }
 
   // Both kinds together, for the caller holding a name rather than a category.
@@ -276,11 +306,12 @@ export class Room {
       // the work above.
       npcs,
       enemies: this.enemies.map((enemy) => enemy.toPublic()),
-      // Empty like players, and for a cousin of its reason: a room tracks
-      // what the world declares in it, and an item instance is not declared —
-      // it is recorded, by the store that knows where each one is. Whoever
-      // holds the instances projects them here.
-      items: [],
+      // Projected by the thing that holds them, which is now this room: the
+      // engine read the store once at load and stood each floor instance
+      // here, so the list above is the record and nothing consults a store to
+      // answer for it. Unlike players, no other holder of names has to step
+      // in — an item's name came from its prototype and is already on it.
+      items: this.items.map((item) => item.toPublic()),
     };
 
     // This literal is the last place absence can still be decided: a key set to

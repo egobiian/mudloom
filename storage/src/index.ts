@@ -45,16 +45,11 @@ export function makeSqliteStores(options: SqliteStoresOptions): IStores {
   // returns are usable the moment the caller holds them.
   database.open();
 
-  // The player store takes the database, because it has statements to prepare
-  // against it; the item store still has none, since the schema declares no table
-  // for an instance to live in, and a reference nothing reads is a reference that
-  // quietly goes stale. It gets one with the migration that gives it a table.
-  //
-  // The Database and not a connection: a store that held the handle would hold
-  // the one this factory opened, and the engine closes its stores when it stops
-  // and opens them again when it starts.
+  // Both stores take the Database and not a connection: a store that held the
+  // handle would hold the one this factory opened, and the engine closes its
+  // stores when it stops and opens them again when it starts.
   const players = new PlayerStore(database);
-  const items = new ItemStore();
+  const items = new ItemStore(database);
 
   return {
     players,

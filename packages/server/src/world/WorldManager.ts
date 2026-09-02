@@ -1,6 +1,6 @@
 import { pathToFileURL } from 'node:url';
 
-import type { INPCDef, IRoomDef } from '@mudloom/shared';
+import type { IItemDef, INPCDef, IRoomDef } from '@mudloom/shared';
 
 import { Enemy } from '../entities/Enemy.js';
 import { NPC } from '../entities/NPC.js';
@@ -60,6 +60,17 @@ export class WorldManager {
   // fifteen of each, and one number cannot tell them apart.
   private npcCount = 0;
   private enemyCount = 0;
+  // The item definitions, held here by id unlike the characters, which are
+  // attached to their rooms: a prototype declares no single place — spawn may
+  // name several rooms or none — and what reads one is the engine at load,
+  // pairing each stored instance with the definition it was made from. The
+  // instances themselves never live here; they are recorded by a store and
+  // dealt to the rooms and inventories that hold them.
+  private readonly itemPrototypes = new Map<string, IItemDef>();
+  // itemId -> the file that declared it, kept apart from `sources` above
+  // because items and rooms are different namespaces: a world naming both a
+  // room and an item 'well' has made no mistake for a duplicate check to find.
+  private readonly itemSources = new Map<string, string>();
 
   // A failed load leaves a half-built world behind, which is correct: every
   // failure here is a startup failure, so the caller's next move is to stop,
@@ -203,6 +214,54 @@ export class WorldManager {
     return placed;
   }
 
+  // game/items/, under the character loaders' policy for a missing directory:
+  // a world with nothing to pick up is a world, so nothing is read and nothing
+  // is said about it. What this loads is prototypes, not placements — where
+  // instances of a definition stand is recorded by a store and reconciled by
+  // the engine, so nothing here builds an object or touches a room's lists.
+  //
+  // Every room must already be loaded, for the reason the character loaders
+  // demand it: spawn names rooms, and a name is only answerable once the world
+  // is whole. A spawn naming a room the world does not declare is the same
+  // startup failure as a character placed in one — a typo, not a decision —
+  // and carrying on would seed an instance into a room nobody can enter,
+  // where it would sit unfindable with nothing to search for.
+  async loadItems(dirPath: string): Promise<void> {
+    const listing = await listContentFiles(dirPath);
+
+    if (listing.status === 'missing') {
+      return;
+    }
+
+    // One file at a time, in the order content-files sorted them, so the file
+    // named as a duplicate's first declaration never depends on how fast a
+    // disk answered.
+    for (const file of listing.files) {
+      const def = await importItemDef(file);
+
+      const declaredIn = this.itemSources.get(def.id);
+      if (declaredIn !== undefined) {
+        throw new Error(
+          `Duplicate item id '${def.id}', declared in ${declaredIn} and in ${file}. ` +
+            'An id names exactly one prototype; rename one of them.',
+        );
+      }
+
+      for (const roomId of def.spawn ?? []) {
+        if (this.rooms.get(roomId) === undefined) {
+          throw new Error(
+            `${file}: item '${def.id}' spawns in room '${roomId}', which no room in ` +
+              'this world declares. Each spawn entry names one of the rooms loaded ' +
+              'from game/rooms/.',
+          );
+        }
+      }
+
+      this.itemPrototypes.set(def.id, def);
+      this.itemSources.set(def.id, file);
+    }
+  }
+
   // The rooms with something to do on a pulse, for the engine's loop. The array
   // itself is handed out rather than copied: it is read on every beat and never
   // written after loading, and a fresh copy several times a second would be
@@ -275,6 +334,23 @@ export class WorldManager {
 
   getEnemyCount(): number {
     return this.enemyCount;
+  }
+
+  getItemPrototype(id: string): IItemDef | undefined {
+    return this.itemPrototypes.get(id);
+  }
+
+  // A copy, typed readonly, on getAllRooms()'s reasoning: the set of
+  // prototypes is the loaded world. It is read once per load — the engine
+  // walks it to decide what to seed — so the copy is paid for about as rarely
+  // as anything can be.
+  getItemPrototypes(): ReadonlyMap<string, IItemDef> {
+    return new Map(this.itemPrototypes);
+  }
+
+  // For the line loadWorld() writes at startup, without the copy above.
+  getItemPrototypeCount(): number {
+    return this.itemPrototypes.size;
   }
 }
 
@@ -500,6 +576,103 @@ function assertCharacterDef(
       `${file}: ${kind.label} '${id}' has ${describe(value.onInteract)} where its ` +
         'onInteract should be. onInteract(playerId, engine) is what the character does ' +
         'when a player interacts with them; leave it out for one that only talks.',
+    );
+  }
+}
+
+// The item equivalent of importRoomDef, separate for the reason
+// importCharacterDef is: the three differ in what they assert and in every
+// word of what they say when it fails, which is most of what any of them does.
+async function importItemDef(file: string): Promise<IItemDef> {
+  let module: unknown;
+
+  try {
+    // A file URL, not the path, for the reason the other importers convert
+    // one: import() takes a module specifier, and an absolute Windows path
+    // reads as one with a protocol on the front.
+    module = await import(pathToFileURL(file).href);
+  } catch (error) {
+    throw new Error(`Could not load item definition ${file}: ${messageOf(error)}`, {
+      cause: error,
+    });
+  }
+
+  if (typeof module !== 'object' || module === null || !('default' in module)) {
+    throw new Error(
+      `${file} has no default export. An item file exports one IItemDef as its ` +
+        'default export: `export default myItem;`.',
+    );
+  }
+
+  const def = module.default;
+  assertItemDef(def, file);
+  return def;
+}
+
+// The same reason the other two asserts exist: Node type-strips game/, so a
+// definition reaches the loader having passed no check at all. It checks the
+// fields whose wrong value would corrupt the world in silence and only those —
+// `description` and `image` are left alone here as they are everywhere, since
+// a number where prose belongs renders as a number the creator sees.
+function assertItemDef(value: unknown, file: string): asserts value is IItemDef {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    throw new Error(
+      `${file} default-exports ${describe(value)}, not an item definition. An item ` +
+        'file exports one IItemDef object as its default export.',
+    );
+  }
+
+  // The id keys the prototypes and is what every stored instance names, so an
+  // item without one cannot be held, paired or reported about.
+  if (!('id' in value) || typeof value.id !== 'string' || value.id.trim() === '') {
+    throw new Error(
+      `${file} default-exports an item with no id. An item definition needs a ` +
+        'non-empty string id, unique across game/items/.',
+    );
+  }
+
+  const id = value.id;
+
+  // The name is the item, twice over, exactly as it is for a character: it is
+  // what a client draws, and it is the only handle a player has on a thing
+  // lying on a floor.
+  if (!('name' in value) || typeof value.name !== 'string' || value.name.trim() === '') {
+    throw new Error(
+      `${file}: item '${id}' has no name. An item definition needs a non-empty string ` +
+        'name — it is what a client shows and what a player types to reach it.',
+    );
+  }
+
+  // spawn is read at load and seeds instances, so a wrong shape corrupts the
+  // world in silence: iterated, the string 'cave' is four spawn rooms of one
+  // letter each, none of them the cave.
+  if ('spawn' in value && value.spawn !== undefined) {
+    if (!Array.isArray(value.spawn)) {
+      throw new Error(
+        `${file}: item '${id}' has ${describe(value.spawn)} where its spawn should be. ` +
+          'spawn lists the ids of the rooms this item starts in; leave it out for one ' +
+          'that only exists where something places it.',
+      );
+    }
+
+    for (const roomId of value.spawn) {
+      if (typeof roomId !== 'string' || roomId.trim() === '') {
+        throw new Error(
+          `${file}: item '${id}' has a spawn entry that does not name a room. Each ` +
+            'spawn entry is the id of a room loaded from game/rooms/.',
+        );
+      }
+    }
+  }
+
+  // portable decides what takeItem refuses, through `portable ?? true` — so
+  // the string 'false' would read as an item anybody can pocket, which is the
+  // start-flag mistake with a heavier ending.
+  if ('portable' in value && value.portable !== undefined && typeof value.portable !== 'boolean') {
+    throw new Error(
+      `${file}: item '${id}' has portable set to ${describe(value.portable)}, not a ` +
+        'boolean. portable: false marks an item a take refuses; leave it out for one ' +
+        'that can be picked up.',
     );
   }
 }
