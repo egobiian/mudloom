@@ -273,6 +273,13 @@ export class ConnectionHandler {
   // welcome could not be delivered is one nobody can reach, and kept in the
   // room they would stand there as a ghost. Once a player is in, a throw costs
   // a message and not the session, which is what this method is for.
+  //
+  // The inventory that goes out behind a welcome is on this side of that line,
+  // not with the welcome it follows. By the time it is sent the handshake has
+  // been answered and the player is seated — indexed, placed, their name held
+  // — so nothing about them is unreachable if it fails. What they lose is the
+  // contents of one panel until their first take or drop, which is a message's
+  // worth of damage and not a session's.
   deliver(player: Player, message: ServerMessage): void {
     try {
       player.connection.send(message);
@@ -466,6 +473,30 @@ export class ConnectionHandler {
       },
     });
 
+    // Immediately behind the welcome, because inventory:update is otherwise
+    // only sent when a holder changes: a player who logged out carrying
+    // something would sit there with an empty pack on their screen until their
+    // first take or drop. This is one of the two sites that seat a session —
+    // it covers both a new player and one resumed from the store — and the
+    // takeover below is the other.
+    //
+    // Sent even when the list is empty. The message replaces what the client
+    // holds rather than merging into it, so a client told nothing is a client
+    // that knows it carries nothing, and one rule that always holds is worth
+    // more than a special case that has to be kept in step with it.
+    //
+    // Through deliver() and not the connection, unlike the welcome it follows.
+    // The line between the two is drawn at the handshake rather than at the end
+    // of this method: above, a welcome that cannot be delivered leaves a player
+    // nobody can reach, so the close is the right end for it; here, the player
+    // is already seated and a transport that throws costs them a panel until
+    // their first take or drop. Answering that with a closed session would end
+    // a run over a message.
+    this.deliver(player, {
+      type: 'inventory:update',
+      data: player.getItems().map((item) => item.toPublic()),
+    });
+
     // The newcomer left out, whose own view of this arrived above. No `origin`:
     // it is absent exactly when a player spawns into the world rather than
     // walking in from somewhere (§6.3) — which is what returning to the room
@@ -563,6 +594,16 @@ export class ConnectionHandler {
         protocol: PROTOCOL_VERSION,
         message: `Welcome back to ${this.worldName}, ${player.username}.`,
       },
+    });
+
+    // Behind this welcome as it is behind the join's, and for the reason given
+    // there. Nothing moved on this side — the Player survived the reconnection
+    // with its items still on it — but the client that arrived holds nothing
+    // at all, and a session is only seated three ways, so each of them says
+    // what the player is carrying rather than two of them and a gap.
+    this.deliver(player, {
+      type: 'inventory:update',
+      data: player.getItems().map((item) => item.toPublic()),
     });
 
     this.logger.info('Player resumed a session', { player: player.username, room: room.id });

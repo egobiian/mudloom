@@ -1,7 +1,7 @@
 import { createServer } from 'node:net';
 import type { Server, Socket } from 'node:net';
 
-import type { IRoomState } from '@mudloom/shared';
+import type { IItemPublic, IRoomState } from '@mudloom/shared';
 
 import type {
   IPlayerConnection,
@@ -312,6 +312,24 @@ class TelnetConnection implements IPlayerConnection {
         this.write(renderRoom(message.data));
         return;
 
+      case 'inventory:update':
+        // Printed, and the alternative was to say nothing at all. A client with
+        // a screen answers this by redrawing a panel, and a panel is precisely
+        // what a stream of text does not have — so the only two things this
+        // transport can do with the message are print it or drop it. Dropped,
+        // what a player carries would be unreachable here altogether: this
+        // message is the whole of what the engine ever says about an inventory,
+        // and no command exists to ask the question a second way.
+        //
+        // What that costs is admitted rather than left to be discovered. It now
+        // lands behind every welcome and after every take and drop, and a take
+        // already reprints the whole room because room:update goes to the room
+        // the taker is standing in — so this line arrives under a block the
+        // player has just read. One line against a player who cannot see their
+        // own hands, and the line is what a renderer would learn to trim first.
+        this.write(renderInventory(message.data));
+        return;
+
       case 'room:playerJoined': {
         const origin = message.data.origin;
         this.write(
@@ -503,6 +521,28 @@ function renderRoom(room: IRoomState): string {
   }
 
   return lines.join(EOL);
+}
+
+// What a player carries, as one line, and labelled the way this file already
+// labels the exits and the occupants of a room: the message is the whole
+// inventory rather than what changed, so the line replaces whatever the last
+// one said exactly as a redrawn panel would.
+//
+// The empty list is printed too, and that is the case worth stating. Skipped,
+// the line naming the last item a player dropped would stay on their screen as
+// the answer to a question the engine has since corrected — which is the one
+// thing an authoritative message exists to prevent, and it is at its emptiest
+// that it matters most.
+//
+// Names and nothing else. Two instances of one prototype read as the same name
+// twice: protoId is on each of them so that a client can group interchangeable
+// copies, and grouping them is a renderer's work this transport has none of.
+function renderInventory(items: readonly IItemPublic[]): string {
+  if (items.length === 0) {
+    return 'Carrying: nothing';
+  }
+
+  return `Carrying: ${items.map((item) => item.name).join(', ')}`;
 }
 
 // A real telnet client opens by negotiating options — IAC, byte 255, and what

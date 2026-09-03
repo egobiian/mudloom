@@ -15,6 +15,7 @@ import type {
   MoveResult,
   TakeResult,
 } from '@mudloom/shared';
+import { matchByName } from '@mudloom/shared';
 
 import { CommandLoader } from '../commands/CommandLoader.js';
 import { CommandParser } from '../commands/CommandParser.js';
@@ -1254,10 +1255,15 @@ export class GameEngine implements IEngineAPI {
     return { status: 'interacted', character: character.toPublic() };
   }
 
-  // The three below read the mirror loadItemInstances dealt out — floor
-  // instances to their rooms, carried ones to the sessions and the offline
-  // keeping — so every answer is a memory read, and nothing here ever asks
-  // the store where something is.
+  // The three below stand on the mirror loadItemInstances dealt out — floor
+  // instances to their rooms, carried ones to the sessions and to the offline
+  // keeping — and every question they answer is a memory read: nothing here
+  // ever asks the store where anything is. Two of them also change that
+  // mirror, and they change it in performMove's order — memory first, then the
+  // row behind it handed to the queue, then the people who can see the
+  // difference told. The store is written through and never read back, which
+  // is what lets these stay synchronous by contract like everything else on
+  // IEngineAPI.
 
   getInventory(playerId: string): IItemPublic[] | undefined {
     // Undefined for a player who is gone, a list for one who is here — the
@@ -1271,8 +1277,16 @@ export class GameEngine implements IEngineAPI {
   }
 
   takeItem(playerId: string, target: string): TakeResult {
-    const player = this.connections?.getPlayer(playerId);
-    if (player === undefined) {
+    const connections = this.connections;
+
+    // performMove's own opening guard, covering its two cases: a player who
+    // disconnected between typing a name and this running, and a take asked
+    // for on an engine that is not started. Both are nobody to hand anything
+    // to and nobody to answer. The handler goes into a local as it does there,
+    // because a field cannot stay narrowed across the two messages at the
+    // bottom that are sent through it.
+    const player = connections?.getPlayer(playerId);
+    if (connections === undefined || player === undefined) {
       return { status: 'no-player' };
     }
 
@@ -1289,24 +1303,124 @@ export class GameEngine implements IEngineAPI {
       return { status: 'broken-world' };
     }
 
-    // What the floor actually holds, which the mirror now answers truthfully.
-    // target still goes unexamined: resolving it and acting on the resolution
-    // are one operation — a match this method could not carry out would be
-    // answered with a lie whichever status carried it — and that operation is
-    // the take itself, which arrives whole.
-    return { status: 'not-found', present: room.getItems().map((item) => item.name) };
+    // The floor read once, because both the match and the miss below are
+    // about the same list. matchByName and never a comparison written here,
+    // which is what makes a name reach an item by the rules it reaches a
+    // character by in interactWith: two instances of one prototype share a
+    // name and are interchangeable, so the first match is as right as any
+    // other.
+    const floor = room.getItems();
+    const item = matchByName(floor, target);
+    if (item === undefined) {
+      // What is actually lying there, which is the whole reason this is a
+      // union and not a nullable item: it lets a command answer the name that
+      // missed with the names that would not have. Names and not ids, because
+      // a name is the currency the player paid in.
+      return { status: 'not-found', present: floor.map((lying) => lying.name) };
+    }
+
+    if (!item.portable) {
+      // Refused above every line that changes anything, so nothing moves: no
+      // list is touched, no row is queued and nobody is told. The item they
+      // named rides back with the refusal, because a fixed feature of a room
+      // is still something they can see — the answer owed is "not that one",
+      // never "there is nothing like that".
+      return { status: 'not-portable', item: item.toPublic() };
+    }
+
+    // Both lists in memory first, and both of them, so the instance is never
+    // in two places or in none: the mirror is what every read above answers
+    // from, and the row below only records what it already says.
+    room.removeItem(item.id);
+    player.addItem(item);
+
+    // Queued rather than awaited, because this method is synchronous by
+    // contract and every command in game/ depends on that. What it costs is
+    // named in WriteQueue's own comment: a failure is logged with the ids
+    // below, and until the next start memory and storage disagree about who
+    // holds this one instance.
+    this.writes?.enqueue('items.setHolder', { item: item.id, player: player.id }, async () => {
+      await this.stores.items.setHolder(item.id, { kind: 'player', id: player.id });
+    });
+
+    // The source before the destination — here the room, then the pack. Order
+    // is preserved per connection, so a client redrawing between the two never
+    // sees one object in two places at once; it sees it briefly in neither,
+    // which is what a thing in transit looks like, and the second message
+    // settles it. Reversed, the same client would draw the object in a hand
+    // and on the floor at once, which is a state the world never had.
+    //
+    // Nobody is left out of the room:update, the taker included: the floor
+    // they are all standing on is what changed, and their own view of it is
+    // the same state as everybody else's. The inventory goes to them alone —
+    // what somebody carries is theirs to see.
+    connections.sendToRoom(room.id, { type: 'room:update', data: connections.stateOf(room) });
+    connections.deliver(player, {
+      type: 'inventory:update',
+      // The whole inventory rather than the one item that moved, which is that
+      // message's own rule: a client that missed one of these is put right by
+      // the next.
+      data: player.getItems().map((carried) => carried.toPublic()),
+    });
+
+    return { status: 'taken', item: item.toPublic() };
   }
 
   dropItem(playerId: string, target: string): DropResult {
-    const player = this.connections?.getPlayer(playerId);
-    if (player === undefined) {
+    const connections = this.connections;
+
+    const player = connections?.getPlayer(playerId);
+    if (connections === undefined || player === undefined) {
       return { status: 'no-player' };
     }
 
-    // carried is the truth of the inventory mirror, and target goes
-    // unexamined for takeItem's reason: the resolution and the move it
-    // answers arrive together, as the drop itself.
-    return { status: 'not-carried', carried: player.getItems().map((item) => item.name) };
+    // The room resolved before the target is looked at, mirroring takeItem and
+    // not only for the symmetry: a player standing nowhere the world declares
+    // has no floor to put anything down on, so no name they could type would
+    // work. Answered after the match, a broken world would come back as
+    // not-carried and send them off to try another name — a lie, and one that
+    // costs them the second guess as well.
+    const roomId = player.currentRoomId;
+    const room = roomId === undefined ? undefined : this.world.getRoom(roomId);
+    if (room === undefined) {
+      this.logger.error('Cannot drop for a player who is not in a room this world declares', {
+        player: player.username,
+        room: roomId,
+      });
+      return { status: 'broken-world' };
+    }
+
+    // Matched against what they are carrying rather than against the floor,
+    // which is the whole of the reversal. No portability question on this
+    // side: portable is what a floor refuses to give up, and anything in a
+    // hand answered it on the way in.
+    const held = player.getItems();
+    const item = matchByName(held, target);
+    if (item === undefined) {
+      // present's counterpart, and it pays in the same currency: the names of
+      // what they are really holding, so a command can answer the name that
+      // missed with the ones that would not have.
+      return { status: 'not-carried', carried: held.map((carried) => carried.name) };
+    }
+
+    player.removeItem(item.id);
+    room.addItem(item);
+
+    this.writes?.enqueue('items.setHolder', { item: item.id, room: room.id }, async () => {
+      await this.stores.items.setHolder(item.id, { kind: 'room', id: room.id });
+    });
+
+    // The source before the destination again, which on a drop puts the pack
+    // first and the room second — the mirror image of the take, for the reason
+    // given there: between the two messages the object is in neither place,
+    // and never in both.
+    connections.deliver(player, {
+      type: 'inventory:update',
+      data: player.getItems().map((carried) => carried.toPublic()),
+    });
+    connections.sendToRoom(room.id, { type: 'room:update', data: connections.stateOf(room) });
+
+    return { status: 'dropped', item: item.toPublic() };
   }
 
   // The registry's own frozen list, rebuilt on registration rather than per

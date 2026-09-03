@@ -1,6 +1,7 @@
 import type {
   ChatMessage,
   GameOutput,
+  IItemPublic,
   IRoomState,
   JoinRejection,
   PlayerNotification,
@@ -40,6 +41,12 @@ export type ServerMessage =
   | { type: 'game:output'; data: GameOutput }
   | { type: 'room:chat'; data: ChatMessage }
   | { type: 'room:update'; data: IRoomState }
+  // The whole inventory rather than what changed, which is room:update's rule
+  // applied to what a player carries: a client that missed one of these is put
+  // right by the next, instead of holding a list only a delta nobody kept could
+  // correct. Sent to one player and never to a room — what somebody carries is
+  // theirs to see, and the floor they took it from is what room:update reports.
+  | { type: 'inventory:update'; data: IItemPublic[] }
   | { type: 'room:playerJoined'; data: PlayerNotification }
   | { type: 'room:playerLeft'; data: PlayerNotification }
   // The one member with no `data`, and the absence is the contract's rather
