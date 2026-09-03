@@ -520,6 +520,32 @@ function renderRoom(room: IRoomState): string {
     lines.push(`Here: ${present.join(', ')}`);
   }
 
+  // Last, below the occupants, and the position is the decision. The two
+  // messages that move an item both end on the line naming where it ended up: a
+  // take fans out room:update and then sends the taker their inventory, so the
+  // last line they read is `Carrying:`; a drop sends that inventory first and
+  // the room second, so the last line they read is this one. Whichever way the
+  // thing went, the bottom of what just printed says where it is now.
+  //
+  // Read at all because it was not: IRoomState has carried `items` since the
+  // item contract landed and nothing here ever looked at the field, so the floor
+  // was invisible on this transport and a take reprinted a room without the one
+  // thing about it that had changed. Nothing failed, and that is the shape of
+  // the hazard — the closed union stops this file compiling the day a message is
+  // added to it, while a field added to a payload it already renders goes
+  // unmissed.
+  //
+  // Names only, so two identical swords name the same thing twice, for the
+  // reason renderInventory gives. Omitted while the list is empty, like the two
+  // lines above it and unlike `Carrying: nothing`: the whole block is rewritten
+  // on every room:update, so a line absent here leaves no stale one standing.
+  if (room.items.length > 0) {
+    // `Items:` rather than a word for a floor. The state says these things are
+    // in the room and never where in it, and a label that put them underfoot
+    // would be this transport describing a world it cannot see.
+    lines.push(`Items: ${room.items.map((item) => item.name).join(', ')}`);
+  }
+
   return lines.join(EOL);
 }
 
