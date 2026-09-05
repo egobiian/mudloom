@@ -317,9 +317,13 @@ class TelnetConnection implements IPlayerConnection {
         // a screen answers this by redrawing a panel, and a panel is precisely
         // what a stream of text does not have — so the only two things this
         // transport can do with the message are print it or drop it. Dropped,
-        // what a player carries would be unreachable here altogether: this
-        // message is the whole of what the engine ever says about an inventory,
-        // and no command exists to ask the question a second way.
+        // what a player carries would be reachable only through a world that
+        // happened to write a command for asking. The world beside this file
+        // does — `inventory` — but that is a file a creator is free to delete,
+        // and a transport that renders nothing on its own would then be hiding
+        // a player's own hands on the strength of somebody else's decision.
+        // This message is the whole of what the *engine* says about an
+        // inventory, and that is the part this file can rely on.
         //
         // What that costs is admitted rather than left to be discovered. It now
         // lands behind every welcome and after every take and drop, and a take
