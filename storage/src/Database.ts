@@ -79,17 +79,34 @@ export class Database {
 
     const handle = new DatabaseSync(this.dbPath);
 
-    // Both before any migration and both outside a transaction, which is where
-    // SQLite requires them. WAL lets a reader and the writer work at once and
-    // survives a crash without the reader's copy of the file; on ':memory:' it
-    // is quietly ignored, since a database with no file has no journal to keep.
-    handle.exec('PRAGMA journal_mode = WAL');
-    // Off by default in SQLite, every time, per connection. Set here so that the
-    // day the schema declares a reference, the reference is enforced rather than
-    // decorative.
-    handle.exec('PRAGMA foreign_keys = ON');
+    let applied: number;
+    try {
+      // Both before any migration and both outside a transaction, which is where
+      // SQLite requires them. WAL lets a reader and the writer work at once and
+      // survives a crash without the reader's copy of the file; on ':memory:' it
+      // is quietly ignored, since a database with no file has no journal to keep.
+      handle.exec('PRAGMA journal_mode = WAL');
+      // Off by default in SQLite, every time, per connection. Set here so that the
+      // day the schema declares a reference, the reference is enforced rather than
+      // decorative.
+      handle.exec('PRAGMA foreign_keys = ON');
 
-    const applied = this.migrate(handle);
+      applied = this.migrate(handle);
+    } catch (error) {
+      // The field below is still unassigned, which is right for state — the
+      // next open() starts over — but unassigned does not release the
+      // connection: leaked, it keeps the file's WAL locks, and the retry that
+      // "starts over" would stack a second connection against a file the first
+      // never let go of.
+      try {
+        handle.close();
+      } catch {
+        // Nothing: a close that fails on a connection this broken has nothing
+        // to add, and an error thrown here would replace the one below, which
+        // is the one that says what actually failed.
+      }
+      throw error;
+    }
 
     // Assigned last, so a database that threw halfway through its migrations
     // leaves this closed rather than half-open: the next open() then starts from
@@ -198,7 +215,17 @@ export class Database {
       handle.exec(`PRAGMA user_version = ${MIGRATIONS.length}`);
       handle.exec('COMMIT');
     } catch (error) {
-      handle.exec('ROLLBACK');
+      // The ROLLBACK can itself throw — SQLite rolls some failures back on its
+      // own and then has no transaction left to undo — and a throw here would
+      // replace the migration's error with a transaction complaint, sending
+      // the creator hunting the wrong bug. Swallowed, so what propagates is
+      // what the failed statement actually said.
+      try {
+        handle.exec('ROLLBACK');
+      } catch {
+        // Nothing: either the transaction is already gone and there is nothing
+        // to undo, or the connection is broken and the rethrow below says so.
+      }
       throw error;
     }
 
