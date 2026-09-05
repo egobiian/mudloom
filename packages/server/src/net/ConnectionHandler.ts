@@ -105,8 +105,23 @@ export class ConnectionHandler {
   // for exactly the length of those awaits, so a name is in here for less than
   // one turn of the loop and never for the length of a session.
   //
-  // Names and not connections, because what is being claimed is the name.
+  // Names and not connections, because what is being claimed is the name; the
+  // connection itself is marked in the pair below, which watch the same window
+  // from the other side.
   private readonly joining = new Set<string>();
+  // The connections those joins are being awaited for, and the deaths among
+  // them. During the awaits, byConnection does not hold the connection yet, so
+  // the one disconnected() the transport promises (obligation 1 in
+  // transport.ts) would resolve to nobody — and never come again. The join,
+  // resuming, would then seat a session behind a dead socket: a name answering
+  // `name-taken` for nobody, a ghost in the occupant list, an inventory moved
+  // onto a player nothing can reach. So a death that lands in the window is
+  // recorded here instead of dropped, and the join reads the record before it
+  // indexes anything. Both entries live exactly as long as the join's awaits:
+  // the finally that releases the name clears them, completed or failed, so
+  // neither can outlive the attempt it belongs to.
+  private readonly joiningConnections = new Set<IPlayerConnection>();
+  private readonly diedJoining = new Set<IPlayerConnection>();
 
   constructor(options: ConnectionHandlerOptions) {
     this.world = options.world;
@@ -189,6 +204,11 @@ export class ConnectionHandler {
   // quit command, the client's Exit button — closes the connection and arrives
   // here, because teardown in two places runs onLeave twice and broadcasts the
   // departure twice (§8.1). Contained for the same reason received() is.
+  //
+  // It also arrives exactly once per connection (obligation 1 in transport.ts),
+  // which is why a death this cannot resolve through byConnection — a join
+  // still waiting on the store — is recorded for that join to read rather than
+  // dropped: there is no second call coming to catch what this one missed.
   disconnected(connection: IPlayerConnection): void {
     try {
       this.leave(connection);
@@ -316,8 +336,11 @@ export class ConnectionHandler {
     this.byPlayerId.clear();
     this.byFoldedName.clear();
     // With them, so a name a join was still waiting on the store for is not
-    // left claimed by an attempt that has nothing left to finish against.
+    // left claimed by an attempt that has nothing left to finish against — nor
+    // a connection left marked, nor a death left recorded, by one.
     this.joining.clear();
+    this.joiningConnections.clear();
+    this.diedJoining.clear();
   }
 
   // Asynchronous because the answer is in the store: whether this name has ever
@@ -344,7 +367,10 @@ export class ConnectionHandler {
     // invented: JoinRejection is for what a player can act on, and this is a
     // client bug. §13.3's "never a silent drop" is about a client stuck on the
     // login screen with nowhere to print an error; this one has its welcome.
-    if (this.byConnection.has(connection)) {
+    // The in-flight mark is checked beside the index because during a join's
+    // awaits the index does not hold this connection yet, and a second join
+    // slipping through the gap would seat two players behind one socket.
+    if (this.byConnection.has(connection) || this.joiningConnections.has(connection)) {
       this.logger.warn('Ignoring a second join on one connection', { connection: connection.id });
       return;
     }
@@ -387,13 +413,18 @@ export class ConnectionHandler {
     }
 
     this.joining.add(folded);
+    this.joiningConnections.add(connection);
     try {
       await this.admit(connection, username, folded);
     } finally {
       // Released once the player is indexed under their own name, or once the
       // attempt has failed — in a finally rather than at the end, so a store
-      // that throws does not leave a name claimed by a join that is over.
+      // that throws does not leave a name claimed by a join that is over. The
+      // connection's mark and any death recorded against it go the same way,
+      // so a join that completes normally leaks neither.
       this.joining.delete(folded);
+      this.joiningConnections.delete(connection);
+      this.diedJoining.delete(connection);
     }
   }
 
@@ -439,6 +470,24 @@ export class ConnectionHandler {
       });
       room = startRoom;
       await this.players.setRoom(stored.id, startRoom.id);
+    }
+
+    // Read the moment the awaits are over and before anything is touched: the
+    // connection may have died during any of them, and disconnected() — which
+    // could not find it in byConnection and will never be called for it again —
+    // left the death here instead. A join that went on would seat a session
+    // behind a dead socket: the folded name answering `name-taken` for nobody,
+    // a ghost standing in the occupant list, the offline inventory attached to
+    // a player nothing can reach. So nothing is indexed, no room is touched and
+    // no inventory moves; the name comes free through join()'s finally, and the
+    // rows written above stay, because they say only that this player exists
+    // and where they left off — true whether or not they got in.
+    if (this.diedJoining.has(connection)) {
+      this.logger.info('Abandoned a join: the connection died while the store answered', {
+        connection: connection.id,
+        player: stored.username,
+      });
+      return;
     }
 
     const player = new Player(stored, connection);
@@ -634,9 +683,19 @@ export class ConnectionHandler {
   private leave(connection: IPlayerConnection): void {
     const player = this.byConnection.get(connection);
 
-    // Either this connection never joined, or its player was taken over by a
-    // reconnection — which removed this entry on purpose.
     if (player === undefined) {
+      // A join still waiting on the store: the index does not hold this
+      // connection yet, and this call is the only notice of the death the
+      // transport will ever give (obligation 1 in transport.ts). Recorded so
+      // the join finds it when its awaits resume and abandons the seat — a
+      // silent return here is how a permanent ghost gets seated.
+      if (this.joiningConnections.has(connection)) {
+        this.diedJoining.add(connection);
+        return;
+      }
+
+      // Otherwise this connection never joined, or its player was taken over
+      // by a reconnection — which removed this entry on purpose.
       return;
     }
 
