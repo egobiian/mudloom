@@ -40,9 +40,17 @@ function commentBodies(source: string): string[] {
 }
 
 describe("the client's static game assets", () => {
-  it('ships the two default portraits', async () => {
+  it('ships a default drawing for every kind of thing a room can hold', async () => {
     const files = await readdir(assets);
-    expect(files.filter((file) => file.endsWith('.svg')).sort()).toEqual(['enemy.svg', 'npc.svg']);
+    // Named exactly rather than counted, so a file added here has to be
+    // declared a fallback on purpose: these are what a room panel draws when a
+    // definition carries no image of its own, and an asset that arrives without
+    // anything falling back to it is one nothing renders.
+    expect(files.filter((file) => file.endsWith('.svg')).sort()).toEqual([
+      'enemy.svg',
+      'item.svg',
+      'npc.svg',
+    ]);
   });
 
   it('holds no double hyphen inside a comment, which would end it early', async () => {

@@ -1,21 +1,30 @@
 import type { ReactNode } from 'react';
 
-import type { IEnemyPublic, INPCPublic, IPlayerPublic, IRoomState } from '@mudloom/shared';
+import type { IEnemyPublic, IItemPublic, INPCPublic, IPlayerPublic, IRoomState } from '@mudloom/shared';
+
+import { Inventory } from './Inventory.js';
 
 export interface SidebarProps {
   room: IRoomState;
+  // The player's own inventory, separate from the room: IRoomState carries
+  // what a room holds, and inventory:update carries what the player holds,
+  // two lists the server never merges into one.
+  inventory: IItemPublic[];
   onCommand: (input: string) => void;
 }
 
-// Who else is in the room, as the right column shows it: three sibling panels,
-// each with its count and its own accent.
+// Who else is in the room, plus what the player is carrying, as the right
+// column shows it: Inventory, then three sibling presence panels, each with
+// its count and its own accent.
 //
 // Not collapsible. The design has them always open, and a section that already
 // disappears when it is empty gains nothing from also being foldable — the fold
 // would only ever hide something the player asked to see.
-export function Sidebar({ room, onCommand }: SidebarProps) {
+export function Sidebar({ room, inventory, onCommand }: SidebarProps) {
   return (
     <>
+      <Inventory items={inventory} onCommand={onCommand} />
+
       {/* Players are listed and not clickable. `interact` searches characters —
           NPCs and enemies — so a click here would always come back "there is
           nobody called that", which is the control that is visible, pressable
@@ -29,10 +38,11 @@ export function Sidebar({ room, onCommand }: SidebarProps) {
         ))}
       </Presence>
 
-      {/* Both of these stay empty while game/npcs/ and game/enemies/ have
-          nothing in them, and an empty section is hidden rather than shown with a
-          zero: a heading over nothing tells the player about the engine's
-          roadmap instead of about the room they are standing in. */}
+      {/* Both of these are hidden rather than shown with a zero when a room
+          has none: a heading over nothing would describe the engine's
+          roster, not the room the player is standing in. game/npcs/ and
+          game/enemies/ are populated now, so this is a per-room emptiness,
+          not a permanent one. */}
       <Presence title="NPCs" accent="npcs" count={room.npcs.length}>
         {room.npcs.map((npc: INPCPublic) => (
           <InteractRow key={npc.id} name={npc.name} onCommand={onCommand} />
