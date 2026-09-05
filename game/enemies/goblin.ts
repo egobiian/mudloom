@@ -16,6 +16,12 @@ const PROVOCATION: Record<string, number> = {
   // Boots on grit and arms wide, in a place where the only thing that moves is
   // water. Whatever it makes of that, it is not being ignored.
   dance: 0.35,
+  // A hand going to the floor of a cave it lives in. More than a dance, which
+  // is loud and stays where it is, and less than walking up to speak: the
+  // player has bent down and put themselves within reach without ever looking
+  // this way. Whether what is being lifted was ever the goblin's is not a
+  // question this world answers — it is in here, and so is the goblin.
+  take: 0.45,
   // The one that closes the distance: somebody walking up to the edge of the
   // light and putting a voice on it. It answers more often than not, which is
   // as close to a warning as this world gives.
