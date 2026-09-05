@@ -247,6 +247,9 @@ export class WorldManager {
         );
       }
 
+      // A room repeated in spawn is deliberately not refused: each entry seeds
+      // one instance, so naming a room twice is how an author starts two of
+      // these there. Only the entry that answers to no room is a mistake.
       for (const roomId of def.spawn ?? []) {
         if (this.rooms.get(roomId) === undefined) {
           throw new Error(
