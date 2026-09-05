@@ -134,6 +134,15 @@ function report(
           'to pick up. That is a fault in this world, not a mistake of yours.',
       });
       return;
+
+    default: {
+      // Unreachable while every member of TakeResult has a case above:
+      // `result` is never here, and the assignment is what turns the next
+      // member added into a compile error in this file — instead of a switch
+      // that still compiles and answers the player nothing.
+      const unreported: never = result;
+      return unreported;
+    }
   }
 }
 
