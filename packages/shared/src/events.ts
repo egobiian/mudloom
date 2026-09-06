@@ -1,0 +1,88 @@
+import type { IItemPublic, IPlayerPublic, IRoomState } from './entities.js';
+
+// ── Payloads ────────────────────────────────────────
+
+// Bumped only when a change to these event maps breaks compatibility —
+// never on a release.
+export const PROTOCOL_VERSION = 1;
+
+export interface WelcomePayload {
+  room: IRoomState;
+  playerId: string;
+  // number, not the literal 1: the whole point is that the two sides can
+  // disagree about its value.
+  protocol: number;
+  message: string;
+}
+
+export type OutputType = 'narrative' | 'error' | 'system' | 'dialogue' | 'info' | 'combat';
+
+export interface GameOutput {
+  type: OutputType;
+  // Plain text, never interpreted as markup — that is what keeps a
+  // player-supplied username out of an injection site.
+  content: string;
+  from?: string;
+}
+
+export interface ChatMessage {
+  from: string;
+  message: string;
+  timestamp: number;
+}
+
+// The full public player, not a bare username: the client has to insert an
+// entry into IRoomState.players. origin/destination are the room's display
+// name, not its id — they exist to be printed.
+export interface PlayerNotification {
+  player: IPlayerPublic;
+  origin?: string;
+  destination?: string;
+}
+
+// Why a join did not happen. A union rather than a message string, so the
+// client can act on the case as well as print it. stale-client carries the
+// version the server expects, so the client can say what to do about it
+// rather than only that something is wrong.
+export type JoinRejection =
+  | { reason: 'name-taken' }
+  | { reason: 'invalid-name'; detail: string }
+  | { reason: 'stale-client'; expected: number };
+
+// ── Event Maps (socket.io typed events) ─────────────
+
+export interface ServerToClientEvents {
+  'game:welcome': (data: WelcomePayload) => void;
+  'game:rejected': (data: JoinRejection) => void;
+  'game:output': (data: GameOutput) => void;
+  'room:chat': (data: ChatMessage) => void;
+  'room:update': (data: IRoomState) => void;
+  // The whole inventory, authoritative and replacing what the client
+  // holds — the same rule room:update already follows for a room.
+  'inventory:update': (data: IItemPublic[]) => void;
+  'room:playerJoined': (data: PlayerNotification) => void;
+  'room:playerLeft': (data: PlayerNotification) => void;
+  // No payload: today a session only ends because the player asked, by
+  // quitting, so a reason field would be one nothing reads. A reason arrives
+  // with the first ending that needs telling apart from another — kicked, an
+  // idle timeout — and not before. Sent ahead of the close, so that a client
+  // is told the session is over rather than having to infer it from the shape
+  // of the closing — which is a thing every transport spells differently.
+  'game:ended': () => void;
+}
+
+export interface ClientToServerEvents {
+  // protocol is a handshake, not a version banner. The maps are shared at build
+  // time, so the two ends normally agree and this field does nothing; in
+  // production a cached client bundle outlives a deploy, and without the check
+  // the mismatch surfaces as undefined fields and silent failures.
+  //
+  // resumeId is the playerId from a previous game:welcome. socket.io reconnects
+  // on its own, and a reconnecting player can arrive before their old socket has
+  // died — the name is still held, by them — so the plain rule would answer
+  // name-taken and lock them out of their own character until a timeout they
+  // cannot see. A resumeId that does not match the name in hand is ignored, so
+  // it grants nothing a plain join would not.
+  'player:join': (data: { username: string; protocol: number; resumeId?: string }) => void;
+  'player:command': (data: { input: string }) => void;
+}

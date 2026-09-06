@@ -1,0 +1,132 @@
+import { join } from 'node:path';
+
+import { consoleLogger, GameEngine } from '@mudloom/server';
+
+import { makeSqliteStores } from '../storage/src/index.ts';
+import { SocketIOTransport } from '../transports/socketio/index.ts';
+
+// Anchored to the module, not the working directory: the latter changes with
+// the launch mode. This file runs as authored in every mode, so its own
+// location never moves.
+const root = join(import.meta.dirname, '..');
+
+// An environment variable is a string, so `??` alone is the wrong fallback: it
+// fires on `undefined` and nothing else, while an empty variable is just as
+// unset and reads as `''` — or, through `Number()`, as `0`, which is a real
+// port meaning "ask the OS for a free one". Both readers below treat absent
+// and empty as the same thing and fall back quietly, because neither asked for
+// anything. A value that was written but cannot be honoured is reported first:
+// an operator who put `PORT=abc` in a `.env` file wants to hear about it, not
+// to discover later that the engine has been serving somewhere else.
+
+function envText(name: string, fallback: string): string {
+  const value = process.env[name]?.trim();
+  if (!value) return fallback;
+  return value;
+}
+
+function envPort(name: string, fallback: number): number {
+  const value = process.env[name]?.trim();
+  if (!value) return fallback;
+  // A TCP port is an integer from 0 to 65535. Matching the digits rather than
+  // asking `Number()` keeps it from widening `1e3` or `0x10` into a port the
+  // operator never typed.
+  if (!/^\d+$/.test(value) || Number(value) > 65535) {
+    console.warn(`${name}="${value}" is not a port number (0-65535); using ${fallback}`);
+    return fallback;
+  }
+  return Number(value);
+}
+
+// One logger for the process, chosen here and handed to both the libraries that
+// have something to say. Neither the engine nor the store implementation picks
+// its own stream — a library that writes to stdout has taken a decision that was
+// not its to take — so the decision is made once, in the file that runs.
+const logger = consoleLogger;
+
+// The one file in the repository that names both the engine and a protocol, and
+// now the engine and a database as well. That is the arrangement rather than an
+// accident: the engine is handed the transports it runs on and the stores it
+// writes to, and never learns what either is made of, so choosing them is the
+// entry point's job.
+const engine = new GameEngine({
+  name: envText('MUD_NAME', 'Mudloom'),
+  gamePath: join(root, 'game'),
+  logger,
+  // Built here and handed over already open and already migrated, which is what
+  // lets loadWorld() read it below. The path gets the same treatment as the port
+  // — an environment variable with the repository's own default behind it — so a
+  // deployment that keeps its data on a mounted volume needs no edit to source.
+  // Anchored to this module like every other path here, and defaulting under
+  // data/, which .gitignore already ignores.
+  stores: makeSqliteStores({
+    dbPath: envText('MUD_DB_PATH', join(root, 'data', 'mudloom.db')),
+    logger,
+  }),
+  transports: [
+    new SocketIOTransport({
+      // Read one layer out from where it used to be, and otherwise unchanged: a
+      // port belongs to whoever opens one, and that is this transport.
+      port: envPort('PORT', 3000),
+      // This repository's client build. Resolved from `root` above, because
+      // where this monorepo puts its client is something this file knows and
+      // the engine has no business knowing.
+      clientPath: join(root, 'packages', 'client', 'dist'),
+    }),
+  ],
+});
+
+// How long the teardown gets before the process leaves anyway: enough for open
+// sockets to close, for the engine's write queue to drain and for the database
+// to close behind it, and inside the 10 seconds Docker and Kubernetes both wait
+// before sending SIGKILL.
+const GRACE_MS = 5000;
+
+// Wired here and not inside the engine: which signals a process answers, and
+// with what exit code, is the entry point's decision to make.
+let stopping = false;
+
+function shutdown(signal: string): void {
+  // An orchestrator that sends SIGTERM and then loses patience sends another. The
+  // first signal owns the shutdown and the rest are noted and dropped: a second
+  // teardown would close what the first is still closing.
+  if (stopping) {
+    console.warn(`Received ${signal} while already shutting down; ignoring`);
+    return;
+  }
+  stopping = true;
+
+  console.info(`Received ${signal}; shutting down`);
+
+  // Deliberately not unref()'d: its whole job is to still be there when nothing
+  // else is holding the loop open. A shutdown that hangs is worse than one that
+  // loses something, because the next step is somebody else's SIGKILL.
+  const grace = setTimeout(() => {
+    console.error(`Shutdown did not finish within ${GRACE_MS}ms; exiting anyway`);
+    process.exit(1);
+  }, GRACE_MS);
+
+  void engine
+    .stop()
+    .then(() => {
+      // Cleared first, so the clean path is not overtaken by the timer that
+      // would report it as a hang.
+      clearTimeout(grace);
+      process.exit(0);
+    })
+    .catch((error: unknown) => {
+      clearTimeout(grace);
+      // Reported and non-zero rather than left hanging: whoever sent the signal
+      // is owed an answer, and a teardown that failed is not a clean exit.
+      console.error('Shutdown failed', error);
+      process.exit(1);
+    });
+}
+
+// Registered before the world loads, because a signal can arrive during it:
+// stop() is safe on an engine that never started.
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGINT', () => shutdown('SIGINT'));
+
+await engine.loadWorld();
+await engine.start();

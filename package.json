@@ -1,0 +1,29 @@
+{
+  "name": "mudloom",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "engines": {
+    "node": ">=26"
+  },
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "prepare": "git rev-parse --git-dir >/dev/null 2>&1 && git config core.hooksPath .githooks || true",
+    "dev": "tsc --build && (trap 'kill 0' EXIT; tsc --build --watch --preserveWatchOutput & node --watch app/main.ts & npm run dev --workspace=@mudloom/client & wait)",
+    "build": "tsc --build && npm run build --workspace=@mudloom/client",
+    "start": "node app/main.ts",
+    "typecheck": "tsc --build && tsc -p app/tsconfig.json && tsc -p storage/tsconfig.json && tsc -p transports/tsconfig.json && tsc -p tests/tsconfig.json",
+    "test": "vitest run --passWithNoTests"
+  },
+  "dependencies": {
+    "socket.io": "^4.8.0"
+  },
+  "devDependencies": {
+    "@types/node": "^26.2.0",
+    "socket.io-client": "^4.8.3",
+    "typescript": "^7.0.2",
+    "vitest": "^4.1.10"
+  }
+}

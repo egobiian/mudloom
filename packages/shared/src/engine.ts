@@ -1,0 +1,145 @@
+import type { ICommandDef } from './commands.js';
+import type { IEnemyPublic, IItemPublic, INPCPublic, IPlayerPublic, IRoomState } from './entities.js';
+import type { ChatMessage, GameOutput } from './events.js';
+
+// What became of an attempted move. Three failures, not one boolean or a
+// nullable room, because each needs a different answer: no-exit carries the
+// room's real exits, so a command can tell the player where they can go
+// instead of only that they can't; no-player means they disconnected before
+// the move ran; broken-world means the world contradicts itself.
+//
+// scheduled is a fourth answer, and a different kind: not a failure but a
+// deferral, seen only by a hook, because only a hook runs inside a move
+// already in progress. A hook that moves the player is a feature — a
+// trapdoor, a current, a guard throwing somebody out — so calling
+// movePlayer from inside one does not nest a second move inside the first;
+// it is carried out on the next pulse instead, and the answer is "not
+// yet", not "no". A command never receives scheduled, since a command is
+// never itself running inside a move — which is why the exhaustive switch
+// a world command writes has to handle a case it can never see, and
+// should say so rather than look like an oversight. scheduled carries
+// nothing, because nothing has moved yet: there is no room to report, and
+// pretending otherwise is exactly what let a moved result go stale before
+// the caller read it.
+export type MoveResult =
+  | { status: 'moved'; room: IRoomState }
+  | { status: 'no-exit'; exits: string[] }
+  | { status: 'no-player' }
+  | { status: 'broken-world' }
+  | { status: 'scheduled' };
+
+// How a move should be carried out, beyond the move itself. announce sends
+// the destination's name — not its description, which room:update has
+// already delivered in full — as narrative output to the mover alone.
+// Unset, the move is silent, which is what a teleport or a trapdoor needs.
+export interface MoveOptions {
+  announce?: boolean;
+}
+
+// What became of an attempted interaction. Two failures, not one boolean or
+// a nullable character, because each needs a different answer: not-found
+// carries present, the names of who is actually standing there, so a
+// command can tell the player who they could have addressed instead of
+// only that the name failed — exactly as no-exit carries the room's real
+// exits. Names, not ids, because a player typed what they saw written in
+// the room, and what comes back has to answer in that same currency.
+// no-player means they disconnected before the command ran; broken-world
+// means the world contradicts itself.
+//
+// interacted is a fourth answer, and a different kind: not a failure but a
+// success, carrying the character reached and nothing more. By the time
+// this returns, the character has already been spoken to — how it answers
+// is that character's business, not the engine's — so the result exists
+// for a command to react to whether the interaction happened, not to
+// re-say what was said.
+export type InteractResult =
+  | { status: 'interacted'; character: INPCPublic | IEnemyPublic }
+  | { status: 'not-found'; present: string[] }
+  | { status: 'no-player' }
+  | { status: 'broken-world' };
+
+// What became of an attempted take. not-found carries present, the names
+// of what is actually in the room, for the same reason InteractResult's
+// not-found does: the player typed what they saw, and the answer has to
+// pay in that same currency. not-portable earns its own member rather
+// than folding into not-found, because a fixed feature of a room is still
+// something the player sees and can name — the answer has to be "not that
+// one", never "there is nothing like that". no-player means they
+// disconnected before the command ran; broken-world means the world
+// contradicts itself.
+export type TakeResult =
+  | { status: 'taken'; item: IItemPublic }
+  | { status: 'not-found'; present: string[] }
+  | { status: 'not-portable'; item: IItemPublic }
+  | { status: 'no-player' }
+  | { status: 'broken-world' };
+
+// dropItem's failures mirror takeItem's, with carried standing in for
+// present: the names of what the player is actually holding, so the
+// answer again names what they typed against what is really there.
+export type DropResult =
+  | { status: 'dropped'; item: IItemPublic }
+  | { status: 'not-carried'; carried: string[] }
+  | { status: 'no-player' }
+  | { status: 'broken-world' };
+
+// IEngineAPI is a surface of capabilities, not one method per shipped
+// command. It grows a method at a time, as the engine gains more to offer
+// the world — never ahead of the first world-authored command with a
+// reason to call it.
+export interface IEngineAPI {
+  sendTo(playerId: string, output: GameOutput): void;
+  broadcastToRoom(roomId: string, output: GameOutput): void;
+
+  // Undefined, not thrown. A player can disconnect between a command
+  // arriving and it executing, and that is ordinary operation for a command
+  // to handle — not an exception a command author has to guard against.
+  getPlayer(playerId: string): IPlayerPublic | undefined;
+  getPlayerRoomId(playerId: string): string | undefined;
+
+  // The room as data, and deliberately nothing more. There is no
+  // describeRoom: how a room reads is the world's to write, and IRoomState
+  // is already exactly what every client receives on room:update.
+  getRoom(roomId: string): IRoomState | undefined;
+
+  // Chat transport, not a clock: the caller builds the ChatMessage,
+  // timestamp included, and owns when the message happened.
+  broadcastChat(roomId: string, chat: ChatMessage): void;
+
+  // The whole move: validating the exit, updating both rooms' occupant
+  // lists, and pushing the new room state to the mover. A room's
+  // occupant list is now the whole record of who is there, and messages
+  // find a player by walking it — so a command that performed one piece
+  // of this would have to touch that bookkeeping itself, and keeping it
+  // out of world-authored code is what this interface is for.
+  movePlayer(playerId: string, direction: string, options?: MoveOptions): MoveResult;
+
+  // The whole interaction: resolving target against who is actually in the
+  // player's room, then running the world's own hook for what that
+  // character does in answer. Resolving the name is matchByName's job, not
+  // a findCharacterIn added here — a command never has to walk the room
+  // itself to reach it.
+  interactWith(playerId: string, target: string): InteractResult;
+
+  // Undefined for a player who is gone, the same as every other reader on
+  // this interface — a disconnect between a command arriving and running
+  // is ordinary operation, not a case this has to tell apart from an
+  // inventory that is simply empty.
+  getInventory(playerId: string): IItemPublic[] | undefined;
+
+  // The whole take: resolving target against what is actually in the
+  // player's room, refusing anything that answers not-portable, then
+  // moving the instance from the room to the player's inventory.
+  // Resolving the name is matchByName's job, the same as interactWith.
+  takeItem(playerId: string, target: string): TakeResult;
+
+  // The whole drop, the reverse of takeItem: resolving target against what
+  // the player is carrying rather than what the room holds, then moving
+  // the instance back.
+  dropItem(playerId: string, target: string): DropResult;
+
+  // readonly so a command handed this API cannot register or remove
+  // commands through it. The engine's own help reads the registry directly;
+  // this exists for the help a world writes to replace it.
+  getCommands(): readonly ICommandDef[];
+}

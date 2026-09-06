@@ -1,0 +1,1470 @@
+import { join } from 'node:path';
+import { clearInterval, setInterval } from 'node:timers';
+
+import type {
+  ChatMessage,
+  DropResult,
+  GameOutput,
+  ICommandDef,
+  IEngineAPI,
+  IItemPublic,
+  InteractResult,
+  IPlayerPublic,
+  IRoomState,
+  MoveOptions,
+  MoveResult,
+  TakeResult,
+} from '@mudloom/shared';
+import { matchByName } from '@mudloom/shared';
+
+import { CommandLoader } from '../commands/CommandLoader.js';
+import { CommandParser } from '../commands/CommandParser.js';
+import { CommandRegistry } from '../commands/CommandRegistry.js';
+import { createHelp } from '../commands/session/help.js';
+import { createQuit } from '../commands/session/quit.js';
+import { createWho } from '../commands/session/who.js';
+import { isHookRunning } from '../entities/entity-hooks.js';
+import { Item } from '../entities/Item.js';
+import type { Player } from '../entities/Player.js';
+import type { ILogger } from '../logging/logger.js';
+import { consoleLogger } from '../logging/logger.js';
+import { ConnectionHandler } from '../net/ConnectionHandler.js';
+import type { ITransport, ITransportHost } from '../net/transport.js';
+import type { IStores } from '../persistence/stores.js';
+import { WriteQueue } from '../persistence/WriteQueue.js';
+import { findCharacterIn } from '../world/characters.js';
+import { resolveDirection } from '../world/directions.js';
+import { WorldManager } from '../world/WorldManager.js';
+
+// How many moves in a row the world may make for a player who has not moved
+// themselves. A chain costs a whole pulse a step now that a hook's move waits
+// for the next one, so this is a length in time as much as in rooms: forty is
+// ten seconds of being carried at the default rate, which is longer than any
+// ride a world writes on purpose — one meaning to take a player forty rooms is
+// describing a journey it should move them to the end of — and short enough
+// that two rooms throwing a player between them stop while the creator who
+// started the server is still watching the screen that showed it.
+const MAX_CONSECUTIVE_WORLD_MOVES = 40;
+
+// The heartbeat, in milliseconds. Every rhythm a world has is counted in these:
+// a long period — regeneration, weather, a wandering NPC — is a rule about one
+// particular game, so a world builds its own by counting pulses rather than
+// asking the engine for a second clock. 250ms is four a second, which is fast
+// enough that a delayed effect lands while the player is still looking at what
+// caused it, and slow enough that a world doing real work on every one is not
+// pressed for time.
+const DEFAULT_PULSE_MS = 250;
+
+// The ceiling a Node timer holds: the delay goes into a signed 32-bit integer of
+// milliseconds, roughly 24 days. It is not a rate anyone would choose, and it is
+// here for what Node does with a larger one — warn on stderr and fall back to
+// 1ms, turning the slowest world ever configured into the fastest.
+const MAX_PULSE_MS = 2_147_483_647;
+
+// The engine's own options, which is why they live here and not in
+// @mudloom/shared: the world's name, a path on the server's disk, the rate the
+// world beats at and the transports it is reachable through are none of the
+// client's business. It grows one field at a time, as the code that reads a
+// field arrives.
+export interface GameEngineConfig {
+  name: string;
+  gamePath: string;
+  // Required, and with no default. A default would mean this file importing an
+  // implementation and choosing a protocol on the caller's behalf, which is the
+  // whole of what the seam in net/transport.ts exists to prevent: the engine
+  // declares what it needs from a transport and is handed one, exactly as it is
+  // handed its stores below.
+  //
+  // An empty list is legal and works. An engine nobody can reach still loads a
+  // world, beats it and answers every question asked of it in process — that is
+  // ordinary state, not a failure, and it is what a test that drives the engine
+  // directly passes.
+  transports: readonly ITransport[];
+  // Required, and with no default, for the reason `transports` has none: a
+  // default would be this file importing an implementation and choosing where
+  // the caller's data lives. The engine declares what it needs from a store in
+  // persistence/stores.ts and is handed one — already opened and already
+  // migrated, so loadWorld() receives something that works — and it never learns
+  // what is underneath.
+  stores: IStores;
+  // Defaulted rather than required, so the template runs unconfigured; replaced
+  // by anyone who wants levels, structured fields or silence under test.
+  logger?: ILogger;
+  // The creator's, and it belongs with the engine's own options rather than in
+  // the world files: a contemplative game and a nervous one do not beat at the
+  // same rate, and nothing the world declares can be read before an engine
+  // exists to read it.
+  pulseMs?: number;
+}
+
+// A move a hook asked for, waiting for the pulse that will carry it out. The
+// three arguments as they were given and not a destination worked out in
+// advance: a pulse is a whole beat away, in which the player may disconnect or
+// be moved somewhere else entirely, so what is replayed is the request and the
+// room it leads to is decided when it runs.
+interface ScheduledMove {
+  playerId: string;
+  direction: string;
+  // Required, with the undefined in the type rather than in the question mark.
+  // Under exactOptionalPropertyTypes an absent property and one holding
+  // undefined are different things, and this has to carry the argument exactly
+  // as the hook gave it — "no options at all" included, which is what
+  // undefined forwards as. Declared optional it would say the same and cost a
+  // conditional spread to build.
+  options: MoveOptions | undefined;
+}
+
+export class GameEngine implements IEngineAPI {
+  private readonly name: string;
+  private readonly gamePath: string;
+  private readonly logger: ILogger;
+  private readonly pulseMs: number;
+  // The caller's objects, held for the life of the engine rather than for the
+  // length of a run: they were chosen and built before this engine existed, and
+  // a run is only what start() and stop() do to them. Possibly none, which is an
+  // engine nothing can reach.
+  private readonly transports: readonly ITransport[];
+  // The caller's too, and held the same way: built and opened before this engine
+  // existed, so a run is only what start() and stop() do to it.
+  private readonly stores: IStores;
+  // The queue for the writes that happen inside a synchronous IEngineAPI method.
+  // Per run, like the session index below and for the same reason: it drains
+  // into the stores this run opened, and one carried across a stop() would hold
+  // writes whose turn came after they had closed.
+  private writes: WriteQueue | undefined = undefined;
+  // Built empty and filled by loadWorld(), so an engine that has not loaded
+  // holds a world with no rooms rather than no world at all.
+  private readonly world = new WorldManager();
+  // The whole vocabulary of this engine, the three defaults registered into it
+  // below and the world's added by the loader during loadWorld(). It outlives
+  // stop(): what a world can be told to do is a fact about the world, not about
+  // whether anything is listening, exactly as the rooms are.
+  private readonly commands = new CommandRegistry();
+  // Built in the constructor because it needs the logger. It reads the registry
+  // above rather than a copy, so being built before a single command registers
+  // costs nothing: it resolves every one the loader adds later just the same.
+  private readonly parser: CommandParser;
+  // Whether this engine is running, which is what start() refuses a second of
+  // and stop() undoes: a stopped engine has to be startable, and a run left
+  // marked as one is a run nothing can ever begin again. A flag and not the
+  // transports themselves, which are the caller's and outlive every run — an
+  // engine handed an empty list starts exactly like any other, and there would
+  // be nothing held for the guard below to read.
+  private started = false;
+  private connections: ConnectionHandler | undefined = undefined;
+  // The loop that beats the world, held for exactly as long as the flag above
+  // and for the same reason: it is what a running engine has, and the one left
+  // behind is the one the next start() would have no way to reach and stop().
+  // ReturnType rather than a named handle type, so the field can only ever hold
+  // what this module's own setInterval returned.
+  private pulseTimer: ReturnType<typeof setInterval> | undefined = undefined;
+  // Which pulse the current run is on, monotonic from zero and never reset by
+  // anything but a start(). It counts the run and not the object's life: stop()
+  // disconnects every player and empties every room, and between it and the next
+  // start() an unknown stretch of real time passes with nothing beating, so a
+  // count carried across would claim a continuity the world did not have — one
+  // step of a world's own rhythm spanning a night the server spent down. A
+  // number and not a flag, because what a world will count against this is
+  // several rhythms at once, and only a count can tell them apart.
+  private pulseCount = 0;
+  // A fact about the world rather than about the transports, which is why stop()
+  // leaves it alone: closing them does not unload the rooms.
+  private worldLoaded = false;
+  // How many moves in a row the world has made for each player, counted from
+  // the last one they made themselves. Not how deep a move nests inside
+  // another, which is what the obvious counter would measure and what nothing
+  // can make grow now that a hook's move waits for the next pulse: the loop
+  // that survived the deferral is two rooms handing a player back and forth
+  // one step per pulse, and what is wrong with it is not a stack but a player
+  // who never gets a turn, which is the quantity counted here.
+  //
+  // Keyed by the session itself and held weakly, so a count lives exactly as
+  // long as the player it belongs to: a disconnect drops the last reference to
+  // their Player and takes the count with it, rather than leaving an entry for
+  // something to remember to delete. Per player because a chain belongs to one
+  // — two players being carried at once must not spend each other's allowance.
+  private readonly consecutiveWorldMoves = new WeakMap<Player, number>();
+  // The moves hooks have asked for and the pulse has not carried out yet, in
+  // the order they were asked for, so a world that schedules two steps gets
+  // them in the order it wrote them. Empty on a resting engine: an entry lives
+  // here for less than one pulse, between the hook that asked and the drain
+  // that runs it. Held on the engine rather than per player because it is one
+  // queue with one drain — two hooks moving two players are one beat of the
+  // world, not two.
+  private readonly scheduledMoves: ScheduledMove[] = [];
+  // The inventories of players who are not connected, keyed by the stored
+  // player id. The instances live in memory from load — the store is read once,
+  // in loadWorld() — but a Player object lives only as long as its session, so
+  // what an offline player holds needs a home that outlives one, and this map
+  // is it. Entries move rather than copy: onto the Player when their session is
+  // seated, back here when it is torn down, so at any moment each instance has
+  // exactly one in-memory holder. Not a WeakMap like the move counts above,
+  // because the whole point is surviving the object that would key one.
+  private readonly offlineInventories = new Map<string, Item[]>();
+
+  constructor(config: GameEngineConfig) {
+    this.name = config.name;
+    this.gamePath = config.gamePath;
+    this.transports = config.transports;
+    this.stores = config.stores;
+    this.logger = config.logger ?? consoleLogger;
+    this.pulseMs = resolvePulseMs(config.pulseMs, this.name);
+    this.parser = new CommandParser(this.commands, this.logger);
+
+    // Here and not in loadWorld(), so the engine's three are in before anything
+    // reads game/. That order is the whole of the replacement rule: the loader
+    // registers the world's afterwards, and a world command taking one of these
+    // names replaces it rather than colliding with it (§6.4).
+    this.commands.registerDefaults(
+      // The registry itself: help's correctness depends on knowing the complete
+      // set, and getCommands() below cannot say which half is the engine's.
+      createHelp(this.commands),
+      // Both closures read this.connections when they are called, never a value
+      // captured now. The handler does not exist until start(), so a field read
+      // in the constructor would be undefined for the life of the engine.
+      createWho(() => this.connections?.listPlayers() ?? []),
+      // Said and then closed, in that order: a transport delivers what it was
+      // handed before it cuts and delivers in order, so the ending reaches the
+      // client ahead of the close rather than being inferred from the shape of
+      // one. Here and not in the command because the two lines belong to
+      // different owners — a world is free to replace 'Goodbye.' with its own
+      // send-off, while the statement that a session is over is the protocol's
+      // and belongs to whoever holds the connection.
+      //
+      // The teardown belongs to the disconnected() path this close arrives at,
+      // which is the one route a player leaving cannot avoid (§8.1).
+      createQuit((playerId) => {
+        const connections = this.connections;
+        const player = connections?.getPlayer(playerId);
+        if (connections === undefined || player === undefined) {
+          return;
+        }
+
+        // Through deliver(), so that a transport throwing on the announcement
+        // cannot skip the close beneath it: a session that was told it ended
+        // and then stays open is one nobody can end.
+        connections.deliver(player, { type: 'game:ended' });
+        player.connection.close();
+      }),
+    );
+  }
+
+  // The subdirectories are the engine's to name, not the creator's to
+  // configure: the loaders walk game/ by fixed names, so the only path a world
+  // declares is its own root. A missing rooms/ or commands/ throws from the
+  // loader that went looking, naming the path it looked in; a missing npcs/ or
+  // enemies/ is a world without characters, which is a world.
+  async loadWorld(): Promise<void> {
+    const roomsPath = join(this.gamePath, 'rooms');
+    await this.world.loadRooms(roomsPath);
+
+    // Both directories read before anything is asked of what they hold, and
+    // that is the order on purpose. A load failure names a path or a file the
+    // creator can open; getStartRoom() is a question about the assembled world
+    // and can only be asked once it is assembled. Asking it between the two
+    // reads would tell a creator who has no commands/ directory at all that
+    // their rooms lack a start flag — the smaller mistake reported first, and
+    // the larger one still waiting after they fix it.
+    //
+    // A fresh loader per load rather than a field: it remembers which file
+    // claimed which word only for the length of this read, so a second
+    // loadWorld() starts from an empty record instead of colliding with itself.
+    const commandsPath = join(this.gamePath, 'commands');
+    const loader = new CommandLoader(this.commands);
+    await loader.loadCommands(commandsPath);
+
+    // After the rooms because a character is attached to the room its own
+    // definition names, and that name is only answerable once every room is in:
+    // asked halfway through, a room still waiting in a file further down the
+    // directory looks exactly like one the world does not have, and a placement
+    // that is perfectly correct would be rejected on the strength of read
+    // order.
+    //
+    // After the commands for the same reason the commands come before
+    // getStartRoom(): the larger mistake goes first. A world with no commands/
+    // directory at all cannot be played, and a creator who also mistyped one
+    // room id would otherwise fix the typo only to be told the real problem
+    // afterwards.
+    const npcsPath = join(this.gamePath, 'npcs');
+    await this.world.loadNPCs(npcsPath);
+
+    const enemiesPath = join(this.gamePath, 'enemies');
+    await this.world.loadEnemies(enemiesPath);
+
+    // After the rooms for the reason the characters come after them: a
+    // prototype that declares spawn names rooms, and the loader checks each
+    // name against a world that has to be whole before the answer means
+    // anything. Prototypes only — which instances exist is the stores'
+    // knowledge, read further down once everything an instance stands in or
+    // was made from has been loaded.
+    const itemsPath = join(this.gamePath, 'items');
+    await this.world.loadItems(itemsPath);
+
+    // Asked once and the answer kept, for the throw: from here every
+    // player:join needs a start room, and a throw inside a session handler has
+    // nobody to answer. A world with nowhere to begin fails here instead.
+    const startRoom = this.world.getStartRoom();
+
+    // From here down nothing builds the world; it is read, against the stores.
+    // The players first and the items behind them, which is the order their
+    // subjects reference each other in: an instance can be held by a player,
+    // and a player cannot hold an instance — so once the player rows are
+    // settled, everything the item rows say has something to stand against.
+    await this.reconcilePlayers(startRoom.id);
+
+    await this.loadItemInstances();
+
+    // Set only once nothing above threw: a world that failed to load is not one
+    // a player can be let into, and this is what /healthz answers with.
+    this.worldLoaded = true;
+
+    // The counts and the path are fields rather than prose, so a caller with an
+    // aggregator can read them. `world` is one of them for the same reason: as a
+    // prefix on the message it is unfilterable, and formatted by the default
+    // logger it would be information a replacement logger could never reach.
+    //
+    // Every count, because the argument for reporting one is the argument for
+    // the rest: a world loading the rooms it expects and half the commands is a
+    // world that will misbehave once somebody types the missing verb. A zero is
+    // printed rather than left out, and for characters that is the whole value
+    // of the field — a renamed npcs/ directory is read as a world with no
+    // characters, exactly as an empty one is, and `npcs=0` beside the rooms is
+    // where a creator sees it. `from` is the root now that five directories
+    // were read — the subdirectory names are the engine's own, so the root is
+    // the only path carrying information. items counts prototypes, because
+    // prototypes are what was loaded from disk here: what became of the
+    // instances is reported by loadItemInstances itself, on the boots where
+    // something did.
+    this.logger.info('World loaded', {
+      world: this.name,
+      rooms: this.world.getRoomCount(),
+      npcs: this.world.getNPCCount(),
+      enemies: this.world.getEnemyCount(),
+      items: this.world.getItemPrototypeCount(),
+      commands: loader.getCommandCount(),
+      from: this.gamePath,
+    });
+  }
+
+  // Every stored player's room, against the world that was just read. Half of
+  // every reference in this schema lives outside the database — a room is a file
+  // in game/, and files are edited between runs — so a stored room id is checked
+  // rather than trusted, and a player whose room the world no longer declares is
+  // put back at the start.
+  //
+  // Awaited, unlike the write a move makes: load is asynchronous already, and
+  // there is no synchronous method here to protect. It runs before anything is
+  // started, so nobody is connected for this to be about — what it repairs is
+  // the row a join will read later.
+  //
+  // This is not broken-world. A creator who renamed a room file has edited their
+  // world, which is what a world is for; broken-world is a world that
+  // contradicts itself, an exit naming a room nobody wrote. The difference is
+  // the difference between a log line and a mistake, and this is the log line.
+  private async reconcilePlayers(startRoomId: string): Promise<void> {
+    const stored = await this.stores.players.listAll();
+
+    let returned = 0;
+    for (const player of stored) {
+      if (this.world.getRoom(player.roomId) !== undefined) {
+        continue;
+      }
+
+      // One at a time and awaited, so a store that fails halfway stops the load
+      // rather than leaving some rows repaired and the rest silently not.
+      await this.stores.players.setRoom(player.id, startRoomId);
+      returned += 1;
+    }
+
+    // Only when something was actually moved. A load that finds every room
+    // still standing has nothing to report, and a zero printed at every boot is
+    // a line people learn to skip past — which is the line they will skip on
+    // the boot where it is not zero.
+    if (returned > 0) {
+      this.logger.info('Returned players to the start room: their own is no longer in the world', {
+        world: this.name,
+        players: returned,
+        start: startRoomId,
+      });
+    }
+  }
+
+  // Every stored item instance, against the world that was just read — the one
+  // read of the item store a run makes, and the three decisions it feeds:
+  // which instances the world can still hold, which prototypes therefore need
+  // seeding, and where each surviving instance stands in memory. From here on
+  // the rooms and the inventories are the record, written through on change
+  // and never read back.
+  //
+  // Reconciliation deletes on the two references that live outside the
+  // database: a prototype is a file in game/items/ and a floor is a file in
+  // game/rooms/, and either may be gone by the next boot. A player holder is
+  // deliberately not checked — the players row is inside the same database and
+  // nothing deletes one, so it cannot drift the way a file does. That is also
+  // what makes somebody offline a legitimate holder: their instances go into
+  // offlineInventories, keyed by the stored player id, and wait there for the
+  // session that claims them.
+  //
+  // This is reconcilePlayers' kind of ordinary operation, not broken-world: a
+  // creator who removed an item file has edited their world, and the log line
+  // with the count is what that edit cost.
+  private async loadItemInstances(): Promise<void> {
+    const stored = await this.stores.items.listAll();
+
+    // Which prototypes have any instance at all, floor or inventory. Seeding
+    // reads this and not a per-room count, because that is the rule: a
+    // prototype with one surviving instance anywhere seeds nothing, which is
+    // what keeps a sword somebody picked up from duplicating at every boot.
+    const instanced = new Set<string>();
+
+    const lostPrototypes = new Set<string>();
+    const lostRooms = new Set<string>();
+    let deletedForPrototype = 0;
+    let deletedForRoom = 0;
+
+    for (const row of stored) {
+      const proto = this.world.getItemPrototype(row.prototypeId);
+      if (proto === undefined) {
+        // One at a time and awaited, like reconcilePlayers' own repairs: a
+        // store that fails halfway stops the load rather than leaving some
+        // rows repaired and the rest silently not.
+        await this.stores.items.delete(row.id);
+        lostPrototypes.add(row.prototypeId);
+        deletedForPrototype += 1;
+        continue;
+      }
+
+      if (row.holder.kind === 'room') {
+        const room = this.world.getRoom(row.holder.id);
+        if (room === undefined) {
+          await this.stores.items.delete(row.id);
+          lostRooms.add(row.holder.id);
+          deletedForRoom += 1;
+          continue;
+        }
+        room.addItem(new Item(row, proto));
+      } else {
+        const inventory = this.offlineInventories.get(row.holder.id);
+        if (inventory === undefined) {
+          this.offlineInventories.set(row.holder.id, [new Item(row, proto)]);
+        } else {
+          inventory.push(new Item(row, proto));
+        }
+      }
+
+      instanced.add(row.prototypeId);
+    }
+
+    // Seeding, after the walk above so `instanced` is complete: a prototype
+    // that declares spawn and has no instance anywhere receives one in each
+    // room listed, which is what makes an item file added to a live world
+    // appear on the next boot. Created before it is stood in the room, because
+    // the store is what mints the id.
+    let seeded = 0;
+    for (const proto of this.world.getItemPrototypes().values()) {
+      if (proto.spawn === undefined || instanced.has(proto.id)) {
+        continue;
+      }
+
+      for (const roomId of proto.spawn) {
+        const room = this.world.getRoom(roomId);
+        // loadItems already refused any world whose spawn names a missing
+        // room, so this guards that invariant rather than deciding policy: a
+        // quiet skip here would be a creator's declared item silently never
+        // appearing.
+        if (room === undefined) {
+          throw new Error(
+            `Item '${proto.id}' spawns in room '${roomId}', which the loaded world ` +
+              'does not hold.',
+          );
+        }
+
+        const created = await this.stores.items.create({
+          prototypeId: proto.id,
+          holder: { kind: 'room', id: roomId },
+        });
+        room.addItem(new Item(created, proto));
+        seeded += 1;
+      }
+    }
+
+    // Each line only when something happened, on reconcilePlayers' reasoning:
+    // a zero printed at every boot is the line people learn to skip. The lost
+    // ids ride along beside the counts because they name the files the creator
+    // touched — a count alone says what it cost, the ids say where.
+    if (deletedForPrototype > 0) {
+      this.logger.info('Deleted item instances: their prototype is no longer in the world', {
+        world: this.name,
+        instances: deletedForPrototype,
+        prototypes: [...lostPrototypes],
+      });
+    }
+    if (deletedForRoom > 0) {
+      this.logger.info('Deleted item instances: the room holding them is no longer in the world', {
+        world: this.name,
+        instances: deletedForRoom,
+        rooms: [...lostRooms],
+      });
+    }
+    if (seeded > 0) {
+      this.logger.info('Seeded item instances for prototypes that had none', {
+        world: this.name,
+        instances: seeded,
+      });
+    }
+  }
+
+  // Resolves once every transport is accepting connections, which each one's
+  // own start() guarantees: whoever holds the resolved promise may connect on
+  // any of them. An engine handed none resolves having opened nothing, and beats
+  // a world nobody can reach — which is a way to run, not a failure.
+  async start(): Promise<void> {
+    if (this.started) {
+      // A programming error, not a state to absorb: a second run would start
+      // transports that are already started, and leave behind a pulse loop with
+      // no field left holding it.
+      throw new Error(
+        `Engine '${this.name}' is already started. Call stop() before starting it again.`,
+      );
+    }
+
+    // Built before the session index rather than after it, and emptied by the
+    // same stop(): a disconnect hands this a write, so it has to exist before
+    // anything can connect and then drop.
+    const writes = new WriteQueue(this.logger);
+    this.writes = writes;
+
+    // Built before anything is started, so the first client to arrive finds a
+    // session waiting for it rather than hanging on the login screen.
+    this.connections = new ConnectionHandler({
+      world: this.world,
+      logger: this.logger,
+      // Only for the greeting; the world's name stays the engine's.
+      worldName: this.name,
+      // The store itself and not a call taken off it, unlike everything below:
+      // deciding who may come in is the session's whole subject, and with
+      // persistence that decision reads a row. Three of the five methods are
+      // called from there; the other two belong to a move and to a load, which
+      // are this engine's own moments.
+      players: this.stores.players,
+      // The local and not the field, which would be `WriteQueue | undefined`
+      // for the length of a run in which it is never undefined. Per run, like
+      // the handler holding it: one carried across a stop() would hold writes
+      // whose turn came after the stores had closed.
+      writes,
+      // Closed over the two things the handler is never given: the parser that
+      // turns a line into a command, and the IEngineAPI it runs against — which
+      // is this engine, and none of the transport layer's business to hold.
+      onCommand: (playerId, input) => {
+        this.parser.execute(playerId, input, this);
+      },
+      // The handler fires a hook at login and at disconnect, and holds two of
+      // the three arguments one takes: the player, and a logger that is this
+      // one. The third is an IEngineAPI, which is this engine — so it is
+      // supplied here rather than handed over, for the same reason as the
+      // parser above. Both still call Room's own method, so there is one route
+      // to the containment and movePlayer below takes it too (§8.1).
+      runEnterHook: (room, playerId) => {
+        room.runEnterHook(playerId, this, this.logger);
+      },
+      runLeaveHook: (room, playerId) => {
+        room.runLeaveHook(playerId, this, this.logger);
+      },
+      // The inventory mirror changing hands at the two edges of a session.
+      // Closures over offlineInventories rather than the map itself, for the
+      // reason the parser and the hooks are closed over above: the map is the
+      // engine's, and the handler holds the one operation it needs.
+      attachInventory: (player) => {
+        const items = this.offlineInventories.get(player.id);
+        if (items === undefined) {
+          return;
+        }
+
+        // Deleted rather than copied: while a session holds this inventory,
+        // the Player is its one home, and a copy left here would be a fork
+        // the first take or drop makes wrong.
+        this.offlineInventories.delete(player.id);
+        for (const item of items) {
+          player.addItem(item);
+        }
+      },
+      detachInventory: (player) => {
+        const items = player.getItems();
+        // Nothing carried, nothing kept: an empty entry would say only what
+        // a missing one already says.
+        if (items.length === 0) {
+          return;
+        }
+
+        this.offlineInventories.set(player.id, [...items]);
+      },
+    });
+
+    // Set before anything is started, so a bind that fails leaves a started
+    // engine for stop() to unwind through the one shutdown path, and set before
+    // anything is awaited, so a second start() racing this one turns back at the
+    // throw above rather than reaching a transport.
+    this.started = true;
+
+    // Zeroed here rather than in stop(), so the origin of the count is the
+    // moment the run began: a stopped engine still answers with the number of
+    // pulses its last run reached, which is a fact worth reading, and the next
+    // start() is what discards it.
+    this.pulseCount = 0;
+
+    // Started on the same synchronous stretch as the flag above and cleared by
+    // the same stop(), which is the whole of why there can never be two. The
+    // only way past the throw at the top of this method is with that flag
+    // false, and it is set before anything is awaited — so a second start(),
+    // even one racing the first, turns back before reaching this line, and a
+    // stop() arriving while a transport is still binding clears a loop that is
+    // already running rather than one that is about to be.
+    //
+    // Synchronous body, and it stays that way when something is attached to it.
+    // setInterval never awaits what it called, so an asynchronous pulse would
+    // let a slow one still be running when the next fires: two of them inside
+    // the world at once, reading each other's half-finished state, with the
+    // count advancing past work that has not happened. Kept synchronous, a
+    // pulse that overruns simply delays the next one — Node does not stack
+    // interval callbacks — and the world falls behind in seconds without ever
+    // falling apart. Whatever runs here will hand world-authored code to the
+    // hook containment, which returns void and swallows the promise an async
+    // hook hands back, so that stays true even then.
+    //
+    // The period drifts, and that is accepted rather than corrected. Nothing
+    // reads a pulse number as a timestamp: it is the unit a world counts its own
+    // rhythms in, so what has to hold is that pulses are equal to each other and
+    // near the configured rate, not that the thousandth one lands on an exact
+    // second. Correcting would mean firing the body twice to catch up after a
+    // pause the host imposed, and two pulses in one moment is precisely the
+    // thing the count exists to make visible.
+    this.pulseTimer = setInterval(() => {
+      this.pulseCount += 1;
+
+      // Before the rooms' own hooks below, and that order is the deferral
+      // itself rather than a preference. An onPulse goes through the same
+      // containment every other hook does, so a move it asks for is deferred
+      // like every other — and drained after the hooks, it would be carried
+      // out in the very pulse that asked for it, which is the deferral not
+      // happening. Drained first, what this pulse's hooks schedule waits for
+      // the next one, exactly as what the last pulse's did waited for this.
+      this.drainScheduledMoves();
+
+      // Only the rooms that declared a hook, in the order they loaded, and both
+      // halves are the world manager's doing: it collected them once at load,
+      // so a world of ten thousand rooms costs this loop exactly as much as a
+      // world of four with the same two hooks in it.
+      //
+      // Every room is visited even when one of them fails, because each call is
+      // contained on the other side of runPulseHook: a room whose hook throws
+      // loses its own beat and none of anybody else's. Nothing is awaited here
+      // either — the containment swallows the promise an async hook hands back,
+      // which is what keeps this body synchronous and one pulse from ever
+      // overlapping the next.
+      for (const room of this.world.getPulsingRooms()) {
+        room.runPulseHook(this.pulseCount, this, this.logger);
+      }
+    }, this.pulseMs);
+
+    // What every transport is handed at the moment it starts, and the answer to
+    // the question the seam opens: a transport knows nothing of sessions, logs
+    // or health, so the engine supplies all three here. Built once and given to
+    // each of them, because there is one engine behind all of them — two of
+    // these would be two answers to questions that have one. Both handlers read
+    // this.connections when they are called rather than a value captured now —
+    // a message arriving after stop() finds no session, which is the same
+    // answer as one arriving before start().
+    const host: ITransportHost = {
+      received: (connection, message) => {
+        this.connections?.received(connection, message);
+      },
+      disconnected: (connection) => {
+        this.connections?.disconnected(connection);
+      },
+      // The engine's own logger, so a caller who silenced the engine does not
+      // find a transport writing to the stream they silenced.
+      logger: this.logger,
+      // A closure and not a snapshot, so the probe reads its answer at the
+      // moment it is asked. It is what makes start() before loadWorld() a
+      // supported order that reports itself honestly: a transport accepts
+      // connections and answers a readiness probe with 503, which is the entire
+      // distinction such a probe exists to make.
+      health: () => ({
+        ready: this.worldLoaded,
+        players: this.connections?.getPlayerCount() ?? 0,
+        rooms: this.world.getRoomCount(),
+      }),
+    };
+
+    // In the order they were given, and all or nothing. One that cannot bind —
+    // an address already in use being the case that matters, and a likelier one
+    // with two transports than with one — would otherwise leave those before it
+    // listening on behalf of an engine whose caller has just been told it did
+    // not start: half a server, which is the state nobody asked for.
+    //
+    // Unwound through stop() rather than through a teardown written here, so
+    // there is one shutdown path rather than two: the transports that did start
+    // are closed by the same code that closes a running engine's, and the pulse
+    // loop and the session index go with them. The error is rethrown as it
+    // arrived, because why a transport could not start is already in it.
+    try {
+      // The stores before the first transport, because the order is the same
+      // argument: a transport that started would be taking players the engine
+      // has nowhere to write for. Ordinarily this does nothing at all — an
+      // implementation hands over stores that already work, which is what lets
+      // loadWorld() read them long before start() — and after a stop() it is the
+      // reopen that makes this engine startable rather than merely started.
+      await this.stores.open();
+
+      for (const transport of this.transports) {
+        await transport.start(host);
+      }
+    } catch (error) {
+      await this.stop();
+      throw error;
+    }
+  }
+
+  // Safe and quiet on an engine that never started, so a startup that failed
+  // halfway and a signal that arrived before start() both unwind through here.
+  async stop(): Promise<void> {
+    // Cleared first, and not as housekeeping. An interval is a handle the event
+    // loop counts, so one left behind holds the process open with nothing to
+    // serve: a server that ignores the signal asking it to leave, and a test run
+    // that never returns — which is not a red test but no answer at all.
+    // unref() would buy the exit at the price of the opposite fault, a process
+    // free to disappear while its world is still beating, which is worse; so the
+    // loop is stopped outright and the field emptied to say that it was.
+    //
+    // Before the await below rather than after it, because that await yields: a
+    // pulse firing in the gap would be new work starting inside a shutdown,
+    // against rooms the lines under it are in the middle of emptying. The two
+    // ways work enters a running engine are a connection and this loop, and both
+    // are shut here before anything is taken apart.
+    clearInterval(this.pulseTimer);
+    this.pulseTimer = undefined;
+
+    // The transports next: each closes every connection it holds, so nothing
+    // new reaches the handler after the indexes below have been emptied.
+    //
+    // Every one of them is closed, and one that fails costs nobody else their
+    // close: a transport skipped here leaves a port alive with an engine behind
+    // it that has already let its world go. allSettled and not all, which
+    // abandons the rest at the first rejection — and each call wrapped in an
+    // async callback, so a transport that throws synchronously instead of
+    // returning a rejected promise is the same case rather than one that
+    // escapes map() before anything has been closed at all.
+    const closings = await Promise.allSettled(
+      this.transports.map(async (transport) => transport.stop()),
+    );
+
+    // Reported once they have all settled, so no failure delays another's
+    // close. Named by its place in the list the caller gave and by the class
+    // behind it, because this line is read precisely when an engine holds more
+    // than one, and neither half alone would say which of them stayed open.
+    for (const [index, closing] of closings.entries()) {
+      if (closing.status === 'rejected') {
+        this.logger.error('A transport could not be stopped', {
+          transport: this.transports[index]?.constructor.name,
+          index,
+          error: messageOf(closing.reason),
+        });
+      }
+    }
+
+    // The rooms outlive the transports — they are the loaded world, not the
+    // session — so the occupants come out by hand, or the next start() greets
+    // its first player with a crowd of ghosts.
+    this.connections?.clear();
+
+    // After the teardown above rather than beside the clearInterval at the top,
+    // because that teardown can still add to this: closing the transport
+    // disconnects every client, a disconnect runs the room's onLeave, and a
+    // hook that moves the player schedules like any other. Emptied for the
+    // reason the occupant lists are — the loop that would have drained these
+    // was stopped at the top of this method, so what is left is work nothing
+    // will ever run, naming players who are already gone. Carried across, the
+    // next start() would open by moving the last run's ghosts.
+    this.scheduledMoves.length = 0;
+
+    // Drained here, after everything above that could still add to it and before
+    // the stores close under it. Closing a transport disconnects every client, a
+    // disconnect runs the room's onLeave, and what a hook does is the world's
+    // business — so this is the last moment at which a write can arrive. A queue
+    // abandoned instead would lose a change a player was already told about, and
+    // one drained after the close would fail every write it was holding.
+    await this.writes?.stop();
+    this.writes = undefined;
+
+    // Closed like a transport, and a failure treated like one: reported and
+    // absorbed, because an engine that cannot let go of its stores still has to
+    // finish stopping — the lines below are what make it startable again, and
+    // they have to run. Safe on stores this engine never opened, which is what a
+    // stop() before the first start() reaches.
+    try {
+      await this.stores.close();
+    } catch (error) {
+      this.logger.error('The stores could not be closed', { error: messageOf(error) });
+    }
+
+    this.started = false;
+    this.connections = undefined;
+    // worldLoaded is deliberately not cleared: the rooms are still loaded, and a
+    // probe answering 503 while joins succeed is a probe that lies. Closing the
+    // stores does not unload them either — the rooms are read from game/ and the
+    // next start() opens the stores again, which is the whole of what makes a
+    // stopped engine startable.
+  }
+
+  // Which pulse this run is on: a fact about a running engine that a caller may
+  // ask for, in the way a transport is asked which port it bound. Deliberately
+  // not on IEngineAPI — that interface is what world-authored code holds, and
+  // the pulse is not part of the contract; the world reads it when there is
+  // something for it to read it from. Zero on an engine that has not started
+  // yet, and the last count reached on one that has stopped.
+  getPulseCount(): number {
+    return this.pulseCount;
+  }
+
+  sendTo(playerId: string, output: GameOutput): void {
+    const player = this.connections?.getPlayer(playerId);
+
+    // Not worth a throw: a player can disconnect between whatever decided to
+    // write to them and this line, which is ordinary rather than wrong.
+    if (player === undefined) {
+      this.logger.debug('Dropped output for a player who is not connected', {
+        player: playerId,
+      });
+      return;
+    }
+
+    this.connections?.deliver(player, { type: 'game:output', data: output });
+  }
+
+  // Through the connection handler, which is the only thing that can turn a
+  // room into the people standing in it: the room holds occupant ids and the
+  // handler holds the connection behind each. Nobody left out — everybody in
+  // the room hears this. A no-op before start(), when there is nobody to reach.
+  broadcastToRoom(roomId: string, output: GameOutput): void {
+    this.connections?.sendToRoom(roomId, { type: 'game:output', data: output });
+  }
+
+  // The three readers below answer undefined rather than throwing, and the
+  // reason is the caller: a world-authored command runs an unknown time after
+  // the input that asked for it, and the player who typed it may already be
+  // gone. That is ordinary, so it is answered rather than raised.
+  getPlayer(playerId: string): IPlayerPublic | undefined {
+    return this.connections?.getPlayer(playerId)?.toPublic();
+  }
+
+  getPlayerRoomId(playerId: string): string | undefined {
+    return this.connections?.getPlayer(playerId)?.currentRoomId;
+  }
+
+  getRoom(roomId: string): IRoomState | undefined {
+    const room = this.world.getRoom(roomId);
+    if (room === undefined) {
+      return undefined;
+    }
+
+    // Projected through the connection handler, the only thing that can put
+    // usernames on the occupant ids a room holds. Without one there is nobody
+    // connected to name, and Room's own empty list is already that answer.
+    return this.connections?.stateOf(room) ?? room.toState();
+  }
+
+  broadcastChat(roomId: string, chat: ChatMessage): void {
+    this.connections?.sendToRoom(roomId, { type: 'room:chat', data: chat });
+  }
+
+  // The whole move, so that a command only asks for one and reacts to what came
+  // back. Everything below either writes to a connection or edits a room's
+  // occupant list, and both are exactly what world-authored code is kept away
+  // from — nine direction commands re-deriving these steps is nine chances to
+  // get one of them wrong.
+  //
+  // Synchronous by contract, and it can be: every piece of state it changes is
+  // in memory, and the one call that is allowed to answer with a promise is
+  // contained below rather than awaited.
+  movePlayer(playerId: string, direction: string, options?: MoveOptions): MoveResult {
+    // Where the call was made from, and it is the only thing this turns on. A
+    // command is the player acting, and a player's own step happens now; a
+    // hook is the world acting, and it is running inside a move already in
+    // progress — the player is mid-step, and the world wants them somewhere
+    // else — so its move is carried out on the next pulse instead of nested
+    // inside the one that is still returning. The creator never picks between
+    // the two, because there is nothing to pick: it is the same call, and
+    // where it was made from is the answer.
+    if (isHookRunning()) {
+      this.scheduledMoves.push({ playerId, direction, options });
+      // The status and nothing else, because nothing has happened yet. A room
+      // here would have to be the one they are standing in, which is precisely
+      // the answer that went stale between being handed over and being read.
+      return { status: 'scheduled' };
+    }
+
+    // Nothing was running, so this is the player moving themselves, and that
+    // is the one thing that clears the count the drain keeps against them. A
+    // move and not any command at all: the count bounds how far the world may
+    // carry somebody from where they chose to be, and only a step they chose
+    // says where that is now — `look` and `who` are answered from wherever the
+    // world has just put them, and a player typing either while two rooms
+    // throw them about would be resetting the guard that is there to stop it.
+    // Cleared on the call and not on a move that succeeded, because what is
+    // being asked is where the call came from and not whether it found an exit.
+    //
+    // Two reads of one map, this and performMove's own: the count is kept
+    // against the session, and a move is asked for by id.
+    const player = this.connections?.getPlayer(playerId);
+    if (player !== undefined) {
+      this.consecutiveWorldMoves.delete(player);
+    }
+
+    return this.performMove(playerId, direction, options);
+  }
+
+  // The move itself, with neither the deferral above it nor the count the
+  // drain keeps below: movePlayer calls it for a step the player took, and
+  // drainScheduledMoves for one the world ordered a pulse ago. That split is
+  // what lets the drain carry a move out without passing through the line that
+  // reads a call as the player acting and clears their count.
+  private performMove(playerId: string, direction: string, options?: MoveOptions): MoveResult {
+    const connections = this.connections;
+
+    // A player who disconnected between typing a direction and this running,
+    // and a move attempted on an engine that is not started, are one answer:
+    // there is nobody to move and nobody to answer. Returned rather than
+    // thrown, because the first of those is ordinary operation.
+    const player = connections?.getPlayer(playerId);
+    if (connections === undefined || player === undefined) {
+      return { status: 'no-player' };
+    }
+
+    const originId = player.currentRoomId;
+    const origin = originId === undefined ? undefined : this.world.getRoom(originId);
+    if (origin === undefined) {
+      // Tracked as connected and standing nowhere the world declares — either
+      // never placed, or placed in a room whose file has since been renamed.
+      // Logged here because the contract says the engine has already logged it
+      // and the caller only reports that something is broken: the creator needs
+      // the room id, and the player's screen is not where it belongs.
+      this.logger.error('Cannot move a player who is not in a room this world declares', {
+        player: player.username,
+        room: originId,
+      });
+      return { status: 'broken-world' };
+    }
+
+    const exit = resolveDirection(direction, origin.exits);
+    if (exit === undefined) {
+      // The room's actual exit names, which is the whole reason this is a union
+      // and not a nullable room: it is what lets a command tell the player
+      // where they can go rather than only that they cannot go there.
+      return { status: 'no-exit', exits: Object.keys(origin.exits) };
+    }
+
+    const targetId = origin.exits[exit];
+    const destination = targetId === undefined ? undefined : this.world.getRoom(targetId);
+    if (destination === undefined) {
+      // WorldManager checks at load that every exit names something, and
+      // deliberately not that the something exists — its own comment says that
+      // check "belongs with the code that walks an exit", and this is that
+      // code. All three of the room, the direction and the target are named,
+      // because the creator has to find one file out of a world.
+      //
+      // Not a throw: a dangling exit costs the player one failed step, never
+      // the process and everyone else connected to it. (targetId is undefined
+      // only to noUncheckedIndexedAccess — resolveDirection returned a key of
+      // this very map — and a missing target reads the same way to a creator.)
+      this.logger.error('An exit leads to a room this world does not declare', {
+        room: origin.id,
+        direction: exit,
+        target: targetId,
+      });
+      return { status: 'broken-world' };
+    }
+
+    // Below every failure above and above every change below, which is both
+    // halves of when a farewell is owed: the move is certain from here, so a
+    // no-exit or a dangling exit never says goodbye for a player who did not
+    // go, and nothing has moved yet, so the hook still finds them in the
+    // origin's occupant list, which is where a room's messages find them
+    // (§8.1).
+    origin.runLeaveHook(player.id, this, this.logger);
+
+    origin.removePlayer(player.id);
+    destination.addPlayer(player.id);
+    player.currentRoomId = destination.id;
+
+    // Below the three lines that moved them and below every failure above, so
+    // only a move that actually happened is written: a no-exit or a dangling
+    // exit left the player where they were, and a row saying otherwise would
+    // put them through a wall at the next start.
+    //
+    // Queued rather than awaited, because this method is synchronous by
+    // contract and every command in game/ depends on that. What it costs is
+    // named in WriteQueue's own comment: a failure here is logged with the two
+    // ids, and until the next start memory and storage disagree about one room.
+    this.writes?.enqueue(
+      'players.setRoom',
+      { player: player.id, room: destination.id },
+      async () => {
+        await this.stores.players.setRoom(player.id, destination.id);
+      },
+    );
+
+    // The two rooms are told, each about the room on the other side, so that
+    // every client but the mover's can patch the occupant list it already holds
+    // (§6.3). Names and not ids on both: these fields exist to be printed.
+    //
+    // The mover is left out of each, and on the arrival that is load-bearing:
+    // they were added to the destination's occupant list three lines above, so
+    // a fan-out that excluded nobody would announce this player's arrival to
+    // this player. Their own view of all this is the room:update below, which
+    // carries the destination's whole state rather than a patch to it.
+    //
+    // Departure before arrival. They reach disjoint sets of people, so nothing
+    // depends on the order, but it is the order the two events happened in, and
+    // reversed they read in a log as a player arriving before they left.
+    const mover = player.toPublic();
+    connections.sendToRoom(
+      origin.id,
+      { type: 'room:playerLeft', data: { player: mover, destination: destination.name } },
+      player.id,
+    );
+    connections.sendToRoom(
+      destination.id,
+      { type: 'room:playerJoined', data: { player: mover, origin: origin.name } },
+      player.id,
+    );
+
+    // Through the connection handler, the only thing that can put usernames on
+    // the occupant ids a room holds: Room.toState() leaves the list empty on
+    // purpose. Built once and both sent and returned, so what the command sees
+    // is the state the client was sent rather than a second reading of it.
+    const room = connections.stateOf(destination);
+    connections.deliver(player, { type: 'room:update', data: room });
+
+    if (options?.announce === true) {
+      // The name and not the description: room:update above has already handed
+      // the client the full state, so sending the prose too prints the room
+      // twice on any client that draws it. Left out, the move is silent, which
+      // is what a teleport or a trapdoor needs.
+      //
+      // On the same connection the state just went out on, whose order is
+      // preserved, so the client can never read the name before the room it
+      // names.
+      connections.deliver(player, {
+        type: 'game:output',
+        data: { type: 'narrative', content: destination.name },
+      });
+    }
+
+    // Last of everything above, the announce included, so the hook looks at a
+    // player who belongs to exactly one room and speaks behind the name of the
+    // room they are in (§8.1). That order is what MoveOptions.announce is on
+    // the engine for: a command narrating after movePlayer returned would be
+    // narrating after this line, and no command could put itself in front of it.
+    destination.runEnterHook(player.id, this, this.logger);
+
+    return { status: 'moved', room };
+  }
+
+  // Everything the hooks of one pulse asked for, carried out at the start of
+  // the next one.
+  private drainScheduledMoves(): void {
+    // Taken and the field left empty in one step, which is what bounds a pulse.
+    // Carrying out a move runs the destination's onEnter, and that hook may
+    // schedule another — into the array this has just emptied, for the pulse
+    // after this one. Iterating the field itself would carry those out too, and
+    // a pair of rooms handing a player back and forth would run to exhaustion
+    // inside a single pulse: the unbounded loop relocated rather than removed.
+    // splice rather than a reassignment so the field stays readonly — one
+    // array, for the life of the engine.
+    const pending = this.scheduledMoves.splice(0, this.scheduledMoves.length);
+
+    for (const move of pending) {
+      // The session behind the id, and it is read before anything else because
+      // the count below is kept against it. Nobody there is ordinary rather
+      // than wrong: they disconnected between the hook that asked and this
+      // pulse, which is a thing players do, and there is nothing to move and
+      // nobody to answer. Nothing of theirs is left behind either — the count
+      // is held weakly against the Player the handler has just dropped.
+      const player = this.connections?.getPlayer(move.playerId);
+      if (player === undefined) {
+        continue;
+      }
+
+      // What this move would make it. Refused here rather than where the hook
+      // asked, and for the same reason the destination is worked out here: this
+      // is where the move is, and the state a pulse-old request was made
+      // against is the state that has gone stale. Nothing is saved by refusing
+      // earlier, either — the splice above empties the queue every pulse, so
+      // there is no growth to head off, and a refused move runs no onEnter, so
+      // the hook that would have asked for the next one never runs.
+      //
+      // Only the world's moves are counted, so the player is never the one
+      // refused: somebody being thrown between two rooms can still walk out of
+      // whichever of them they are standing in.
+      const ordered = (this.consecutiveWorldMoves.get(player) ?? 0) + 1;
+      if (ordered > MAX_CONSECUTIVE_WORLD_MOVES) {
+        this.reportStuckPlayer(player, move.direction);
+        continue;
+      }
+
+      // performMove and not movePlayer, which would read a call with no hook
+      // on the stack as the player moving themselves and clear the very count
+      // being kept. That reset is the only thing this call goes without: the
+      // deferral above it cannot apply to a move already being carried out.
+      const result = this.performMove(move.playerId, move.direction, move.options);
+
+      // Counted once the move has happened and not before, so what is counted
+      // is a player who was carried somewhere. A scheduled move that named an
+      // exit the room does not have moved nobody, and counting it would spend
+      // a legitimate trapdoor's allowance on somebody else's typo.
+      if (result.status === 'moved') {
+        this.consecutiveWorldMoves.set(player, ordered);
+      }
+
+      // Nobody is waiting on this: the hook that asked returned a pulse ago,
+      // and the player never asked at all, so nothing here writes to a connection.
+      // Four of the five answers are done with by now. moved was counted just
+      // above. broken-world was logged by the code that found the world broken,
+      // and a line here would double every one of them. Neither scheduled nor
+      // no-player can arrive: no hook is running on this stack, and the player
+      // was found a few lines above with nothing since able to disconnect
+      // them.
+      if (result.status === 'no-exit') {
+        // The answer that is a mistake in a file: a hook asked for a way out
+        // the room does not have. Named with enough to open that file — the
+        // room the player is standing in, which is the room the hook moved them
+        // from since nothing moved, the direction it asked for, and the exits
+        // that room does declare, so the creator reads the typo rather than
+        // going looking for it.
+        this.logger.error('A scheduled move asked for an exit the room does not have', {
+          player: player.username,
+          room: player.currentRoomId,
+          direction: move.direction,
+          exits: result.exits,
+        });
+      }
+    }
+  }
+
+  // What a creator needs in order to find a world that will not let a player
+  // stand still, which is a pair of rooms and not one: the refused move is the
+  // way out of the room they are standing in now, and that file read alone
+  // holds one ordinary trapdoor with nothing about it to explain this. The room
+  // on the other side is the rest of the loop, so the exit is resolved once
+  // more here for the sole purpose of naming it. The direction is the word the
+  // hook asked for rather than the exit it matched, because that word is what
+  // is written in the file about to be opened, and the limit is here so the
+  // number they ran into is not one they have to go and find.
+  //
+  // Logged and nothing else, because there is nobody to answer: the hook that
+  // asked returned a pulse ago and the player never asked for any of this. It
+  // is broken-world by every measure that matters — the player cannot cause it
+  // and cannot fix it — and with no caller left to hand that answer to, the
+  // line below is the whole of the report.
+  private reportStuckPlayer(player: Player, direction: string): void {
+    const roomId = player.currentRoomId;
+    const room = roomId === undefined ? undefined : this.world.getRoom(roomId);
+    const exit = room === undefined ? undefined : resolveDirection(direction, room.exits);
+
+    this.logger.error('Stopped a chain of moves the world kept ordering for one player', {
+      player: player.username,
+      room: roomId,
+      direction,
+      target: room === undefined || exit === undefined ? undefined : room.exits[exit],
+      limit: MAX_CONSECUTIVE_WORLD_MOVES,
+    });
+  }
+
+  // The whole interaction, so that a command only asks for one and reacts to
+  // what came back — the same division movePlayer draws, and for the same
+  // reason: resolving who somebody meant and running the code a creator wrote
+  // in answer are both engine work, and a command doing either itself is a
+  // command that reaches a goblin by different rules than it reaches a
+  // merchant.
+  //
+  // Synchronous by contract, as movePlayer is, and it can be for a stronger
+  // reason: nothing here changes any state at all. The one call that may
+  // answer with a promise is the creator's own onInteract, and it is contained
+  // behind NPC.interact rather than awaited.
+  //
+  // No deferral above the guards, and its absence is the contract's own:
+  // InteractResult declares no `scheduled` because there is nothing here for a
+  // second call to nest inside. A move is mid-flight while a hook runs — the
+  // player belongs to one room and is on their way to another — whereas an
+  // interaction moves nobody and edits no list, so one asked for from inside a
+  // hook settles before it returns, and the hook depth runHook keeps is a
+  // count precisely so a nested hook is ordinary rather than a case.
+  interactWith(playerId: string, target: string): InteractResult {
+    // The guard performMove opens with, and the same answer for the same two
+    // cases: a player who disconnected between typing a name and this running,
+    // and an interaction attempted on an engine that is not started, are both
+    // somebody to speak to who is not there and nobody to answer. One read
+    // covers both — before start() there is no connection index to ask.
+    const player = this.connections?.getPlayer(playerId);
+    if (player === undefined) {
+      return { status: 'no-player' };
+    }
+
+    const roomId = player.currentRoomId;
+    const room = roomId === undefined ? undefined : this.world.getRoom(roomId);
+    if (room === undefined) {
+      // Connected and standing nowhere the world declares — never placed, or
+      // placed in a room whose file has since been renamed. Logged here rather
+      // than answered on the player's screen, because the room id is what the
+      // creator needs and none of what the player can act on.
+      this.logger.error('Cannot interact for a player who is not in a room this world declares', {
+        player: player.username,
+        room: roomId,
+      });
+      return { status: 'broken-world' };
+    }
+
+    const character = findCharacterIn(room, target);
+    if (character === undefined) {
+      // Who is actually standing there, which is the whole reason this is a
+      // union and not a nullable character: it lets a command answer a name
+      // that missed with the names that would not have, exactly as no-exit
+      // answers with the room's real exits. Names and not ids, because a name
+      // is the currency the player paid in.
+      //
+      // The second walk of the room costs nothing worth avoiding: it happens
+      // only on the path where nobody was found, and never beside a match.
+      return {
+        status: 'not-found',
+        present: room.getCharacters().map((someone) => someone.name),
+      };
+    }
+
+    // The character speaking, and the last thing that happens here. How it
+    // answers is its own business — the hook a creator wrote, the greeting
+    // they gave it, or the engine's own line for somebody with nothing to say
+    // — and by the time this returns it has already been said. So nothing
+    // below sends anything: the result exists for a command to react to
+    // whether the interaction happened, not to say again what was said.
+    character.interact(playerId, this, this.logger);
+
+    // The public projection and not the character, which is the same boundary
+    // toState() keeps: dialogue, the hook, the spawn room and an enemy's
+    // health stay on this side of it, and `kind` is what tells a command which
+    // of the two it reached.
+    return { status: 'interacted', character: character.toPublic() };
+  }
+
+  // The three below stand on the mirror loadItemInstances dealt out — floor
+  // instances to their rooms, carried ones to the sessions and to the offline
+  // keeping — and every question they answer is a memory read: nothing here
+  // ever asks the store where anything is. Two of them also change that
+  // mirror, and they change it in performMove's order — memory first, then the
+  // row behind it handed to the queue, then the people who can see the
+  // difference told. The store is written through and never read back, which
+  // is what lets these stay synchronous by contract like everything else on
+  // IEngineAPI.
+
+  getInventory(playerId: string): IItemPublic[] | undefined {
+    // Undefined for a player who is gone, a list for one who is here — the
+    // distinction the contract draws.
+    const player = this.connections?.getPlayer(playerId);
+    if (player === undefined) {
+      return undefined;
+    }
+
+    return player.getItems().map((item) => item.toPublic());
+  }
+
+  takeItem(playerId: string, target: string): TakeResult {
+    const connections = this.connections;
+
+    // performMove's own opening guard, covering its two cases: a player who
+    // disconnected between typing a name and this running, and a take asked
+    // for on an engine that is not started. Both are nobody to hand anything
+    // to and nobody to answer. The handler goes into a local as it does there,
+    // because a field cannot stay narrowed across the two messages at the
+    // bottom that are sent through it.
+    const player = connections?.getPlayer(playerId);
+    if (connections === undefined || player === undefined) {
+      return { status: 'no-player' };
+    }
+
+    const roomId = player.currentRoomId;
+    const room = roomId === undefined ? undefined : this.world.getRoom(roomId);
+    if (room === undefined) {
+      // The answer performMove and interactWith give from the same spot, for
+      // the same reason: logged with the room id the creator needs, reported
+      // to the caller only as broken.
+      this.logger.error('Cannot take for a player who is not in a room this world declares', {
+        player: player.username,
+        room: roomId,
+      });
+      return { status: 'broken-world' };
+    }
+
+    // The floor read once, because both the match and the miss below are
+    // about the same list. matchByName and never a comparison written here,
+    // which is what makes a name reach an item by the rules it reaches a
+    // character by in interactWith: two instances of one prototype share a
+    // name and are interchangeable, so the first match is as right as any
+    // other.
+    const floor = room.getItems();
+    const item = matchByName(floor, target);
+    if (item === undefined) {
+      // What is actually lying there, which is the whole reason this is a
+      // union and not a nullable item: it lets a command answer the name that
+      // missed with the names that would not have. Names and not ids, because
+      // a name is the currency the player paid in.
+      return { status: 'not-found', present: floor.map((lying) => lying.name) };
+    }
+
+    if (!item.portable) {
+      // Refused above every line that changes anything, so nothing moves: no
+      // list is touched, no row is queued and nobody is told. The item they
+      // named rides back with the refusal, because a fixed feature of a room
+      // is still something they can see — the answer owed is "not that one",
+      // never "there is nothing like that".
+      return { status: 'not-portable', item: item.toPublic() };
+    }
+
+    // Both lists in memory first, and both of them, so the instance is never
+    // in two places or in none: the mirror is what every read above answers
+    // from, and the row below only records what it already says.
+    room.removeItem(item.id);
+    player.addItem(item);
+
+    // Queued rather than awaited, because this method is synchronous by
+    // contract and every command in game/ depends on that. What it costs is
+    // named in WriteQueue's own comment: a failure is logged with the ids
+    // below, and until the next start memory and storage disagree about who
+    // holds this one instance.
+    this.writes?.enqueue('items.setHolder', { item: item.id, player: player.id }, async () => {
+      await this.stores.items.setHolder(item.id, { kind: 'player', id: player.id });
+    });
+
+    // The source before the destination — here the room, then the pack. Order
+    // is preserved per connection, so a client redrawing between the two never
+    // sees one object in two places at once; it sees it briefly in neither,
+    // which is what a thing in transit looks like, and the second message
+    // settles it. Reversed, the same client would draw the object in a hand
+    // and on the floor at once, which is a state the world never had.
+    //
+    // Nobody is left out of the room:update, the taker included: the floor
+    // they are all standing on is what changed, and their own view of it is
+    // the same state as everybody else's. The inventory goes to them alone —
+    // what somebody carries is theirs to see.
+    connections.sendToRoom(room.id, { type: 'room:update', data: connections.stateOf(room) });
+    connections.deliver(player, {
+      type: 'inventory:update',
+      // The whole inventory rather than the one item that moved, which is that
+      // message's own rule: a client that missed one of these is put right by
+      // the next.
+      data: player.getItems().map((carried) => carried.toPublic()),
+    });
+
+    return { status: 'taken', item: item.toPublic() };
+  }
+
+  dropItem(playerId: string, target: string): DropResult {
+    const connections = this.connections;
+
+    const player = connections?.getPlayer(playerId);
+    if (connections === undefined || player === undefined) {
+      return { status: 'no-player' };
+    }
+
+    // The room resolved before the target is looked at, mirroring takeItem and
+    // not only for the symmetry: a player standing nowhere the world declares
+    // has no floor to put anything down on, so no name they could type would
+    // work. Answered after the match, a broken world would come back as
+    // not-carried and send them off to try another name — a lie, and one that
+    // costs them the second guess as well.
+    const roomId = player.currentRoomId;
+    const room = roomId === undefined ? undefined : this.world.getRoom(roomId);
+    if (room === undefined) {
+      this.logger.error('Cannot drop for a player who is not in a room this world declares', {
+        player: player.username,
+        room: roomId,
+      });
+      return { status: 'broken-world' };
+    }
+
+    // Matched against what they are carrying rather than against the floor,
+    // which is the whole of the reversal. No portability question on this
+    // side: portable is what a floor refuses to give up, and anything in a
+    // hand answered it on the way in.
+    const held = player.getItems();
+    const item = matchByName(held, target);
+    if (item === undefined) {
+      // present's counterpart, and it pays in the same currency: the names of
+      // what they are really holding, so a command can answer the name that
+      // missed with the ones that would not have.
+      return { status: 'not-carried', carried: held.map((carried) => carried.name) };
+    }
+
+    player.removeItem(item.id);
+    room.addItem(item);
+
+    this.writes?.enqueue('items.setHolder', { item: item.id, room: room.id }, async () => {
+      await this.stores.items.setHolder(item.id, { kind: 'room', id: room.id });
+    });
+
+    // The source before the destination again, which on a drop puts the pack
+    // first and the room second — the mirror image of the take, for the reason
+    // given there: between the two messages the object is in neither place,
+    // and never in both.
+    connections.deliver(player, {
+      type: 'inventory:update',
+      data: player.getItems().map((carried) => carried.toPublic()),
+    });
+    connections.sendToRoom(room.id, { type: 'room:update', data: connections.stateOf(room) });
+
+    return { status: 'dropped', item: item.toPublic() };
+  }
+
+  // The registry's own frozen list, rebuilt on registration rather than per
+  // call: the contract promises a command cannot register anything through the
+  // API it was handed, and a fresh mutable copy would let one push onto it,
+  // succeed, and be misled. The engine's help does not come through here — it
+  // holds the registry, and this exists for the help a world writes.
+  getCommands(): readonly ICommandDef[] {
+    return this.commands.getAll();
+  }
+}
+
+// Thrown rather than repaired, and in the constructor rather than at the first
+// setInterval: this number comes from the creator's own source, so a bad one is
+// a mistake in a file they can open, while a quiet fallback to the default
+// leaves a game beating at a rate nobody chose and the mistake alive in
+// production. Failing here also fails before start() has bound anything, so
+// there is nothing half-running to unwind.
+//
+// Zero and negative are refused because setInterval reads them as "as soon as
+// possible", which is a busy loop wearing the costume of a period; NaN is
+// refused for the same reason, since it is what a delay that could not be parsed
+// arrives as; and anything past the ceiling is refused because Node's own answer
+// to it is a warning on stderr and a 1ms delay. All three are the same failure
+// to a creator — a rate that is not a rate — so they get one message, and it
+// carries the value they wrote and the range that would have been accepted.
+function resolvePulseMs(configured: number | undefined, name: string): number {
+  const pulseMs = configured ?? DEFAULT_PULSE_MS;
+
+  if (!Number.isFinite(pulseMs) || pulseMs <= 0 || pulseMs > MAX_PULSE_MS) {
+    throw new Error(
+      `Engine '${name}' was given a pulseMs of ${pulseMs}, which is not a rate it can ` +
+        `beat at. Give it a number of milliseconds between 1 and ${MAX_PULSE_MS}, or leave it ` +
+        `out for ${DEFAULT_PULSE_MS}.`,
+    );
+  }
+
+  return pulseMs;
+}
+
+// What a rejected close is worth putting in a log line. The engine's own copy of
+// the two lines entity-hooks.ts uses on a hook that threw: what a transport
+// rejects with is as unconstrained as what a creator's code throws, and an Error
+// handed to the logger whole renders as an empty object.
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
