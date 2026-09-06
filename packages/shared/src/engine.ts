@@ -1,5 +1,5 @@
 import type { ICommandDef } from './commands.js';
-import type { IEnemyPublic, INPCPublic, IPlayerPublic, IRoomState } from './entities.js';
+import type { IEnemyPublic, IItemPublic, INPCPublic, IPlayerPublic, IRoomState } from './entities.js';
 import type { ChatMessage, GameOutput } from './events.js';
 
 // What became of an attempted move. Three failures, not one boolean or a
@@ -58,6 +58,31 @@ export type InteractResult =
   | { status: 'no-player' }
   | { status: 'broken-world' };
 
+// What became of an attempted take. not-found carries present, the names
+// of what is actually in the room, for the same reason InteractResult's
+// not-found does: the player typed what they saw, and the answer has to
+// pay in that same currency. not-portable earns its own member rather
+// than folding into not-found, because a fixed feature of a room is still
+// something the player sees and can name — the answer has to be "not that
+// one", never "there is nothing like that". no-player means they
+// disconnected before the command ran; broken-world means the world
+// contradicts itself.
+export type TakeResult =
+  | { status: 'taken'; item: IItemPublic }
+  | { status: 'not-found'; present: string[] }
+  | { status: 'not-portable'; item: IItemPublic }
+  | { status: 'no-player' }
+  | { status: 'broken-world' };
+
+// dropItem's failures mirror takeItem's, with carried standing in for
+// present: the names of what the player is actually holding, so the
+// answer again names what they typed against what is really there.
+export type DropResult =
+  | { status: 'dropped'; item: IItemPublic }
+  | { status: 'not-carried'; carried: string[] }
+  | { status: 'no-player' }
+  | { status: 'broken-world' };
+
 // IEngineAPI is a surface of capabilities, not one method per shipped
 // command. It grows a method at a time, as the engine gains more to offer
 // the world — never ahead of the first world-authored command with a
@@ -95,6 +120,23 @@ export interface IEngineAPI {
   // a findCharacterIn added here — a command never has to walk the room
   // itself to reach it.
   interactWith(playerId: string, target: string): InteractResult;
+
+  // Undefined for a player who is gone, the same as every other reader on
+  // this interface — a disconnect between a command arriving and running
+  // is ordinary operation, not a case this has to tell apart from an
+  // inventory that is simply empty.
+  getInventory(playerId: string): IItemPublic[] | undefined;
+
+  // The whole take: resolving target against what is actually in the
+  // player's room, refusing anything that answers not-portable, then
+  // moving the instance from the room to the player's inventory.
+  // Resolving the name is matchByName's job, the same as interactWith.
+  takeItem(playerId: string, target: string): TakeResult;
+
+  // The whole drop, the reverse of takeItem: resolving target against what
+  // the player is carrying rather than what the room holds, then moving
+  // the instance back.
+  dropItem(playerId: string, target: string): DropResult;
 
   // readonly so a command handed this API cannot register or remove
   // commands through it. The engine's own help reads the registry directly;

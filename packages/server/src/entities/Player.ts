@@ -1,14 +1,16 @@
-import { randomUUID } from 'node:crypto';
-
 import type { IPlayerPublic } from '@mudloom/shared';
 
 import type { IPlayerConnection } from '../net/transport.js';
+import type { IStoredPlayer } from '../persistence/stores.js';
+import type { Item } from './Item.js';
 
 // A connected player, internal to the server like Room: the client only ever
 // sees the IPlayerPublic that toPublic() builds.
 export class Player {
-  // Generated in here rather than accepted, so nothing outside a player gets to
-  // choose its identity. An id that survives a session comes from a store.
+  // The store's, read off the row the session was handed and never generated
+  // here. That is what makes it survive a restart: the same person typing the
+  // same name comes back with this id, so an id a client remembers from a
+  // previous run still names them.
   readonly id: string;
   readonly username: string;
   // The one thing about a player that is not fixed for life, which is why it is
@@ -17,12 +19,25 @@ export class Player {
   // attach() instead of being a write anybody can make in passing.
   private currentConnection: IPlayerConnection;
   // Absent until the player is placed, because that moment is real: both '' and
-  // a guessed room id would be lies about it.
+  // a guessed room id would be lies about it. Not taken from the row either,
+  // even though the row has one — a stored room id is where they were, and where
+  // they are is settled by the session that puts them in a room object.
   currentRoomId: string | undefined;
+  // What this player is carrying: the in-memory mirror of the rows whose
+  // stored holder is this player, the same mirror a Room keeps for its floor.
+  // Empty at construction for the reason currentRoomId is absent — the row
+  // does not travel with its items, and the engine hands them over when it
+  // seats the session, out of the keeping it holds them in while their owner
+  // is offline. An object like this one lives exactly as long as its
+  // connection does, so the engine takes them back at teardown too.
+  private readonly items: Item[] = [];
 
-  constructor(username: string, connection: IPlayerConnection) {
-    this.id = randomUUID();
-    this.username = username;
+  // The whole row rather than an id and a name side by side: two strings in a
+  // row is an order the compiler cannot check, and the row is what the session
+  // is holding at this point anyway.
+  constructor(stored: IStoredPlayer, connection: IPlayerConnection) {
+    this.id = stored.id;
+    this.username = stored.username;
     this.currentConnection = connection;
   }
 
@@ -40,9 +55,29 @@ export class Player {
     this.currentConnection = connection;
   }
 
+  addItem(item: Item): void {
+    this.items.push(item);
+  }
+
+  // By id and quiet on one this player does not hold, exactly as Room's own
+  // pair works and for its reasons.
+  removeItem(itemId: string): void {
+    const index = this.items.findIndex((item) => item.id === itemId);
+    if (index !== -1) {
+      this.items.splice(index, 1);
+    }
+  }
+
+  // A fresh array each call, so the player's own list never leaves the player.
+  getItems(): readonly Item[] {
+    return [...this.items];
+  }
+
   // A fresh literal rather than a spread of `this`, the way Room.toState()
   // builds its own: the connection must not be reachable from what crosses the
-  // wire, and which room a player is in is the room's to report.
+  // wire, and which room a player is in is the room's to report. The inventory
+  // stays behind too — IPlayerPublic is what everybody else in a room sees,
+  // and what somebody carries is answered to them alone, through getInventory.
   toPublic(): IPlayerPublic {
     return {
       id: this.id,

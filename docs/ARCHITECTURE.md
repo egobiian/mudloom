@@ -224,7 +224,7 @@ mudloom/
 │   │       │   └── transport.ts          # ITransport, ITransportHost — the seam (§7.1)
 │   │       ├── persistence/
 │   │       │   ├── stores.ts             # IPlayerStore, IItemStore — interfaces only
-│   │       │   └── WriteQueue.ts         # the two mid-command writes (§9.3)
+│   │       │   └── WriteQueue.ts         # the writes with nothing left to await (§9.3)
 │   │       ├── world/
 │   │       │   ├── WorldManager.ts
 │   │       │   ├── content-files.ts
@@ -690,7 +690,7 @@ A nullable would collapse two outcomes that are owed different answers: `unknown
 | Engine | `help`, `who`, `quit` | `packages/server/src/commands/session/` |
 | World | `look`, `say`, `go`, the eight compass directions, `interact`, `take`, `drop`, `inventory`, `dance` | `game/commands/` |
 
-`say`, `look`, `dance`, `go` and the eight compass commands are written today; `interact`, `take`, `drop` and `inventory` are the rest of the world row, naming vocabulary this template is still building toward (§14).
+All sixteen are written: `say`, `look`, `dance`, `go` and the eight compass commands, alongside `interact`, `take`, `drop` and `inventory` — the whole of the world row this template ships.
 
 None of the three engine commands touches world state or assumes what kind of world this is. `look` presumes rooms read as prose, `go` presumes a compass, `take` presumes items — each is a design decision belonging to whoever designs the game.
 
@@ -885,7 +885,7 @@ await engine.start();
 
 ## 7. The Transport Seam
 
-`@mudloom/server` holds no socket and opens no port. It declares what it needs from a transport in `packages/server/src/net/transport.ts`, and is handed an implementation at construction — a list, under `GameEngineConfig.transports` (§6.6) — exactly as it will be handed its stores. Whoever constructs the engine chooses the protocol; the engine never learns which one was chosen.
+`@mudloom/server` holds no socket and opens no port. It declares what it needs from a transport in `packages/server/src/net/transport.ts`, and is handed an implementation at construction — a list, under `GameEngineConfig.transports` (§6.6) — exactly as it is handed its stores (§9.3). Whoever constructs the engine chooses the protocol; the engine never learns which one was chosen.
 
 ### 7.1 The Contract
 
@@ -910,7 +910,7 @@ Five pieces, all in `transport.ts`:
 5. Order is preserved per connection. Nothing is promised about order between two different connections.
 6. `close()` is idempotent. A second call does nothing, and in particular produces no second `disconnected()`.
 
-**The same pattern as storage, on a second axis.** `transports` and `stores` (§9.3) are both required with no default, both an interface the engine declares and never implements, and both for the same reason: a default would mean the engine importing an implementation and choosing one for every caller. An engine handed an empty transport list is not a broken engine, for the same reason one handed no store yet would not be — it is state a test that drives the engine directly passes through every time.
+**Two axes, transport and storage, and one pattern between them.** `transports` and `stores` (§9.3) are both required with no default, both a pair of interfaces the engine declares and never implements, and both handed to it already built by whoever constructs it — a default on either would mean the engine importing an implementation and choosing one for every caller, which is the whole of what declaring each as a seam exists to prevent. Where the two differ is shape rather than rule: `transports` is a list, and an empty one is not a broken engine but ordinary state a test that drives the engine directly passes through every time; `stores` is a single required object, since a running game needs exactly one place its state lives, never zero and never several at once.
 
 ### 7.2 The Web Transport (`SocketIOTransport`)
 
@@ -1037,7 +1037,7 @@ The shape is flat, and stays flat: a deeper hierarchy — an abstract `Entity`, 
 | Hook | Fires |
 |---|---|
 | `onLeave` | Before any part of the move happens — the player is still in the origin room's occupant list and still indexed by the session. Also on disconnect, before removal from the room or from either connection index. |
-| `onEnter` | After every part of the move — both occupant lists updated, socket moved, the mover's own `room:update` already sent. Also at login, on the room the player joins in — today always the start room, since there is nowhere yet to read a returning player's last one from. Once persistence exists, `players.room_id` is what a move writes at this same point and what a returning login reads instead of the start room. |
+| `onEnter` | After every part of the move — both occupant lists updated, socket moved, the mover's own `room:update` already sent. Also at login, on the room the player joins in — the start room for a name nobody has claimed, and `players.room_id` for a returning one, which is what a move writes at this same point and what a returning login reads instead of the start room (§9.4). |
 | `onPulse` | On every pulse, for every room that declares it, whether or not anyone is standing there. Runs after the pulse has carried out whatever moves the previous one deferred (below), and is handed the pulse count rather than a player id (§8.2). |
 | `onInteract` | The instant a player addresses the character, inside `NPC.interact()` — and only when the character's own definition declares one; failing that, `interact()` moves on to its other two tiers instead of calling `runHook` at all (below). |
 
@@ -1098,7 +1098,7 @@ Editing a room file changes the world on the next boot. Deleting the database re
 
 ### 9.2 Schema
 
-The schema is declared once, as SQL, in the first entry of `storage/src/migrations.ts` (§9.5); what follows is that declaration, reproduced here because the SQL is what a reader needs to understand the storage model.
+The schema is declared as SQL in `storage/src/migrations.ts` (§9.5), across the first two entries the engine has shipped so far — one bringing `players`, one bringing `item_instances` — and what follows is both of them reproduced together, because the SQL is what a reader needs to understand the storage model.
 
 ```sql
 PRAGMA journal_mode = WAL;
@@ -1171,9 +1171,9 @@ Both `listAll`s exist for `loadWorld()`: every player row is read to reconcile `
 
 **Every store method is `async`.** Under `node:sqlite` the promise is already resolved when it is handed back, so nothing actually waits; the signature exists so that the day the driver is asynchronous, the interface is unchanged (§9.1), and an `async` method over a synchronous driver is what makes that real rather than aspirational.
 
-That leaves one question, and it has a narrow answer. Of the nine store methods, seven are only ever called from asynchronous contexts — `findByUsername`, player `create` and `touch` at join in `ConnectionHandler`, and both `listAll`s, item `create` and `delete` inside `loadWorld()`. Two are called from inside a synchronous `IEngineAPI` method: `setRoom` from `movePlayer`, and `setHolder` from `takeItem` and `dropItem`. (`setRoom` is also called, awaited, during reconciliation at load — the split is about the call site, not the method.)
+That leaves one question, and it has a narrow answer. Six of the nine store methods are only ever called from asynchronous contexts and always awaited — `findByUsername`, player `create` at join in `ConnectionHandler`, and both `listAll`s, item `create` and `delete` inside `loadWorld()`. The other three are each called from more than one place, and whether a given call is awaited or queued follows the call site rather than the method: `setRoom` is awaited during reconciliation at load and, in `ConnectionHandler`, when a returning player's stored room no longer exists — and queued from `movePlayer`; `setHolder` has no awaited call anywhere, and is queued from both `takeItem` and `dropItem`; `touch` is awaited at join, for a player found already stored, and queued from `disconnected()`.
 
-**Those two go through `WriteQueue`.** The engine mutates memory, hands the write to the queue and returns its `MoveResult` or `TakeResult` in the same turn; the queue drains in order, one write at a time. `IEngineAPI` stays synchronous, `game/commands/` stays free of `async`, and the database engine underneath is free to be whatever it is.
+**Four call sites enqueue onto `WriteQueue`, naming three store operations.** Three sit inside a synchronous `IEngineAPI` method that has already returned its result and has nothing left to wait on: `players.setRoom` from `movePlayer`, and `items.setHolder` from each of `takeItem` and `dropItem`. The fourth sits where there was never a promise to wait on in the first place: `ITransportHost.disconnected()` returns `void` by contract (§7.1), so `players.touch` is handed to the queue from inside it rather than awaited. In every case the engine mutates memory, hands the write to the queue and returns — a `MoveResult`, a `TakeResult`, or nothing at all — in the same turn; the queue drains in order, one write at a time. `IEngineAPI` stays synchronous, `game/commands/` stays free of `async`, a transport's disconnect callback stays `void`, and the database engine underneath is free to be whatever it is.
 
 **What that costs is durability at the boundary.** A queued write can fail after the command has already told the player it succeeded, and memory and storage then disagree until the next restart, when storage wins. `WriteQueue` therefore logs a failure with the operation and its arguments rather than swallowing it, and `stop()` drains before closing so an orderly shutdown loses nothing. The exposure is a crash between a command and its flush — one move, one item — which is the price of the seam, and is stated here so it is a known bound rather than a surprise. A synchronous write-through has no such window, which is exactly what the previous `node:sqlite` design was buying and what this trades away.
 
@@ -1184,14 +1184,14 @@ That leaves one question, and it has a narrow answer. Of the nine store methods,
 | `player:join`, username not stored | Insert a `players` row: new uuid, start room, timestamps. | awaited |
 | `player:join`, username stored | Update `last_seen_at`. The player resumes in `players.room_id`. | awaited |
 | `movePlayer` returns `moved` | Update `players.room_id`. | **queued** |
-| `disconnect` | Update `last_seen_at`. | awaited |
+| `disconnect` | Update `last_seen_at`. | **queued** |
 | `takeItem` / `dropItem` succeeds | Update `item_instances.holder_kind` and `holder_id`. | **queued** |
 | Load, reconciliation (§9.2) | Delete orphaned `item_instances`; point lost players at the start room. | awaited |
 | Load, for a prototype with no instances | Insert one row per roomId in `IItemDef.spawn` (§9.5). | awaited |
 
 Writes happen at events, never on the pulse. A world where nobody moves and nothing changes hands does not touch the disk.
 
-The last column is the §9.3 split, and it falls out of where each write is called from rather than from how important it is. Join, disconnect and load already sit in asynchronous code, so they await the store and the player is only told the join succeeded once it has. The two queued writes are the ones inside synchronous `IEngineAPI` methods, and they are queued so those methods can stay synchronous.
+The last column is the §9.3 split, and it falls out of where each write is called from rather than from how important it is. Join and load sit in asynchronous code that has something to hand a write's promise back to, so they await the store and the player is only told the join succeeded once it has. The three queued writes have no such promise to return to: `movePlayer`, `takeItem` and `dropItem` are synchronous `IEngineAPI` methods that have already answered their caller, and `disconnected()` returns `void` by the transport contract (§7.1) — in every case the write is queued because there is nothing left running that could wait on it.
 
 ### 9.5 Seeding and migrations
 
@@ -1202,6 +1202,8 @@ Seeding is the engine's: it happens during `loadWorld()`, against whatever store
 **Migrations belong to the implementation.** `storage/src/migrations.ts` exports an ordered, append-only array of SQL strings; `PRAGMA user_version` records how many have been applied, and `Database.ts` runs the tail inside a transaction on open, then bumps the version. The engine never sees any of it — it receives stores that are already migrated, which is why `makeSqliteStores` does the opening rather than the caller. An array in source rather than `.sql` files on disk because the migrations then travel with the code that applies them: nothing to locate at runtime, nothing a deploy can leave behind.
 
 Migrations stay **append-only**: a schema change is a new entry, never an edit to a shipped one — an edited entry would leave `user_version` counting statements that existing databases never ran.
+
+**The two migrations shipped so far will be flattened into one before this project's first publication.** `players` and `item_instances` are two entries today, each appended the boot the engine gained something that needed it, and the append-only rule above holds them apart on principle rather than because a database out there depends on the distinction — no database does yet: every one this code has ever opened lives in this repository or in a throwaway test directory, and `PRAGMA user_version` on every one of them can still be renumbered for free. Squashing the two into a single initial migration before publication costs such a database nothing and saves every one that installs this template a schema change it never needed to make. The moment stops being free the moment a database first leaves this repository — a creator's own deployment, running against whatever the array held that day — because append-only starts counting from there, not from here.
 
 **A migration is written by hand, and reviewed like the code it is.** SQLite's `ALTER TABLE` is limited, so many changes are a table rebuild — create the new shape, copy the rows, drop the old, rename — and the copy step is where a column silently loses its data. Nothing in this schema declares a foreign key (§9.2), which is what keeps those rebuilds simple here. The one cost of having no generator: each table's shape exists twice, once in the SQL and once as the row type its store declares, and the store contract (§9.9) is what catches the two drifting apart.
 
@@ -1261,15 +1263,15 @@ From the monorepo root:
 | `npm run build` | Compiles the TypeScript solution + builds the client with Vite |
 | `npm run start` | Runs `node app/main.ts` (serves the client build as static files). Builds nothing itself — `npm run build` has to have run first, or `@mudloom/server` has no `dist/` to resolve `main` to. |
 | `npm test` | Runs `vitest run --passWithNoTests`. The suite lives in `tests/`, outside the root solution, and resolves `@mudloom/shared` to source rather than to a build (§10). The flag keeps an empty run from failing a chained command; with a suite present it has nothing to forgive. |
-| `npm run typecheck` | `tsc --build` across every project in the root solution, then `tsc -p` for `app/`, for `transports/` and for `tests/`. Solution projects are `composite: true` and declare `references` to their workspace dependencies, so the build respects the `shared → server/client` order and is incremental. `transports/` and `tests/` each get an invocation of their own, for the reason §10 gives below; `storage/` will get a further one once that directory exists. |
+| `npm run typecheck` | `tsc --build` across every project in the root solution, then `tsc -p` for `app/`, for `storage/`, for `transports/` and for `tests/`. Solution projects are `composite: true` and declare `references` to their workspace dependencies, so the build respects the `shared → server/client` order and is incremental. `app/`, `storage/`, `transports/` and `tests/` each get an invocation of their own, for the reason §10 gives below. |
 
 In development, Vite runs on its own port (5173) and proxies `/socket.io` requests to the port `app/main.ts`'s `SocketIOTransport` binds — 3000 by default. In production, that same transport serves the Vite build as static files.
 
-> **Every new project must be added to `references` in the root `tsconfig.json` — or to the `typecheck` script if it lives outside the solution.** `tsc --build` only visits what is listed there, so a missing entry makes `npm run typecheck` exit 0 without checking it. The solution holds five: `packages/shared`, `packages/server`, `packages/client`, `packages/client/tsconfig.node.json`, and `game`. `app/`, `transports/` and `tests/` are each checked by their own `tsc -p` invocation, run by the same script; `storage/` will be, once that directory exists.
+> **Every new project must be added to `references` in the root `tsconfig.json` — or to the `typecheck` script if it lives outside the solution.** `tsc --build` only visits what is listed there, so a missing entry makes `npm run typecheck` exit 0 without checking it. The solution holds five: `packages/shared`, `packages/server`, `packages/client`, `packages/client/tsconfig.node.json`, and `game`. `app/`, `storage/`, `transports/` and `tests/` are each checked by their own `tsc -p` invocation, run by the same script.
 
 **`prepare` runs on every `npm install`, and is guarded against running outside a git checkout.** `git config core.hooksPath .githooks` exits 128 when there is no `.git` — a Docker build that copies source and the lockfile but not history, a source tarball, a CI cache that drops `.git` — and an unguarded call would take the whole install down with it. The script checks for a git directory first and falls back to a no-op when there is none, so `npm install` still succeeds in a checkout that has no hooks to wire.
 
-**The dependency direction is what the injection buys.** `app/` imports `transports/socketio` and, once it exists, `storage/`; all three import `@mudloom/server` through `node_modules` exactly as a creator outside this repository would, and `server` references only `shared`. Nothing points back down: `transports/` depends on the engine's transport interfaces without the engine depending on socket.io, `storage/` depends on the engine's store interfaces without the engine depending on a database, and nothing under `packages/` can import `app/`, `transports/` or `storage/` without a relative path no review would let stand. Inside the solution the direction is compiler-enforced, since project references reject a cycle rather than merely discouraging one.
+**The dependency direction is what the injection buys.** `app/` imports `transports/socketio` and `storage/`; all three import `@mudloom/server` through `node_modules` exactly as a creator outside this repository would, and `server` references only `shared`. Nothing points back down: `transports/` depends on the engine's transport interfaces without the engine depending on socket.io, `storage/` depends on the engine's store interfaces without the engine depending on a database, and nothing under `packages/` can import `app/`, `transports/` or `storage/` without a relative path no review would let stand. Inside the solution the direction is compiler-enforced, since project references reject a cycle rather than merely discouraging one.
 
 **`tests/`, `transports/`, `storage/` and `app/` sit outside the solution, each deliberately.** `tests/` sets `noEmit`, declares `types: ["node"]`, and maps `@mudloom/shared` to source through `paths`: under project references TypeScript would redirect an import of `packages/*/src/**` to the matching `dist/*.d.ts`, so the tests would fail to check before the first build (`TS6305`) and check stale declarations after one. `transports/`, `storage/` and `app/` run as authored under type stripping, so their relative imports carry `.ts` extensions — which requires `allowImportingTsExtensions`, which requires `noEmit`, which a project referenced by another may not set (`TS6310`): `app` could not reference `transports/socketio` or `storage` inside the solution. All four are ordinary `tsc -p` invocations instead, run after `tsc --build` so they check against fresh declarations.
 

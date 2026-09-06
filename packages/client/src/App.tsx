@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
   ChatMessage,
   GameOutput,
+  IItemPublic,
   IPlayerPublic,
   IRoomState,
   JoinRejection,
@@ -29,6 +30,12 @@ export default function App() {
 
   const [playerId, setPlayerId] = useState<string | undefined>(undefined);
   const [room, setRoom] = useState<IRoomState | undefined>(undefined);
+  // Authoritative and replacing, the same rule room:update follows for a
+  // room: inventory:update carries the player's whole inventory every time,
+  // so this is set from it outright rather than patched. Nothing here needs
+  // persisting for a reconnection — the server sends it again behind every
+  // game:welcome.
+  const [inventory, setInventory] = useState<IItemPublic[]>([]);
   const [entries, setEntries] = useState<readonly LogEntry[]>([]);
   const [visited, setVisited] = useState<ReadonlyMap<string, VisitedRoom>>(new Map());
   const [rejection, setRejection] = useState<string | undefined>(undefined);
@@ -147,6 +154,7 @@ export default function App() {
       currentExitsRef.current = [];
       setPlayerId(undefined);
       setRoom(undefined);
+      setInventory([]);
       setEntries([]);
       setVisited(new Map());
       setRejection(undefined);
@@ -193,6 +201,15 @@ export default function App() {
       remember(next);
     };
 
+    // The same rule as room:update, for the other list the server owns: the
+    // whole inventory replaces what is held, never merged into it. Arrives
+    // after every take or drop, and immediately behind every game:welcome —
+    // which is the entire mechanism a reconnection needs to recover this
+    // panel, with nothing for the client to remember on its own.
+    const handleInventory = (items: IItemPublic[]): void => {
+      setInventory(items);
+    };
+
     // The other half of §6.3: everybody who did not move patches their own
     // occupant list from a notification. The same notification also becomes a
     // log line, built in ChatLog rather than here — turning it into a sentence
@@ -225,6 +242,7 @@ export default function App() {
     socket.on('game:output', handleOutput);
     socket.on('room:chat', handleChat);
     socket.on('room:update', handleRoomUpdate);
+    socket.on('inventory:update', handleInventory);
     socket.on('room:playerJoined', handleJoined);
     socket.on('room:playerLeft', handleLeft);
 
@@ -237,6 +255,7 @@ export default function App() {
       socket.off('game:output', handleOutput);
       socket.off('room:chat', handleChat);
       socket.off('room:update', handleRoomUpdate);
+      socket.off('inventory:update', handleInventory);
       socket.off('room:playerJoined', handleJoined);
       socket.off('room:playerLeft', handleLeft);
     };
@@ -275,7 +294,7 @@ export default function App() {
           <CommandInput onCommand={sendCommand} disabled={!connected} />
         </>
       }
-      right={<Sidebar room={room} onCommand={sendCommand} />}
+      right={<Sidebar room={room} inventory={inventory} onCommand={sendCommand} />}
     />
   );
 }

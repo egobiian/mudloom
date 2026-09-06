@@ -53,6 +53,7 @@ export interface IRoomState extends IEntityBase {
   players: IPlayerPublic[];
   npcs: INPCPublic[];
   enemies: IEnemyPublic[];
+  items: IItemPublic[];
 }
 
 // ── Players ──────────────────────────────────────────
@@ -89,4 +90,31 @@ export interface IEnemyDef extends INPCDef {
 // client switches on to draw a threat differently from a shopkeeper.
 export interface IEnemyPublic extends IEntityBase {
   kind: 'enemy';
+}
+
+// ── Items ────────────────────────────────────────────
+
+// An item is a prototype, not an object: one rusty-sword definition, as
+// many swords as needed — on a floor, in an inventory, in two different
+// players' hands at once. spawn is read at load, for any prototype that
+// has no instances yet, and seeds one instance in each room listed;
+// portable, true unless set false, is what takeItem then refuses. spawn
+// never reaches the client — where a thing appears is world configuration,
+// not room state.
+//
+// No index signature: it would defeat excess property checking on every
+// literal, which is what makes a misspelled property visible at all. A
+// world needing fields of its own declares its own interface extending
+// this one instead — IReactive extends IEnemyDef already does the same
+// for an enemy's reactions.
+export interface IItemDef extends IEntityBase {
+  spawn?: string[];
+  portable?: boolean;
+}
+
+// One instance of an IItemDef. protoId is what lets the client group
+// interchangeable copies under the definition they came from, alongside
+// this instance's own id.
+export interface IItemPublic extends IEntityBase {
+  protoId: string;
 }

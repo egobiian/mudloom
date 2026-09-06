@@ -22,6 +22,12 @@ import type { Socket } from 'socket.io-client';
 // never depends on packages/server having been built.
 import { GameEngine } from '../packages/server/src/engine/GameEngine.ts';
 import type { ILogger } from '../packages/server/src/logging/logger.ts';
+// Every engine in this file gets its own in-memory database: isolation with
+// nothing on disk, no shared state between test files and no cleanup step, the
+// same way port: 0 gets an isolated port. Nothing here ever reaches the
+// project's own data/.
+import { makeSqliteStores } from '../storage/src/index.ts';
+
 // The transport both engines in this file open sockets through. Imported by
 // its real .ts extension, the same reasoning as every relative import above:
 // this file runs as authored, and tests/tsconfig.json allows the extension.
@@ -82,6 +88,9 @@ function captureHookOutput(
     broadcastChat: () => {},
     movePlayer: () => ({ status: 'no-player' }),
     interactWith: () => ({ status: 'no-player' }),
+    getInventory: () => undefined,
+    takeItem: () => ({ status: 'no-player' }),
+    dropItem: () => ({ status: 'no-player' }),
     getCommands: () => [],
   };
 
@@ -400,6 +409,7 @@ describe('room lifecycle notifications', () => {
       name: 'Notifications Test World',
       gamePath,
       logger: silentLogger,
+      stores: makeSqliteStores({ dbPath: ':memory:', logger: silentLogger }),
       transports: [transport],
     });
     await engine.loadWorld();
@@ -714,6 +724,7 @@ describe('lifecycle hooks: containment and timing on a fixture world', () => {
       name: 'Hooks Test World',
       gamePath: hooksDir,
       logger: hooksLogger,
+      stores: makeSqliteStores({ dbPath: ':memory:', logger: silentLogger }),
       transports: [hooksTransport],
       // Short rather than the engine's own default: the guard on consecutive
       // world-ordered moves further down unfolds one hop per pulse, and this

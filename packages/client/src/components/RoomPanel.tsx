@@ -1,4 +1,4 @@
-import type { IEnemyPublic, INPCPublic, IRoomState } from '@mudloom/shared';
+import type { IEnemyPublic, IItemPublic, INPCPublic, IRoomState } from '@mudloom/shared';
 
 export interface RoomPanelProps {
   room: IRoomState;
@@ -13,6 +13,49 @@ export interface RoomPanelProps {
 // "shopkeeper" or "threat" on sight, the same job an authored image does.
 function defaultImage(kind: 'npc' | 'enemy'): string {
   return kind === 'npc' ? '/game/npc.svg' : '/game/enemy.svg';
+}
+
+// Items carry no kind — there is only ever one fallback for a thing on the
+// floor, so no switch is needed the way defaultImage above needs one.
+const DEFAULT_ITEM_IMAGE = '/game/item.svg';
+
+// One row per prototype rather than one per instance. IItemPublic.protoId is
+// what makes two instances of the same rusty sword interchangeable, and
+// count is the only thing that tells them apart once grouped — the name,
+// description and image all come from whichever instance is seen first,
+// since a prototype's instances agree on all three.
+interface ItemGroup {
+  protoId: string;
+  name: string;
+  description?: string;
+  image?: string;
+  count: number;
+}
+
+// Insertion order, not sorted: the room's own items order is the order the
+// server sent, and a group takes the position of its first instance in it.
+function groupByProto(items: IItemPublic[]): ItemGroup[] {
+  const groups = new Map<string, ItemGroup>();
+
+  for (const item of items) {
+    const existing = groups.get(item.protoId);
+    if (existing !== undefined) {
+      existing.count += 1;
+      continue;
+    }
+    groups.set(item.protoId, {
+      protoId: item.protoId,
+      name: item.name,
+      count: 1,
+      // exactOptionalPropertyTypes: a property built with `undefined` is not
+      // the same as one left off, so an absent field is spread away rather
+      // than assigned.
+      ...(item.description !== undefined ? { description: item.description } : {}),
+      ...(item.image !== undefined ? { image: item.image } : {}),
+    });
+  }
+
+  return [...groups.values()];
 }
 
 // Where the player is standing, as the left column shows it.
@@ -51,6 +94,21 @@ export function RoomPanel({ room, onCommand }: RoomPanelProps) {
             >
               {exit}
             </button>
+          ))}
+        </div>
+      ) : null}
+
+      {/* What is lying on the ground, grouped by prototype rather than listed
+          once per instance — Inventory.tsx is the other view of the same
+          protoId, for what the player already carries. The name is a button
+          and not a label: clicking it sends `take <name>`, the exact word a
+          player could have typed, and the server resolves it the same way
+          either path. */}
+      {room.items.length > 0 ? (
+        <div className="room-panel-section room-panel-items">
+          <span className="section-label">Items</span>
+          {groupByProto(room.items).map((group) => (
+            <ItemRow key={group.protoId} group={group} onCommand={onCommand} />
           ))}
         </div>
       ) : null}
@@ -113,6 +171,44 @@ function CharacterRow({ character, onCommand }: CharacterRowProps) {
             whose definition carries none. */}
         {character.description !== undefined ? (
           <p className="room-panel-character-description">{character.description}</p>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
+interface ItemRowProps {
+  group: ItemGroup;
+  onCommand: (input: string) => void;
+}
+
+// One row per prototype present, protoId-keyed above rather than id-keyed —
+// there is no single instance id left once instances are grouped, and
+// protoId is the one thing every member of the group agrees on. The name is
+// a button for the same reason CharacterRow's is: it sends `take <name>`,
+// the word a player could have typed, and a stack of two drops to one row
+// showing one fewer the moment room:update says so. The count renders only
+// past one, so a lone rusty sword still reads as "Rusty Sword" and not
+// "Rusty Sword ×1".
+function ItemRow({ group, onCommand }: ItemRowProps) {
+  return (
+    <div className="room-panel-item-row">
+      <img
+        className="room-panel-item-image"
+        src={group.image ?? DEFAULT_ITEM_IMAGE}
+        alt={group.name}
+      />
+      <div className="room-panel-item-body">
+        <button
+          type="button"
+          className="room-panel-item-name"
+          onClick={() => onCommand(`take ${group.name}`)}
+        >
+          {group.name}
+          {group.count > 1 ? ` ×${group.count}` : ''}
+        </button>
+        {group.description !== undefined ? (
+          <p className="room-panel-item-description">{group.description}</p>
         ) : null}
       </div>
     </div>

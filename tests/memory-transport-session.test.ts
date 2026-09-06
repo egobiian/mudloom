@@ -1,10 +1,12 @@
 import { join } from 'node:path';
+import { setImmediate } from 'node:timers';
 
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import type {
   ChatMessage,
   GameOutput,
+  IItemPublic,
   IRoomState,
   PlayerNotification,
   WelcomePayload,
@@ -17,6 +19,12 @@ import type {
 import { GameEngine } from '../packages/server/src/engine/GameEngine.ts';
 import type { ILogger } from '../packages/server/src/logging/logger.ts';
 import type { ServerMessage } from '../packages/server/src/net/transport.ts';
+// Every engine in this file gets its own in-memory database: isolation with
+// nothing on disk, no shared state between test files and no cleanup step, the
+// same way port: 0 gets an isolated port. Nothing here ever reaches the
+// project's own data/.
+import { makeSqliteStores } from '../storage/src/index.ts';
+
 // The one transport this file drives, and the only thing it has in common
 // with the suites beside it that open a real one: the interface. connect()
 // is a plain function call, send() is a synchronous array push, and a close
@@ -90,6 +98,13 @@ function playerLeftDataOf(message: ServerMessage | undefined): PlayerNotificatio
   return message.data;
 }
 
+function inventoryDataOf(message: ServerMessage | undefined): IItemPublic[] {
+  if (message === undefined || message.type !== 'inventory:update') {
+    throw new Error(`Expected 'inventory:update', got ${describeMessage(message)}.`);
+  }
+  return message.data;
+}
+
 describe('a whole session on a MemoryTransport, with no socket anywhere in it', () => {
   let transport: MemoryTransport;
   let engine: GameEngine;
@@ -108,6 +123,7 @@ describe('a whole session on a MemoryTransport, with no socket anywhere in it', 
       name: 'Memory Session Test World',
       gamePath,
       logger: silentLogger,
+      stores: makeSqliteStores({ dbPath: ':memory:', logger: silentLogger }),
       transports: [transport],
     });
     await engine.loadWorld();
@@ -132,16 +148,37 @@ describe('a whole session on a MemoryTransport, with no socket anywhere in it', 
   // ClientMessage carries no protocol field at all, and net/transport.ts
   // says why: that check exists for a client bundle a browser cached past a
   // deploy, and a transport with no cache to go stale has nothing to check.
-  function joinAndWelcome(client: IMemoryClient, username: string): WelcomePayload {
+  //
+  // The one thing on this transport that does not answer inside send(): a
+  // join asks the store who this name belongs to, so the welcome lands on a
+  // later turn. Yielding to a macrotask is what waits for it without waiting
+  // on a duration — every promise the join awaits is resolved before it is
+  // handed back, the store under these engines being synchronous, so the
+  // whole chain has run by the time a setImmediate callback does. Every
+  // other assertion in this file still reads a list, because a command is
+  // still answered inside the call that sent it.
+  async function joinAndWelcome(client: IMemoryClient, username: string): Promise<WelcomePayload> {
     client.send({ type: 'player:join', username });
-    return welcomeDataOf(client.received[client.received.length - 1]);
+    await new Promise<void>((settle) => {
+      setImmediate(settle);
+    });
+    // The welcome is always first: ConnectionHandler now follows it with an
+    // inventory:update on the very next line it sends, so "the last thing
+    // received" no longer names the welcome — it names that inventory
+    // message instead. Reading a fixed position is what still names the
+    // welcome correctly regardless of what a test goes on to do afterwards.
+    return welcomeDataOf(client.received[0]);
   }
 
-  it('joining answers with game:welcome alone, and the start room it carries has no start flag on it', () => {
+  it('joining answers with game:welcome then inventory:update, and the start room the welcome carries has no start flag on it', async () => {
     const amara = connect();
-    const welcome = joinAndWelcome(amara, 'Amara');
+    const welcome = await joinAndWelcome(amara, 'Amara');
 
-    expect(amara.received).toHaveLength(1);
+    // Two messages, not one: the welcome, and the inventory:update seating a
+    // session always sends immediately behind it (empty here, since Amara
+    // owns nothing yet). Every index counted from a join elsewhere in this
+    // file is shifted by this same one message.
+    expect(amara.received).toHaveLength(2);
     expect(welcome.room.id).toBe('town-square');
     expect(welcome.room.exits).toEqual(['north', 'east']);
 
@@ -161,35 +198,55 @@ describe('a whole session on a MemoryTransport, with no socket anywhere in it', 
     expect(Object.keys(self).sort()).toEqual(['id', 'username']);
   });
 
-  it('a command is answered with exactly one game:output naming the room', () => {
+  it('a join is answered with the welcome and then the inventory, in that order, empty for a player who carries nothing', async () => {
+    const jara = connect();
+    jara.send({ type: 'player:join', username: 'Jara' });
+    await new Promise<void>((settle) => {
+      setImmediate(settle);
+    });
+
+    expect(jara.received).toHaveLength(2);
+    // The welcome names who and where; nothing about it says what they hold.
+    expect(welcomeDataOf(jara.received[0]).room.id).toBe('town-square');
+    // The inventory follows on its own message, sent even though Jara owns
+    // nothing — the client is told an empty list rather than told nothing,
+    // so it never has to guess whether "nothing yet" means empty or unsent.
+    expect(inventoryDataOf(jara.received[1])).toEqual([]);
+  });
+
+  it('a command is answered with exactly one game:output naming the room', async () => {
     const boris = connect();
-    joinAndWelcome(boris, 'Boris');
+    await joinAndWelcome(boris, 'Boris');
 
     boris.send({ type: 'player:command', input: 'look' });
 
-    expect(boris.received).toHaveLength(2);
-    const output = outputDataOf(boris.received[1]);
+    // Three, not two: the welcome and its inventory:update from the join,
+    // then the one game:output this command adds.
+    expect(boris.received).toHaveLength(3);
+    const output = outputDataOf(boris.received[2]);
     expect(output.type).toBe('narrative');
     expect(output.content).toContain('Town Square');
   });
 
-  it('a move delivers the mover their new room, then its name — in that order', () => {
+  it('a move delivers the mover their new room, then its name — in that order', async () => {
     const cara = connect();
-    joinAndWelcome(cara, 'Cara');
+    await joinAndWelcome(cara, 'Cara');
 
     cara.send({ type: 'player:command', input: 'north' });
 
-    expect(cara.received).toHaveLength(3);
-    const room = roomUpdateDataOf(cara.received[1]);
+    // Four: welcome, its inventory:update, then the room:update and output
+    // this move adds.
+    expect(cara.received).toHaveLength(4);
+    const room = roomUpdateDataOf(cara.received[2]);
     expect(room.id).toBe('tavern');
-    expect(outputDataOf(cara.received[2])).toEqual({ type: 'narrative', content: 'Tavern' });
+    expect(outputDataOf(cara.received[3])).toEqual({ type: 'narrative', content: 'Tavern' });
   });
 
-  it('two players standing in the same room each hear the other say something, on their own connection', () => {
+  it('two players standing in the same room each hear the other say something, on their own connection', async () => {
     const dara = connect();
-    joinAndWelcome(dara, 'Dara');
+    await joinAndWelcome(dara, 'Dara');
     const elan = connect();
-    joinAndWelcome(elan, 'Elan');
+    await joinAndWelcome(elan, 'Elan');
 
     elan.send({ type: 'player:command', input: 'say hello, everyone' });
 
@@ -206,11 +263,11 @@ describe('a whole session on a MemoryTransport, with no socket anywhere in it', 
     expect(heardByElan).toEqual(heardByDara);
   });
 
-  it('a disconnecting player is told nothing on the way out, but the room they leave is told they left', () => {
+  it('a disconnecting player is told nothing on the way out, but the room they leave is told they left', async () => {
     const fara = connect();
-    joinAndWelcome(fara, 'Fara');
+    await joinAndWelcome(fara, 'Fara');
     const gus = connect();
-    joinAndWelcome(gus, 'Gus');
+    await joinAndWelcome(gus, 'Gus');
 
     gus.close();
 
@@ -218,15 +275,16 @@ describe('a whole session on a MemoryTransport, with no socket anywhere in it', 
     expect(departure.player.username).toBe('Gus');
 
     // Closing a connection is not a message delivered to it: Gus's own list
-    // ends exactly where it started, at their own welcome.
-    expect(gus.received).toHaveLength(1);
+    // ends exactly where it started, at their own welcome and the
+    // inventory:update the join sends right behind it.
+    expect(gus.received).toHaveLength(2);
   });
 
-  it('quitting delivers the goodbye and then game:ended, in that order, before the connection is gone', () => {
+  it('quitting delivers the goodbye and then game:ended, in that order, before the connection is gone', async () => {
     const witness = connect();
-    joinAndWelcome(witness, 'Witness');
+    await joinAndWelcome(witness, 'Witness');
     const hana = connect();
-    joinAndWelcome(hana, 'Hana');
+    await joinAndWelcome(hana, 'Hana');
 
     hana.send({ type: 'player:command', input: 'quit' });
 
@@ -254,14 +312,18 @@ describe('a whole session on a MemoryTransport, with no socket anywhere in it', 
     expect(departure.player.username).toBe('Hana');
   });
 
-  it("a room's own hooks never reach the client, even for a room that declares two of them", () => {
+  it("a room's own hooks never reach the client, even for a room that declares two of them", async () => {
     const ivy = connect();
-    joinAndWelcome(ivy, 'Ivy');
+    await joinAndWelcome(ivy, 'Ivy');
 
     ivy.send({ type: 'player:command', input: 'east' });
     ivy.send({ type: 'player:command', input: 'northeast' });
 
-    const arrival = roomUpdateDataOf(ivy.received[3]);
+    // Was index 3 before the join grew a second message: welcome and its
+    // inventory:update sit at 0 and 1, the first move's room:update and
+    // output at 2 and 3, so the second move's room:update — the arrival —
+    // lands one further on, at 4.
+    const arrival = roomUpdateDataOf(ivy.received[4]);
     expect(arrival.id).toBe('dark-cave');
 
     // dark-cave declares both onEnter and onPulse. Over a real socket a

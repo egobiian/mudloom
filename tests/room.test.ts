@@ -95,12 +95,17 @@ describe('Room', () => {
     expect('image' in state).toBe(false);
   });
 
-  it('leaves items out of toState() entirely, because IRoomState does not declare it yet', () => {
+  it('reports items empty from toState(), the same shape players takes', () => {
     const room = new Room({ id: 'cave', name: 'Cave', exits: {} });
 
     const state: IRoomState = room.toState();
 
-    expect('items' in state).toBe(false);
+    // This case used to assert the key was absent, back when the contract had
+    // not declared it. The contract now has, and the list is empty for the
+    // reason players is: a room tracks what the world declares in it, and an
+    // instance is recorded by a store rather than declared — so whoever holds
+    // the instances is what projects them into this slot.
+    expect(state.items).toEqual([]);
   });
 
   it('exposes the exit direction names in toState(), not the rooms they lead to', () => {

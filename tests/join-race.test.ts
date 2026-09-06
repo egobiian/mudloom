@@ -1,0 +1,313 @@
+import { join } from 'node:path';
+import { setImmediate } from 'node:timers';
+
+import { describe, expect, it } from 'vitest';
+
+import type { WelcomePayload } from '@mudloom/shared';
+
+// Not exported from @mudloom/server's public entry point on purpose, the same
+// reasoning every other suite in this repository gives for its own imports:
+// straight from source by relative .ts path, so this file never depends on
+// packages/server having been built.
+import { GameEngine } from '../packages/server/src/engine/GameEngine.ts';
+import type { ILogger } from '../packages/server/src/logging/logger.ts';
+import type { ServerMessage } from '../packages/server/src/net/transport.ts';
+import type { IPlayerStore, IStores } from '../packages/server/src/persistence/stores.ts';
+// Every engine in this file gets its own in-memory database: isolation with
+// nothing on disk, no shared state between test files and no cleanup step, the
+// same way port: 0 gets an isolated port. Nothing here ever reaches the
+// project's own data/.
+import { makeSqliteStores } from '../storage/src/index.ts';
+
+// The one transport this file drives, the same reasoning
+// tests/memory-transport-session.test.ts gives for its own import: connect()
+// is a plain function call and send() is a synchronous array push, so what
+// this file is racing is ConnectionHandler.join() against a socket dying,
+// never against a wire.
+import { MemoryTransport } from '../transports/memory/index.ts';
+import type { IMemoryClient } from '../transports/memory/index.ts';
+
+// This file exists for one race, and its own reason not to live inside
+// tests/multiplayer.test.ts or tests/persistence.test.ts beside every other
+// join: ConnectionHandler.join() awaits the player store twice — once to
+// find the name, once more to create it when nobody has — and a connection
+// that dies during either await used to be seated anyway. It was indexed
+// behind a socket that would never send or receive another byte: its folded
+// name sat in byFoldedName answering `name-taken` to every later join under
+// it, forever, and a ghost stood in the room's occupant list. Teardown could
+// never find it and clean it up, because ITransportHost.disconnected() (net/
+// transport.ts, obligation 1) arrives exactly once per connection, and it
+// arrived while this connection was not in byConnection yet — the one index
+// that path knows how to search. The fix is the joiningConnections/
+// diedJoining pair in ConnectionHandler.ts: a death that lands in that
+// window is recorded rather than dropped, and admit() reads the record the
+// moment its awaits are over, abandoning the seat rather than completing it.
+// The same gap let a second player:join on the same connection slip past the
+// duplicate-join guard, which checked byConnection alone; the fix widens it
+// to check joiningConnections too.
+//
+// Every other suite in this repository drives its engine off
+// makeSqliteStores() directly, and node:sqlite's DatabaseSync is
+// synchronous under the async interface persistence/stores.ts declares: each
+// `await this.players.findByUsername(...)` resumes on the microtask queue
+// before a synchronous close() or a second send() gets any turn to run, so
+// the window the fix closes never opens on that driver. That is not a gap
+// in those suites — it is what makes them suites about the ordinary path —
+// but it does mean this race is structurally unreachable anywhere in
+// tests/**/*.test.ts except here. What this file adds is the one thing no
+// other suite needed: a store whose findByUsername actually yields, so a
+// test can park a join mid-flight and act on the connection while it waits.
+const silentLogger: ILogger = {
+  debug: () => {},
+  info: () => {},
+  warn: () => {},
+  error: () => {},
+};
+
+// Points at the repository's own game/, never a fixture: this suite has no
+// world of its own to author, and the shipped one already has a start room,
+// which is everything a join needs.
+const gamePath = join(import.meta.dirname, '..', 'game');
+
+function describeMessage(message: ServerMessage | undefined): string {
+  return message === undefined ? 'nothing' : `'${message.type}'`;
+}
+
+function welcomeDataOf(message: ServerMessage | undefined): WelcomePayload {
+  if (message === undefined || message.type !== 'game:welcome') {
+    throw new Error(`Expected 'game:welcome', got ${describeMessage(message)}.`);
+  }
+  return message.data;
+}
+
+// A promise the test releases on its own signal rather than on a timer,
+// which is what lets a join be held open for exactly as long as a test
+// needs and not a turn longer. resolve() is idempotent by construction —
+// the underlying Promise executor only ever calls it once.
+interface Deferred {
+  readonly promise: Promise<void>;
+  resolve(): void;
+}
+
+function makeDeferred(): Deferred {
+  let release: () => void = () => {};
+  const promise = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return {
+    promise,
+    resolve: () => release(),
+  };
+}
+
+// A delegating IStores whose players.findByUsername awaits `gate` before it
+// asks the real store anything. Every other method — listAll, create,
+// setRoom, touch, and the whole of items — passes straight through
+// unchanged: the defect lives behind this one await, and this is an
+// ordinary caller's move against IPlayerStore, not a second implementation
+// of it.
+function withGatedFindByUsername(stores: IStores, gate: Deferred): IStores {
+  const players: IPlayerStore = {
+    listAll: () => stores.players.listAll(),
+    async findByUsername(username) {
+      await gate.promise;
+      return stores.players.findByUsername(username);
+    },
+    create: (player) => stores.players.create(player),
+    setRoom: (playerId, roomId) => stores.players.setRoom(playerId, roomId),
+    touch: (playerId) => stores.players.touch(playerId),
+  };
+
+  return {
+    players,
+    items: stores.items,
+    open: () => stores.open(),
+    close: () => stores.close(),
+  };
+}
+
+// One turn of the macrotask queue. Once `gate` is released, everything
+// admit() still has to await — the create() a new name takes, the touch() a
+// returning one takes — resolves on the microtask queue behind it, the same
+// synchronous driver every other suite in this repository relies on for the
+// same wait; a setImmediate callback runs after all of it, the same
+// reasoning tests/multiplayer.test.ts and tests/persistence.test.ts give for
+// their own joinAndWelcome().
+function settle(): Promise<void> {
+  return new Promise((resolve) => {
+    setImmediate(resolve);
+  });
+}
+
+// One engine per test, never shared: every assertion below counts exact
+// occupants or exact sessions on one connection, and an engine still holding
+// a previous test's players would make either count a lie. Each harness gets
+// its own MemoryTransport, its own in-memory store and its own Deferred, so
+// releasing one test's gate can never resume a join that belongs to another.
+interface Harness {
+  readonly engine: GameEngine;
+  readonly gate: Deferred;
+  // The store underneath the gate, kept so a test can read back what the
+  // store actually holds without waiting on the gate itself — there is
+  // nothing left to wait for once a row has already been written.
+  readonly rawPlayers: IPlayerStore;
+  connect(): IMemoryClient;
+  teardown(): Promise<void>;
+}
+
+async function buildHarness(): Promise<Harness> {
+  const rawStores = makeSqliteStores({ dbPath: ':memory:', logger: silentLogger });
+  const gate = makeDeferred();
+  const stores = withGatedFindByUsername(rawStores, gate);
+
+  const transport = new MemoryTransport();
+  const engine = new GameEngine({
+    name: 'Join Race Test World',
+    gamePath,
+    logger: silentLogger,
+    stores,
+    transports: [transport],
+  });
+  await engine.loadWorld();
+  await engine.start();
+
+  const clients: IMemoryClient[] = [];
+
+  return {
+    engine,
+    gate,
+    rawPlayers: rawStores.players,
+    connect: () => {
+      const client = transport.connect();
+      clients.push(client);
+      return client;
+    },
+    teardown: async () => {
+      for (const client of clients) {
+        client.close();
+      }
+      await engine.stop();
+    },
+  };
+}
+
+describe('a join whose connection dies while the store is still answering', () => {
+  it('is not seated: a fresh connection under the same name is welcomed, not name-taken, and stands alone in the room', async () => {
+    const harness = await buildHarness();
+    try {
+      const ghost = harness.connect();
+      ghost.send({ type: 'player:join', username: 'Wren' });
+      // client.send() has already returned by this line, and so has the
+      // join it dispatched — all the way down to admit()'s own first await,
+      // findByUsername on the gated store, parked on `gate.promise`. An
+      // async function runs synchronously up to the first await that is
+      // actually pending, so nothing here has to wait on a macrotask to
+      // reach that point: the connection is parked before this line runs.
+      ghost.close();
+
+      harness.gate.resolve();
+      await settle();
+
+      // The row create() wrote before the death check ran is left standing.
+      // ConnectionHandler.ts's own comment says why: it records only that
+      // this player exists and where they left off, which is true whether
+      // or not the join that wrote it ever seated anyone. Read straight off
+      // the underlying store, bypassing the gate: there is nothing left to
+      // await, and this is the proof that the row existing did no harm.
+      const abandonedRow = await harness.rawPlayers.findByUsername('Wren');
+      expect(abandonedRow).toBeDefined();
+
+      const survivor = harness.connect();
+      survivor.send({ type: 'player:join', username: 'Wren' });
+      await settle();
+
+      // Welcomed, not name-taken: the ghost never reached byFoldedName, so
+      // there was no holder for this join to collide with. It resumes the
+      // very row the abandoned join created — the same id — rather than
+      // colliding with it or duplicating it.
+      const welcome = welcomeDataOf(survivor.received[0]);
+      expect(welcome.playerId).toBe(abandonedRow?.id);
+      expect(survivor.received).toHaveLength(2);
+
+      // Exactly one live player in the start room: the ghost was never
+      // indexed and never placed, so nothing had to be swept out for this
+      // list to be right.
+      const room = harness.engine.getRoom('town-square');
+      expect(room?.players).toEqual([{ id: welcome.playerId, username: 'Wren' }]);
+    } finally {
+      await harness.teardown();
+    }
+  });
+});
+
+describe('a second player:join sent on the same connection while the first is still parked', () => {
+  it('seats only the first name; the second never reaches the store and nothing is sent back for it', async () => {
+    const harness = await buildHarness();
+    try {
+      const client = harness.connect();
+      client.send({ type: 'player:join', username: 'Ilse' });
+      // Parked on the gate, exactly as above. The guard this defect widened
+      // is what the next line is aimed at: join() checks byConnection.has()
+      // *or* joiningConnections.has(), and by this line byConnection does
+      // not hold this connection yet — only joiningConnections does, set
+      // before the first join's own await. Without that second check this
+      // send would read both indexes empty and go on to ask the store about
+      // a name of its own.
+      client.send({ type: 'player:join', username: 'Anke' });
+
+      harness.gate.resolve();
+      await settle();
+
+      // Anke's join was turned away before it ever called findByUsername —
+      // the guard returns synchronously, ahead of any await — so no row for
+      // that name exists at all, abandoned or otherwise.
+      expect(await harness.rawPlayers.findByUsername('Anke')).toBeUndefined();
+      const ilse = await harness.rawPlayers.findByUsername('Ilse');
+      expect(ilse).toBeDefined();
+
+      // Two messages on this connection, and both belong to Ilse's own
+      // join: the welcome, and the inventory:update a seated session always
+      // sends immediately behind it. The second join produced neither a
+      // welcome nor a rejection — ConnectionHandler.received() only logs a
+      // warning for it — so a rejection here would be as wrong a count as a
+      // second welcome would be.
+      expect(client.received).toHaveLength(2);
+      const welcome = welcomeDataOf(client.received[0]);
+      expect(welcome.playerId).toBe(ilse?.id);
+
+      // One player in the room, not two: the connection that tried to be
+      // both never seated more than the first name it sent.
+      const room = harness.engine.getRoom('town-square');
+      expect(room?.players).toEqual([{ id: ilse?.id, username: 'Ilse' }]);
+    } finally {
+      await harness.teardown();
+    }
+  });
+});
+
+describe('an ordinary join through the same gated store', () => {
+  it('seats the player normally once the gate is already open: the wrapper alone changes nothing', async () => {
+    const harness = await buildHarness();
+    try {
+      // Released before anything is sent, so nothing below is ever parked —
+      // this is the control the other two cases are a variation of, run
+      // through the identical wrapper to show that gating findByUsername is
+      // not itself what changes the outcome; only interleaving something
+      // with it is.
+      harness.gate.resolve();
+
+      const client = harness.connect();
+      client.send({ type: 'player:join', username: 'Odalys' });
+      await settle();
+
+      const welcome = welcomeDataOf(client.received[0]);
+      expect(welcome.room.id).toBe('town-square');
+      expect(client.received).toHaveLength(2);
+
+      const room = harness.engine.getRoom('town-square');
+      expect(room?.players).toEqual([{ id: welcome.playerId, username: 'Odalys' }]);
+    } finally {
+      await harness.teardown();
+    }
+  });
+});

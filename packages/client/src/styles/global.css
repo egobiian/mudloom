@@ -39,6 +39,7 @@
   --logo-b: oklch(0.66 0.09 305);
   --npc: oklch(0.76 0.07 115);
   --enemy: oklch(0.7 0.1 25);
+  --item: oklch(0.78 0.1 95);
   --hp-text: oklch(0.76 0.09 25);
   --hp-fill: oklch(0.62 0.13 25);
   --scrollbar: oklch(0.32 0.014 265);
@@ -365,7 +366,7 @@ input:focus-visible {
   color: oklch(0.88 0.07 200);
 }
 
-/* ── Room panel: characters and dangers ─────────────── */
+/* ── Room panel: items, characters and dangers ──────── */
 
 .room-panel-section {
   display: flex;
@@ -373,15 +374,63 @@ input:focus-visible {
   gap: 9px;
 }
 
-/* One accent per section, the same pairing the sidebar uses for its own NPC
-   and enemy panels, so the two views of the same room agree on what colour
-   means threat. */
+/* One accent per section, the same pairing the sidebar uses for its own
+   Inventory, NPC and enemy panels, so every view of the same thing agrees on
+   what colour it is. */
+.room-panel-items .section-label {
+  color: var(--item);
+}
+
 .room-panel-characters .section-label {
   color: var(--npc);
 }
 
 .room-panel-dangers .section-label {
   color: var(--enemy);
+}
+
+.room-panel-item-row {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  padding: 9px 0 0;
+  border-top: 1px solid var(--border-row);
+}
+
+.room-panel-item-image {
+  flex: 0 0 40px;
+  width: 40px;
+  height: 40px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  object-fit: cover;
+}
+
+.room-panel-item-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.room-panel-item-name {
+  align-self: flex-start;
+  font-family: var(--font-sans);
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.room-panel-item-name:hover {
+  color: var(--text-strong);
+}
+
+.room-panel-item-description {
+  margin: 0;
+  font-family: var(--font-sans);
+  font-size: 13px;
+  color: var(--text-body);
+  text-wrap: pretty;
 }
 
 .room-panel-character-row {
@@ -677,6 +726,44 @@ input:focus-visible {
 
 .presence-enemies .section-label {
   color: var(--enemy);
+}
+
+.presence-inventory .section-label {
+  color: var(--item);
+}
+
+/* An inventory row carries an image alongside its name, which the plain
+   presence-row above does not; the extra padding and the flex layout below
+   are additive to it, not a replacement for it. */
+.inventory-row.presence-row {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  padding: 9px 0;
+}
+
+.inventory-row-image {
+  flex: 0 0 32px;
+  width: 32px;
+  height: 32px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  object-fit: cover;
+}
+
+.inventory-row-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.inventory-row-description {
+  margin: 0;
+  font-family: var(--font-sans);
+  font-size: 13px;
+  color: var(--text-body);
+  text-wrap: pretty;
 }
 
 .presence-count {

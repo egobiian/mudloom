@@ -37,11 +37,51 @@ const look: ICommandDef = {
 
     lines.push('', room.exits.length > 0 ? `Exits: ${room.exits.join(', ')}` : 'Exits: none');
 
+    // Names throughout the lists below, never descriptions. A name is what the
+    // player types back — `take` and `interact` both want one — and two
+    // instances of one prototype share theirs, so a list of names repeats a
+    // word where a list of descriptions would repeat a paragraph on every
+    // glance. The prose above is where this world spends its sentences; the
+    // closer reading a description exists for wants a verb of its own, and
+    // this world has not written one yet.
+
     // Other occupants means other: whoever typed this already knows they are
     // standing here, and a heading over an empty list says nothing at all.
+    // The world's own people share the line with the players, because it
+    // answers one question — who is here with you — and the answer does not
+    // turn on whether a person or a file is behind the name. What does turn on
+    // it, which verb reaches whom, is taught by `interact` itself the first
+    // time a username misses, more cheaply than by sorting company into
+    // columns here.
     const others = room.players.filter((occupant) => occupant.id !== playerId);
-    if (others.length > 0) {
-      lines.push(`Also here: ${others.map((occupant) => occupant.username).join(', ')}`);
+    const company = [
+      ...others.map((occupant) => occupant.username),
+      ...room.npcs.map((npc) => npc.name),
+    ];
+    if (company.length > 0) {
+      lines.push(`Also here: ${company.join(', ')}`);
+    }
+
+    // Enemies are told apart, and the label is a warning rather than a
+    // heading. kind exists so a client can draw a threat differently from a
+    // shopkeeper, and prose owes a reader the same distinction a screen gives
+    // them in colour — folded into the line above, the goblin would read as
+    // company. Beware claims nothing about what the creature will do; whether
+    // it does anything at all is its own file's business. It says only that
+    // the world put this one in enemies/ and meant it.
+    if (room.enemies.length > 0) {
+      lines.push(`Beware: ${room.enemies.map((enemy) => enemy.name).join(', ')}`);
+    }
+
+    // Last of the lists: what can come at you outranks what lies still. The
+    // label is `Items:` and not a word for a floor, because the state says
+    // these things are in the room and never where in it — the sword is on
+    // the ground and the fountain very much is not, so `lying` or `standing`
+    // would each be wrong about one of them. It is also what an arrival over
+    // telnet prints, so a player reads one vocabulary walking in and looking
+    // again.
+    if (room.items.length > 0) {
+      lines.push(`Items: ${room.items.map((item) => item.name).join(', ')}`);
     }
 
     // narrative, because this is the world speaking rather than the engine

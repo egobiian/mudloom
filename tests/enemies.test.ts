@@ -1,6 +1,7 @@
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setImmediate } from 'node:timers';
 
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
@@ -15,6 +16,12 @@ import { Room } from '../packages/server/src/entities/Room.ts';
 import { GameEngine } from '../packages/server/src/engine/GameEngine.ts';
 import type { ILogger } from '../packages/server/src/logging/logger.ts';
 import type { ServerMessage } from '../packages/server/src/net/transport.ts';
+// Every engine in this file gets its own in-memory database: isolation with
+// nothing on disk, no shared state between test files and no cleanup step, the
+// same way port: 0 gets an isolated port. Nothing here ever reaches the
+// project's own data/.
+import { makeSqliteStores } from '../storage/src/index.ts';
+
 // The one transport this file drives, the same reasoning
 // tests/memory-transport-session.test.ts gives for its own import: connect()
 // is a plain function call and send() is a synchronous array push, so a
@@ -143,6 +150,7 @@ describe('a throwaway world loading an enemy extended with fields of its own', (
       name: 'Extended Enemy Test World',
       gamePath: dir,
       logger: silentLogger,
+      stores: makeSqliteStores({ dbPath: ':memory:', logger: silentLogger }),
       transports: [transport],
     });
     await engine.loadWorld();
@@ -217,6 +225,7 @@ describe('the loader and a sibling behaviour/ directory', () => {
         name: 'Behaviour Sibling Test World',
         gamePath: dir,
         logger: silentLogger,
+        stores: makeSqliteStores({ dbPath: ':memory:', logger: silentLogger }),
         transports: [transport],
       });
       await engine.loadWorld();
@@ -265,6 +274,7 @@ describe("the shipped world's own reaction, wired through provoke()", () => {
       name: 'Enemy Reaction Test World',
       gamePath,
       logger: silentLogger,
+      stores: makeSqliteStores({ dbPath: ':memory:', logger: silentLogger }),
       transports: [transport],
     });
     await engine.loadWorld();
@@ -291,12 +301,23 @@ describe("the shipped world's own reaction, wired through provoke()", () => {
     return message.data;
   }
 
-  it("look's own output reaches the player before the goblin's combat line, in that order", () => {
+  it("look's own output reaches the player before the goblin's combat line, in that order", async () => {
     const originalRandom = Math.random;
 
     try {
       const client = connect();
       client.send({ type: 'player:join', username: 'Spelunker' });
+      // A join asks the store who this name belongs to, so its welcome lands
+      // on a later turn rather than inside send(). A macrotask is what waits
+      // for it without waiting on a duration: every promise the join awaits
+      // is resolved before it is handed back, the store under this engine
+      // being synchronous, so the whole chain has run by the time a
+      // setImmediate callback does. The commands below are still answered
+      // inside the call that sent them, which is what the assertion on their
+      // order reads.
+      await new Promise<void>((settle) => {
+        setImmediate(settle);
+      });
       welcomeDataOf(client.received[0]);
 
       // Into the cave: east to the forest path, northeast up to the goblin.

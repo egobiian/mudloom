@@ -17,6 +17,9 @@ import { GameEngine } from '../packages/server/src/engine/GameEngine.ts';
 import type { ILogger } from '../packages/server/src/logging/logger.ts';
 import type { ITransport } from '../packages/server/src/net/transport.ts';
 import { WorldManager } from '../packages/server/src/world/WorldManager.ts';
+// The stores every engine below is handed. Nothing here ever reaches the
+// project's own data/.
+import { makeSqliteStores } from '../storage/src/index.ts';
 // The transport the one describe block below that opens a socket needs.
 // Imported by its real .ts extension, the same reasoning as every relative
 // import above: this file runs as authored, and tests/tsconfig.json allows
@@ -189,10 +192,15 @@ function makeEngine(
   pulseMs?: number,
   transports: readonly ITransport[] = [],
 ): GameEngine {
+  // Its own in-memory database, like every engine in this suite: isolation with
+  // nothing on disk, no shared state between test files and no cleanup step, the
+  // same way port: 0 gets an isolated port.
+  const stores = makeSqliteStores({ dbPath: ':memory:', logger });
+
   if (pulseMs === undefined) {
-    return new GameEngine({ name, gamePath, logger, transports });
+    return new GameEngine({ name, gamePath, logger, stores, transports });
   }
-  return new GameEngine({ name, gamePath, logger, pulseMs, transports });
+  return new GameEngine({ name, gamePath, logger, pulseMs, stores, transports });
 }
 
 // getPort() answers `number | undefined`, since the one way to be absent is

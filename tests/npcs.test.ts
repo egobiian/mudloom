@@ -1,6 +1,7 @@
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setImmediate } from 'node:timers';
 
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
@@ -14,6 +15,12 @@ import { NPC } from '../packages/server/src/entities/NPC.ts';
 import { GameEngine } from '../packages/server/src/engine/GameEngine.ts';
 import type { ILogger } from '../packages/server/src/logging/logger.ts';
 import type { ServerMessage } from '../packages/server/src/net/transport.ts';
+// Every engine in this file gets its own in-memory database: isolation with
+// nothing on disk, no shared state between test files and no cleanup step, the
+// same way port: 0 gets an isolated port. Nothing here ever reaches the
+// project's own data/.
+import { makeSqliteStores } from '../storage/src/index.ts';
+
 // The one transport this file drives, the same reasoning
 // tests/memory-transport-session.test.ts gives for its own import: connect()
 // is a plain function call and send() is a synchronous array push, so a
@@ -53,6 +60,9 @@ function createRecordingEngine(): { engine: IEngineAPI; sent: SentMessage[] } {
     broadcastChat: () => {},
     movePlayer: () => ({ status: 'no-player' }),
     interactWith: () => ({ status: 'no-player' }),
+    getInventory: () => undefined,
+    takeItem: () => ({ status: 'no-player' }),
+    dropItem: () => ({ status: 'no-player' }),
     getCommands: () => [],
   };
   return { engine, sent };
@@ -229,6 +239,7 @@ describe('interactWith, resolving a name against who is actually in the room', (
       name: 'NPC Matching Test World',
       gamePath: dir,
       logger: silentLogger,
+      stores: makeSqliteStores({ dbPath: ':memory:', logger: silentLogger }),
       transports: [transport],
     });
     await engine.loadWorld();
@@ -253,15 +264,25 @@ describe('interactWith, resolving a name against who is actually in the room', (
   // Joins a fresh player and hands back their id, which is all these tests
   // need: every one of them calls engine.interactWith() directly rather than
   // going through a world command.
-  function joinPlayer(username: string): string {
+  //
+  // Awaited because a join asks the store who the name belongs to, so its
+  // welcome lands on a later turn rather than inside send(). A macrotask is
+  // what waits for it without waiting on a duration: every promise the join
+  // awaits is resolved before it is handed back, the store under this engine
+  // being synchronous, so the whole chain has run by the time a setImmediate
+  // callback does.
+  async function joinPlayer(username: string): Promise<string> {
     const client = transport.connect();
     clients.push(client);
     client.send({ type: 'player:join', username });
+    await new Promise<void>((settle) => {
+      setImmediate(settle);
+    });
     return welcomeDataOf(client.received[0]).playerId;
   }
 
-  it("reaches the character named exactly 'Guard' rather than the prefix match 'Guard Captain' standing beside it", () => {
-    const playerId = joinPlayer('Wanderer');
+  it("reaches the character named exactly 'Guard' rather than the prefix match 'Guard Captain' standing beside it", async () => {
+    const playerId = await joinPlayer('Wanderer');
 
     const result = engine.interactWith(playerId, 'Guard');
 
@@ -271,8 +292,8 @@ describe('interactWith, resolving a name against who is actually in the room', (
     expect(result.character.name).toBe('Guard');
   });
 
-  it('a name nobody answers to comes back not-found, carrying the names of who is actually present', () => {
-    const playerId = joinPlayer('Stranger');
+  it('a name nobody answers to comes back not-found, carrying the names of who is actually present', async () => {
+    const playerId = await joinPlayer('Stranger');
 
     const result = engine.interactWith(playerId, 'Nobody Here');
 
