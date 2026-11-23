@@ -60,6 +60,10 @@ export interface ConnectionHandlerOptions {
   // into it, and each of these runs one hook and nothing else.
   runEnterHook: (room: Room, playerId: string) => void;
   runLeaveHook: (room: Room, playerId: string) => void;
+  // The world's own onPlayerJoin, withheld for the reason the two above are: it
+  // runs against the engine. No room in the signature, because the hook is about
+  // the world and the player entering it rather than about where they stand.
+  runJoinHook: (playerId: string) => void;
   // The inventory mirror changing hands, in both directions. A Player object
   // lives exactly as long as its session, while the item instances a player
   // holds outlive every session — so the engine keeps the inventories of
@@ -90,6 +94,7 @@ export class ConnectionHandler {
   private readonly onCommand: (playerId: string, input: string) => void;
   private readonly runEnterHook: (room: Room, playerId: string) => void;
   private readonly runLeaveHook: (room: Room, playerId: string) => void;
+  private readonly runJoinHook: (playerId: string) => void;
   private readonly attachInventory: (player: Player) => void;
   private readonly detachInventory: (player: Player) => void;
   private readonly flushPlayerValues: (playerId: string) => void;
@@ -139,6 +144,7 @@ export class ConnectionHandler {
     this.onCommand = options.onCommand;
     this.runEnterHook = options.runEnterHook;
     this.runLeaveHook = options.runLeaveHook;
+    this.runJoinHook = options.runJoinHook;
     this.attachInventory = options.attachInventory;
     this.detachInventory = options.detachInventory;
     this.flushPlayerValues = options.flushPlayerValues;
@@ -503,7 +509,7 @@ export class ConnectionHandler {
 
     // Before the player is indexed or placed, so from the first moment
     // anything can reach them they are carrying what the record says they
-    // carry: the enter hook at the bottom of this method reads a whole player.
+    // carry: the two hooks at the bottom of this method read a whole player.
     this.attachInventory(player);
 
     // Indexed and placed before the welcome is sent, so the state the newcomer
@@ -566,14 +572,27 @@ export class ConnectionHandler {
 
     this.logger.info('Player joined', { player: player.username, room: room.id });
 
-    // Last of everything above, and the welcome is the part that matters: a
-    // hook speaks to the player through game:output, and a client that has not
-    // been welcomed is still on the login screen with nowhere to print it
-    // (§8.1). By this line the newcomer is placed and indexed, so a hook that
-    // asks the engine about them is answered about a player who is already
-    // wholly in the world. Behind the log line too, so a hook that fails is
-    // reported after the join it belongs to.
+    // The two hooks come last of everything above, and the welcome is the part
+    // that matters: a hook speaks to the player through game:output, and a
+    // client that has not been welcomed is still on the login screen with
+    // nowhere to print it (§8.1). By this line the newcomer is placed and
+    // indexed, so a hook that asks the engine about them is answered about a
+    // player who is already wholly in the world. Behind the log line too, so a
+    // hook that fails is reported after the join it belongs to.
     //
+    // The world's before the room's, so that an onEnter reads whatever state
+    // onPlayerJoin initialized. Here and not in takeOver(), because a player
+    // reclaiming their own session never left.
+    this.runJoinHook(player.id);
+
+    // The join hook can end this session: it can reach the quit command through
+    // getCommands(), and a transport may deliver disconnected() synchronously
+    // inside close(). That teardown has already run onLeave and taken them out
+    // of the room, so an onEnter now would greet somebody who is not there.
+    if (this.byPlayerId.get(player.id) !== player) {
+      return;
+    }
+
     // The room they actually entered, which for a returning player is the one
     // they left: a room's onEnter is what that room does about somebody
     // standing in it, and firing the start room's for a player who arrived

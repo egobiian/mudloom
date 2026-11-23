@@ -1,11 +1,22 @@
+import { lstat } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-import type { IItemDef, INPCDef, IRoomDef } from '@mudloom/shared';
+import type { IEngineAPI, IItemDef, INPCDef, IRoomDef, IWorldDef } from '@mudloom/shared';
 
 import { Enemy } from '../entities/Enemy.js';
+import { runHook } from '../entities/entity-hooks.js';
 import { NPC } from '../entities/NPC.js';
 import { Room } from '../entities/Room.js';
+import type { ILogger } from '../logging/logger.js';
 import { listContentFiles } from './content-files.js';
+
+// The two names a world may declare itself under, for the reason content-files
+// accepts both extensions: a creator who ships a compiled world hands over .js,
+// and nothing about the definition changes between the two.
+const WORLD_FILE_NAMES = ['world.ts', 'world.js'] as const;
+
+type WorldJoinHook = NonNullable<IWorldDef['onPlayerJoin']>;
 
 // What a message about one kind of character calls it, and the definition it
 // tells the creator to write. Both come from the same fact — which directory is
@@ -71,6 +82,10 @@ export class WorldManager {
   // because items and rooms are different namespaces: a world naming both a
   // room and an item 'well' has made no mistake for a duplicate check to find.
   private readonly itemSources = new Map<string, string>();
+  // The hook a world file declared, beside the file that declared it: a world
+  // has no id of its own, so the path is the only name a failure report can give
+  // the creator to open.
+  private joinHook: { hook: WorldJoinHook; file: string } | undefined = undefined;
 
   // A failed load leaves a half-built world behind, which is correct: every
   // failure here is a startup failure, so the caller's next move is to stop,
@@ -263,6 +278,60 @@ export class WorldManager {
       this.itemPrototypes.set(def.id, def);
       this.itemSources.set(def.id, file);
     }
+  }
+
+  // The optional world.ts or world.js at the root of game/. Neither is a world
+  // with nothing to say about itself; both is a contradiction, because which one
+  // ran would come down to an order nobody chose, so it fails like a duplicate
+  // id and names the two files.
+  async loadWorldDef(gamePath: string): Promise<void> {
+    const root = resolve(gamePath);
+    const found: string[] = [];
+
+    for (const name of WORLD_FILE_NAMES) {
+      const candidate = join(root, name);
+      if (await isPresent(candidate)) {
+        found.push(candidate);
+      }
+    }
+
+    const [file, second] = found;
+
+    if (second !== undefined) {
+      throw new Error(
+        `Two world definitions, ${file} and ${second}. A world declares itself in one ` +
+          'file; remove one of them.',
+      );
+    }
+
+    if (file === undefined) {
+      this.joinHook = undefined;
+      return;
+    }
+
+    const hook = await importWorldHook(file);
+    this.joinHook = hook === undefined ? undefined : { hook, file };
+  }
+
+  // Room.runEnterHook's shape and its reasons: the containment sits behind the
+  // call so no call site can forget it, and a world that declared no hook is the
+  // ordinary world rather than an incomplete one.
+  runJoinHook(playerId: string, engine: IEngineAPI, logger: ILogger): void {
+    const joinHook = this.joinHook;
+    if (joinHook === undefined) {
+      return;
+    }
+
+    const { hook, file } = joinHook;
+
+    runHook({
+      invoke: () => hook(playerId, engine),
+      hookName: 'onPlayerJoin',
+      entity: 'World',
+      entityId: file,
+      playerId,
+      logger,
+    });
   }
 
   // The rooms with something to do on a pulse, for the engine's loop. The array
@@ -676,6 +745,109 @@ function assertItemDef(value: unknown, file: string): asserts value is IItemDef 
       `${file}: item '${id}' has portable set to ${describe(value.portable)}, not a ` +
         'boolean. portable: false marks an item a take refuses; leave it out for one ' +
         'that can be picked up.',
+    );
+  }
+}
+
+// Whether a world file is there, with ENOENT as the only answer that means no.
+// lstat rather than stat, because stat follows a symlink and reports a dangling
+// one as ENOENT: a world.ts the creator can see in their editor would then be
+// skipped in silence instead of failing at its import, naming the file.
+async function isPresent(file: string): Promise<boolean> {
+  try {
+    await lstat(file);
+    return true;
+  } catch (error) {
+    if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT') {
+      return false;
+    }
+    throw error;
+  }
+}
+
+// The world equivalent of importRoomDef, answering with the one thing kept from
+// the definition. The hook is read here, once, so what was checked is what runs:
+// a getter read again at each join could hand back something else.
+async function importWorldHook(file: string): Promise<WorldJoinHook | undefined> {
+  let module: unknown;
+
+  try {
+    // A file URL, not the path, for the reason the other importers convert
+    // one: import() takes a module specifier, and an absolute Windows path
+    // reads as one with a protocol on the front.
+    module = await import(pathToFileURL(file).href);
+  } catch (error) {
+    throw new Error(`Could not load world definition ${file}: ${messageOf(error)}`, {
+      cause: error,
+    });
+  }
+
+  if (typeof module !== 'object' || module === null || !('default' in module)) {
+    throw new Error(
+      `${file} has no default export. A world file exports one IWorldDef as its ` +
+        'default export: `export default myWorld;`.',
+    );
+  }
+
+  const def = module.default;
+
+  if (!isPlainObject(def)) {
+    throw new Error(
+      `${file} default-exports ${describeWorldExport(def)}, not a world definition. A ` +
+        'world file exports one plain IWorldDef object as its default export.',
+    );
+  }
+
+  let onPlayerJoin: unknown;
+
+  try {
+    // A getter is the creator's code too, and one that throws here would
+    // otherwise surface as a bare error with no file attached.
+    onPlayerJoin = 'onPlayerJoin' in def ? def.onPlayerJoin : undefined;
+  } catch (error) {
+    throw new Error(`Could not load world definition ${file}: ${messageOf(error)}`, {
+      cause: error,
+    });
+  }
+
+  assertJoinHook(onPlayerJoin, file);
+  return onPlayerJoin;
+}
+
+// Stricter than the other definitions' object check, because nothing else here
+// would catch the difference: a world has no required field, so a Map or a class
+// instance would pass as a world that declares nothing, and its author would
+// never learn why the hook they wrote does not run.
+function isPlainObject(value: unknown): value is object {
+  if (typeof value !== 'object' || value === null) {
+    return false;
+  }
+
+  const prototype: unknown = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
+}
+
+// describe() with the two answers it has no grammar for at this call site: the
+// objects that reach here are the ones that are not plain, and `export default
+// undefined` is a value rather than "a undefined".
+function describeWorldExport(value: unknown): string {
+  if (value === undefined) {
+    return 'undefined';
+  }
+  if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
+    return 'a non-plain object';
+  }
+  return describe(value);
+}
+
+// Refused at load because runHook would otherwise report it once per join, as a
+// hook that threw, naming the containment rather than the mistake.
+function assertJoinHook(value: unknown, file: string): asserts value is WorldJoinHook | undefined {
+  if (value !== undefined && typeof value !== 'function') {
+    throw new Error(
+      `${file}: the world has ${describe(value)} where its onPlayerJoin should be. ` +
+        'onPlayerJoin(playerId, engine) is what the world does each time a player enters ' +
+        'the game; leave it out for a world with nothing to do then.',
     );
   }
 }

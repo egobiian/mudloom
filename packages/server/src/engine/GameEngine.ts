@@ -335,6 +335,10 @@ export class GameEngine implements IEngineAPI {
     const itemsPath = join(this.gamePath, 'items');
     await this.world.loadItems(itemsPath);
 
+    // The root of game/ rather than a subdirectory, and optional: a world with
+    // no world file has simply said nothing about itself.
+    await this.world.loadWorldDef(this.gamePath);
+
     // Asked once and the answer kept, for the throw: from here every
     // player:join needs a start room, and a throw inside a session handler has
     // nobody to answer. A world with nowhere to begin fails here instead.
@@ -647,6 +651,11 @@ export class GameEngine implements IEngineAPI {
       },
       runLeaveHook: (room, playerId) => {
         room.runLeaveHook(playerId, this, this.logger);
+      },
+      // Closed over this engine for the same reason, and landing on the world
+      // manager's own method, which is the one route to this hook's containment.
+      runJoinHook: (playerId) => {
+        this.world.runJoinHook(playerId, this, this.logger);
       },
       // The inventory mirror changing hands at the two edges of a session.
       // Closures over offlineInventories rather than the map itself, for the
