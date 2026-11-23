@@ -11,9 +11,11 @@ import type {
   InteractResult,
   IPlayerPublic,
   IRoomState,
+  IStat,
   JsonValue,
   MoveOptions,
   MoveResult,
+  SetStatsResult,
   SetValueResult,
   TakeResult,
 } from '@mudloom/shared';
@@ -1644,6 +1646,37 @@ export class GameEngine implements IEngineAPI {
     }
   }
 
+  // Validated whole before anything changes, so a refused list leaves the
+  // player's stats and their screen exactly as they were. Nothing is queued:
+  // stats belong to the session, and a world that wants them to last keeps the
+  // numbers in player values.
+  setPlayerStats(playerId: string, stats: readonly IStat[]): SetStatsResult {
+    const connections = this.connections;
+    const player = connections?.getPlayer(playerId);
+    if (connections === undefined || player === undefined) {
+      return { status: 'no-target' };
+    }
+
+    const own = toOwnStats(stats);
+    if (own === undefined) {
+      return { status: 'invalid-stats' };
+    }
+
+    // Asked a second time because the read above can run a world's getter, and
+    // a getter can end this session. Answering `set` for somebody it just
+    // removed would report a change nobody is there to receive.
+    if (connections.getPlayer(playerId) !== player) {
+      return { status: 'no-target' };
+    }
+
+    player.setStats(own);
+    // Read back rather than sending `own`, so the object a transport is handed
+    // shares nothing with the list the Player keeps.
+    connections.deliver(player, { type: 'player:stats', data: player.getStats() });
+
+    return { status: 'set' };
+  }
+
   // The registry's own frozen list, rebuilt on registration rather than per
   // call: the contract promises a command cannot register anything through the
   // API it was handed, and a fresh mutable copy would let one push onto it,
@@ -1697,6 +1730,86 @@ function resolveValueFlushMs(configured: number | undefined, name: string): numb
   }
 
   return valueFlushMs;
+}
+
+// A private copy of a list a world handed over, or undefined when it is refused.
+// Typed unknown because world files run type-stripped, so the signature that
+// promised an IStat[] has verified nothing by the time this runs.
+//
+// The try covers the whole walk, Array.isArray included, because that call
+// throws on a revoked Proxy and every read after it can run a getter or a trap.
+// A list that cannot be read is a list that is refused.
+function toOwnStats(stats: unknown): IStat[] | undefined {
+  try {
+    if (!Array.isArray(stats)) {
+      return undefined;
+    }
+
+    const entries: readonly unknown[] = stats;
+    // Read once and checked, because on a Proxy this is an answer from a trap: a
+    // NaN here would end the loop at once and turn a bad list into a valid empty
+    // one, which clears the player's stats.
+    const length = entries.length;
+    if (!Number.isSafeInteger(length) || length < 0) {
+      return undefined;
+    }
+
+    const own: IStat[] = [];
+    const ids = new Set<string>();
+    // By index rather than for...of, which would run whatever iterator the
+    // object carries. A hole reads as undefined and is refused as a non-object.
+    for (let index = 0; index < length; index += 1) {
+      const stat = toOwnStat(entries[index]);
+      if (stat === undefined || ids.has(stat.id)) {
+        return undefined;
+      }
+
+      ids.add(stat.id);
+      own.push(stat);
+    }
+
+    return own;
+  } catch {
+    return undefined;
+  }
+}
+
+// One entry, each field read exactly once into a local: what was checked is then
+// what gets stored, even from a getter that answers differently on a second read.
+// Built as a literal of the four fields and never spread, so nothing else a world
+// left on the object can reach a client.
+function toOwnStat(entry: unknown): IStat | undefined {
+  if (typeof entry !== 'object' || entry === null) {
+    return undefined;
+  }
+
+  const id: unknown = Reflect.get(entry, 'id');
+  const label: unknown = Reflect.get(entry, 'label');
+  const value: unknown = Reflect.get(entry, 'value');
+  const max: unknown = Reflect.get(entry, 'max');
+
+  if (typeof id !== 'string' || id.trim() === '') {
+    return undefined;
+  }
+  if (typeof label !== 'string' || label.trim() === '') {
+    return undefined;
+  }
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    return undefined;
+  }
+
+  // -0 is a number a client would print with its sign on some paths and not on
+  // others, and it means nothing a 0 does not.
+  const stat: IStat = { id, label, value: value === 0 ? 0 : value };
+
+  if (max !== undefined) {
+    if (typeof max !== 'number' || !Number.isFinite(max) || max <= 0) {
+      return undefined;
+    }
+    stat.max = max;
+  }
+
+  return stat;
 }
 
 // What a rejected close is worth putting in a log line. The engine's own copy of

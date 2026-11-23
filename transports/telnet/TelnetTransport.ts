@@ -1,7 +1,7 @@
 import { createServer } from 'node:net';
 import type { Server, Socket } from 'node:net';
 
-import type { IItemPublic, IRoomState } from '@mudloom/shared';
+import type { IItemPublic, IRoomState, IStat } from '@mudloom/shared';
 
 import type {
   IPlayerConnection,
@@ -54,6 +54,11 @@ const DONT = 254;
 // Enough for a pasted line and nowhere near enough to be worth exhausting a
 // process with.
 const DEFAULT_MAX_LINE_BYTES = 4096;
+
+// Everything a terminal or a text layout may treat as ending a line, which is
+// wider than the CR LF that write() normalizes: a bare carriage return left in a
+// label would send the cursor back and overprint the stats before it.
+const LINE_BREAKS = /[\r\n\v\f\u0085\u2028\u2029]+/g;
 
 // This transport's own configuration. Two fields, and both are the protocol's:
 // nothing here belongs to the engine, which has no port and no opinion about
@@ -200,6 +205,12 @@ class TelnetConnection implements IPlayerConnection {
   // state the protocol imposes, and therefore the transport's to hold.
   private named = false;
 
+  // The stats line as last rendered, with '' standing for a list that was
+  // cleared. A client with a screen redraws a panel in place and a stream of text
+  // can only append, so a world publishing every pulse would otherwise bury
+  // everything else this connection is showing under copies of one line.
+  private lastStats = '';
+
   private closed = false;
 
   constructor(
@@ -333,6 +344,27 @@ class TelnetConnection implements IPlayerConnection {
         // own hands, and the line is what a renderer would learn to trim first.
         this.write(renderInventory(message.data));
         return;
+
+      case 'player:stats': {
+        const rendered = renderStats(message.data);
+        if (rendered === this.lastStats) {
+          return;
+        }
+
+        // Remembered before the empty check, because a clear is a change too:
+        // without it, the same stats published after a clear would match the line
+        // from before it and never be printed again.
+        this.lastStats = rendered;
+
+        // Silent where an empty inventory is not. `Carrying: nothing` answers
+        // something every player has, while the engine gives stats no meaning and
+        // a world may never publish any, so a line here would be noise behind
+        // every welcome in a world that has none.
+        if (rendered !== '') {
+          this.write(rendered);
+        }
+        return;
+      }
 
       case 'room:playerJoined': {
         const origin = message.data.origin;
@@ -573,6 +605,27 @@ function renderInventory(items: readonly IItemPublic[]): string {
   }
 
   return `Carrying: ${items.map((item) => item.name).join(', ')}`;
+}
+
+// A player's stats as one line, or '' for an empty list. No bar for a stat with
+// a max, because drawing one is a renderer's work and the two numbers already
+// say everything it would.
+//
+// The label is the one thing here a world wrote, and write() keeps a line break
+// inside world text on purpose, since a description is allowed paragraphs. This
+// message is promised as one line, so the break is flattened here rather than in
+// write(), where it would flatten that prose too. Trimmed so a label ending in a
+// newline does not leave a double space in front of its number.
+function renderStats(stats: readonly IStat[]): string {
+  return stats
+    .map((stat) => {
+      const label = stat.label.replace(LINE_BREAKS, ' ').trim();
+
+      return stat.max === undefined
+        ? `${label} ${stat.value}`
+        : `${label} ${stat.value}/${stat.max}`;
+    })
+    .join(' | ');
 }
 
 // A real telnet client opens by negotiating options — IAC, byte 255, and what

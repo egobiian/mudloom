@@ -65,6 +65,17 @@ export interface IPlayerPublic {
   username: string;
 }
 
+// The engine gives these no meaning. Which stats exist and what they measure
+// is the world's. A stat with max is drawn as a bar by a client that can. It
+// is private to its player and deliberately separate from IPlayerPublic,
+// which everyone in a room sees.
+export interface IStat {
+  id: string;
+  label: string;
+  value: number;
+  max?: number;
+}
+
 // ── NPCs ─────────────────────────────────────────────
 
 export interface INPCDef extends IEntityBase {

@@ -3,6 +3,7 @@ import type {
   GameOutput,
   IItemPublic,
   IRoomState,
+  IStat,
   JoinRejection,
   PlayerNotification,
   WelcomePayload,
@@ -47,6 +48,11 @@ export type ServerMessage =
   // correct. Sent to one player and never to a room — what somebody carries is
   // theirs to see, and the floor they took it from is what room:update reports.
   | { type: 'inventory:update'; data: IItemPublic[] }
+  // The whole list on inventory:update's rule, so an empty one is a client told
+  // to clear what it holds rather than a message with nothing to say. Sent to one
+  // player and never to a room: these numbers are private to whoever they
+  // describe, which is why they travel apart from the IPlayerPublic a room sees.
+  | { type: 'player:stats'; data: IStat[] }
   | { type: 'room:playerJoined'; data: PlayerNotification }
   | { type: 'room:playerLeft'; data: PlayerNotification }
   // The one member with no `data`, and the absence is the contract's rather

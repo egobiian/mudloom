@@ -1,5 +1,5 @@
 import type { ICommandDef } from './commands.js';
-import type { IEnemyPublic, IItemPublic, INPCPublic, IPlayerPublic, IRoomState } from './entities.js';
+import type { IEnemyPublic, IItemPublic, INPCPublic, IPlayerPublic, IRoomState, IStat } from './entities.js';
 import type { ChatMessage, GameOutput } from './events.js';
 import type { JsonValue, SetValueResult } from './values.js';
 
@@ -84,6 +84,14 @@ export type DropResult =
   | { status: 'no-player' }
   | { status: 'broken-world' };
 
+// What became of an attempted setPlayerStats. no-target is a player who is
+// not connected; invalid-stats is a list the engine refused, and nothing was
+// changed.
+export type SetStatsResult =
+  | { status: 'set' }
+  | { status: 'no-target' }
+  | { status: 'invalid-stats' };
+
 // IEngineAPI is a surface of capabilities, not one method per shipped
 // command. It grows a method at a time, as the engine gains more to offer
 // the world — never ahead of the first world-authored command with a
@@ -155,6 +163,15 @@ export interface IEngineAPI {
   // may set a value on every pulse without writing on every pulse, and a
   // crash can lose the changes of the last interval.
   setPlayerValue(playerId: string, key: string, value: JsonValue): SetValueResult;
+
+  // The list replaces the whole of what that player's client holds, and an
+  // empty list is valid: it clears it. no-target for a player who is not
+  // connected; invalid-stats for a blank or duplicate id, a blank label, a
+  // non-finite number, or a max that is not above zero. The check runs at
+  // runtime because world files run type-stripped. Stats belong to the
+  // session and are not stored: a world that wants them to persist keeps the
+  // numbers in player values and publishes them again.
+  setPlayerStats(playerId: string, stats: readonly IStat[]): SetStatsResult;
 
   // readonly so a command handed this API cannot register or remove
   // commands through it. The engine's own help reads the registry directly;

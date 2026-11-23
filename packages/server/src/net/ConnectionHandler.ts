@@ -560,6 +560,14 @@ export class ConnectionHandler {
       data: player.getItems().map((item) => item.toPublic()),
     });
 
+    // Behind the inventory, through deliver() for the same reason. The list is
+    // always empty at this point, since this Player was built a few lines up and
+    // stats are never stored, and it is sent anyway: a client that stayed open
+    // across a departure still holds the last session's numbers, and this message
+    // is what replaces them. Ahead of the hooks below, so a list the world
+    // publishes from onPlayerJoin lands after this one rather than being wiped.
+    this.deliver(player, { type: 'player:stats', data: player.getStats() });
+
     // The newcomer left out, whose own view of this arrived above. No `origin`:
     // it is absent exactly when a player spawns into the world rather than
     // walking in from somewhere (§6.3) — which is what returning to the room
@@ -681,6 +689,11 @@ export class ConnectionHandler {
       type: 'inventory:update',
       data: player.getItems().map((item) => item.toPublic()),
     });
+
+    // The one place the list is not empty on arrival. No hook runs on a takeover,
+    // so the world has no moment to publish it again: the Player kept it through
+    // the reconnection, and only this puts it back on the new client's screen.
+    this.deliver(player, { type: 'player:stats', data: player.getStats() });
 
     this.logger.info('Player resumed a session', { player: player.username, room: room.id });
   }
