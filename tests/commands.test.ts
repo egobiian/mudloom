@@ -44,6 +44,8 @@ import { SocketIOTransport } from '../transports/socketio/index.ts';
 // instead.
 import look from '../game/commands/look.ts';
 
+import { createStubEngine } from './engine-stub.ts';
+
 // ── Test doubles ──────────────────────────────────────
 
 interface SentOutput {
@@ -76,37 +78,25 @@ function createFakeEngine(overrides: Partial<IEngineAPI> = {}): FakeEngine {
   const broadcastToRoomCalls: BroadcastToRoomCall[] = [];
   const broadcastChatCalls: BroadcastChatCall[] = [];
 
+  // Only the three methods this fake records are written out; everything else
+  // is the stub's answer for an engine with no world and nobody in it, and a
+  // test that cares what an operation did passes its own through `overrides`.
   return {
+    ...createStubEngine({
+      sendTo(playerId, output) {
+        sentTo.push({ playerId, output });
+      },
+      broadcastToRoom(roomId, output) {
+        broadcastToRoomCalls.push({ roomId, output });
+      },
+      broadcastChat(roomId, chat) {
+        broadcastChatCalls.push({ roomId, chat });
+      },
+      ...overrides,
+    }),
     sentTo,
     broadcastToRoomCalls,
     broadcastChatCalls,
-    sendTo(playerId, output) {
-      sentTo.push({ playerId, output });
-    },
-    broadcastToRoom(roomId, output) {
-      broadcastToRoomCalls.push({ roomId, output });
-    },
-    getPlayer: () => undefined,
-    getPlayerRoomId: () => undefined,
-    getRoom: () => undefined,
-    broadcastChat(roomId, chat) {
-      broadcastChatCalls.push({ roomId, chat });
-    },
-    // The same answer the three readers above give, and for the same reason:
-    // this fake has no world and nobody standing in one, so every player it is
-    // asked about is a player it does not have. A test that needs a move to
-    // succeed overrides it.
-    movePlayer: () => ({ status: 'no-player' }),
-    // Answered the way movePlayer above is, and for the same reason: the
-    // suites here are about the parser, the registry and the loader, so a
-    // collaborator only has to be a legal one. A test that cares what an
-    // interaction did passes its own through `overrides`.
-    interactWith: () => ({ status: 'no-player' }),
-    getInventory: () => undefined,
-    takeItem: () => ({ status: 'no-player' }),
-    dropItem: () => ({ status: 'no-player' }),
-    getCommands: () => [],
-    ...overrides,
   };
 }
 

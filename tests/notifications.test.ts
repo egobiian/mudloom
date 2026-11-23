@@ -33,6 +33,8 @@ import { makeSqliteStores } from '../storage/src/index.ts';
 // this file runs as authored, and tests/tsconfig.json allows the extension.
 import { SocketIOTransport } from '../transports/socketio/index.ts';
 
+import { createStubEngine } from './engine-stub.ts';
+
 // Read-only, the same reasoning tests/navigation.test.ts gives for its own
 // imports of game/rooms/*.ts: the three rooms this file's moves run between or
 // quotes a hook's own output from, named so the expected display names and
@@ -77,22 +79,11 @@ function captureHookOutput(
   playerId: string,
 ): GameOutput | undefined {
   let captured: GameOutput | undefined;
-  const stub: IEngineAPI = {
+  const stub = createStubEngine({
     sendTo: (_playerId, output) => {
       captured = output;
     },
-    broadcastToRoom: () => {},
-    getPlayer: () => undefined,
-    getPlayerRoomId: () => undefined,
-    getRoom: () => undefined,
-    broadcastChat: () => {},
-    movePlayer: () => ({ status: 'no-player' }),
-    interactWith: () => ({ status: 'no-player' }),
-    getInventory: () => undefined,
-    takeItem: () => ({ status: 'no-player' }),
-    dropItem: () => ({ status: 'no-player' }),
-    getCommands: () => [],
-  };
+  });
 
   hook(playerId, stub);
   return captured;

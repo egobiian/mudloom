@@ -1,0 +1,31 @@
+import type { IEngineAPI } from '@mudloom/shared';
+
+// The one place in tests/ that spells out every method of IEngineAPI. Each
+// suite that needs a stand-in builds it on this and overrides only what it
+// records or answers, so a method added to the interface breaks typecheck
+// here once instead of in every suite that fakes an engine.
+//
+// Not a *.test.ts file on purpose: vitest only collects that suffix, so this
+// is a helper the suites import, never a suite of its own.
+//
+// Every default is the answer of an engine with no world and nobody in it:
+// readers find nothing, and an operation answers the member of its result
+// type that says the player is gone, which every caller already has to
+// handle. A test that cares what an operation did passes its own.
+export function createStubEngine(overrides: Partial<IEngineAPI> = {}): IEngineAPI {
+  return {
+    sendTo: () => {},
+    broadcastToRoom: () => {},
+    getPlayer: () => undefined,
+    getPlayerRoomId: () => undefined,
+    getRoom: () => undefined,
+    broadcastChat: () => {},
+    movePlayer: () => ({ status: 'no-player' }),
+    interactWith: () => ({ status: 'no-player' }),
+    getInventory: () => undefined,
+    takeItem: () => ({ status: 'no-player' }),
+    dropItem: () => ({ status: 'no-player' }),
+    getCommands: () => [],
+    ...overrides,
+  };
+}
