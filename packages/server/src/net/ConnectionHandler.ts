@@ -739,6 +739,16 @@ export class ConnectionHandler {
       return;
     }
 
+    this.finishSession(player);
+  }
+
+  // Apart from noticing a dead connection, because this is the one path that
+  // ends a session, whatever triggered it.
+  private finishSession(player: Player): void {
+    // Read before the leave hook runs, so a hook cannot change which entry is
+    // deleted below.
+    const connection = player.connection;
+
     const room = this.roomOf(player);
     if (room !== undefined) {
       // Before any part of the departure, and the three indexes below are
