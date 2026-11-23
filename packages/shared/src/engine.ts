@@ -106,6 +106,13 @@ export interface IEngineAPI {
   getPlayer(playerId: string): IPlayerPublic | undefined;
   getPlayerRoomId(playerId: string): string | undefined;
 
+  // Every player currently in the game, as the public projection and nothing
+  // more. It exists so a world can walk them from a hook that has no player of
+  // its own, such as a world pulse. An engine that has not started answers an
+  // empty list. Each call returns a fresh array, so a caller may keep it or
+  // change it without affecting the engine.
+  getPlayers(): IPlayerPublic[];
+
   // The room as data, and deliberately nothing more. There is no
   // describeRoom: how a room reads is the world's to write, and IRoomState
   // is already exactly what every client receives on room:update.

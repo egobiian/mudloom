@@ -245,7 +245,7 @@ mudloom/
 │   │           ├── CommandLoader.ts
 │   │           └── session/       # the only commands the engine ships
 │   │               ├── help.ts    #   lists the whole registry
-│   │               ├── who.ts     #   lists connected players
+│   │               ├── who.ts     #   lists players in the game
 │   │               └── quit.ts    #   closes your own session
 │   │
 │   └── client/                   # @mudloom/client — React UI
@@ -280,7 +280,7 @@ mudloom/
 │
 ├── game/                         # World content (imported by server)
 │   ├── tsconfig.json             # Typechecking gate, emits nothing
-│   ├── world.ts                  # optional: what the world does when a player joins (§8.1)
+│   ├── world.ts                  # optional: what the world does as a whole — on a join, on every pulse (§8.1)
 │   ├── rooms/
 │   │   ├── town-square.ts
 │   │   ├── tavern.ts
@@ -458,12 +458,13 @@ export interface IStat {
 // declares about itself rather than about one room or character.
 export interface IWorldDef {
   onPlayerJoin?: (playerId: string, engine: IEngineAPI) => void;
+  onPulse?: (pulse: number, engine: IEngineAPI) => void;  // fires every beat, no player involved
 }
 ```
 
 **Stats are private to their player.** `IStat` is deliberately apart from `IPlayerPublic`, which every occupant of a room receives: a stat reaches the one client it belongs to, as the `player:stats` event (§6.3). The engine does not know what a stat measures. A client draws a stat with `max` as a bar and one without as a label and a number.
 
-**`IWorldDef` is the world's own declaration, and has one member.** `onPlayerJoin` is what the world does each time a player enters the game; §8.1 gives the moment it fires. The type lives in the contract because world files run type-stripped and may import only `@mudloom/shared`.
+**`IWorldDef` is the world's own declaration, and has two members, both optional.** `onPlayerJoin` is what the world does each time a player enters the game; §8.1 gives the moment it fires. `onPulse` is what the world does as a whole on every engine beat, with no player attached, whether or not anyone is connected; it is handed the same pulse count a room's `onPulse` is, and §8.2 gives its place in the beat. A rhythm that belongs to the world rather than to one room — health regenerating, a day turning — is written here. The type lives in the contract because world files run type-stripped and may import only `@mudloom/shared`.
 
 **A room reads at two lengths.** `description` is the brief line a client shows beside the room's name — the same weight it carries on an NPC or an item — and `detail` is the full prose the world's `look` prints, falling back to `description` when absent. Only rooms carry `detail`.
 
@@ -550,6 +551,9 @@ export interface IEngineAPI {
   getPlayer(playerId: string): IPlayerPublic | undefined;
   getPlayerRoomId(playerId: string): string | undefined;
 
+  // Everyone in the game, as public projections.
+  getPlayers(): IPlayerPublic[];
+
   // The room as data. There is no describeRoom beside it: how a room reads is
   // the world's to write, and the world needs the data to write it.
   getRoom(roomId: string): IRoomState | undefined;
@@ -601,6 +605,8 @@ This is the entire contact a creator's code has with the engine. It is a set of 
 
 **Undefined, not thrown.** `getPlayer`, `getPlayerRoomId`, `getRoom`, `getInventory` and `getPlayerValue` return `undefined` when the subject is gone. A player can disconnect between a command arriving and executing.
 
+**`getPlayers()`** returns the public projection of everyone in the game, players held for a reconnection included (§8.1), as a fresh array the caller may keep or change. It is how a hook with no player of its own — the world's `onPulse` — walks the players. It answers an empty list while the engine is not running. `who` reads the same list.
+
 **`broadcastChat`** takes a fully-built `ChatMessage`, timestamp included: it is a transport, not a clock.
 
 **`getCommands()`** returns a `readonly` array — a command reads the registry, never changes it.
@@ -623,14 +629,14 @@ This is the entire contact a creator's code has with the engine. It is a set of 
 
 | Call | Answers |
 |---|---|
-| `getPlayerValue` | The value, or `undefined` for a player who is not connected or a key never set. What it returns is deep-frozen: a world changes a value by setting it again, never by mutating what it read. |
-| `setPlayerValue` | `set`; `no-target` for a player who is not connected; `invalid-key` for a key that is not a string or is blank; `invalid-value` for a value the check below refuses. |
+| `getPlayerValue` | The value, or `undefined` for a player who is not in the game or a key never set. What it returns is deep-frozen: a world changes a value by setting it again, never by mutating what it read. |
+| `setPlayerValue` | `set`; `no-target` for a player who is not in the game; `invalid-key` for a key that is not a string or is blank; `invalid-value` for a value the check below refuses. |
 
-Both apply to connected players only. The value check runs at runtime, because world files run type-stripped and the compiler never saw what was passed. It refuses anything that would not survive a round trip through JSON unchanged — a non-finite number, a function, a symbol, `undefined`, a cycle, an accessor property, a `Proxy`, an object that is not plain — nesting deeper than 64 levels, and any value whose expanded JSON text exceeds 64 KiB. "Expanded" counts an object reached twice as many times as JSON would write it. What the engine keeps is a private frozen copy, so a world holding the object it passed in cannot edit what the engine holds.
+Both apply to players in the game only, a player held for a reconnection included. The value check runs at runtime, because world files run type-stripped and the compiler never saw what was passed. It refuses anything that would not survive a round trip through JSON unchanged — a non-finite number, a function, a symbol, `undefined`, a cycle, an accessor property, a `Proxy`, an object that is not plain — nesting deeper than 64 levels, and any value whose expanded JSON text exceeds 64 KiB. "Expanded" counts an object reached twice as many times as JSON would write it. What the engine keeps is a private frozen copy, so a world holding the object it passed in cannot edit what the engine holds.
 
 A set changes memory at once and storage follows by autosave (§9.4), so a world may set a value on every pulse without writing on every pulse. Values are read from storage once, in `loadWorld()`; a stored value the check refuses is logged and skipped, and the key reads as never set.
 
-**Player stats are the session's, not the store's.** `setPlayerStats` replaces the whole list that player's client holds, and an empty list is valid: it clears it. It answers `set`, `no-target` for a player who is not connected, and `invalid-stats` for a blank or duplicate `id`, a blank `label`, a non-finite `value` or `max`, or a `max` that is not above zero; a refused list changes nothing. A successful call sends `player:stats` (§6.3). Stats are not stored: a world that wants them to last keeps the numbers in player values and publishes them again from `onPlayerJoin` (§8.1).
+**Player stats are the session's, not the store's.** `setPlayerStats` replaces the whole list that player's client holds, and an empty list is valid: it clears it. It answers `set`, `no-target` for a player who is not in the game, and `invalid-stats` for a blank or duplicate `id`, a blank `label`, a non-finite `value` or `max`, or a `max` that is not above zero; a refused list changes nothing. A successful call sends `player:stats` (§6.3). Stats are not stored: a world that wants them to last keeps the numbers in player values and publishes them again from `onPlayerJoin` (§8.1).
 
 ### 6.3 WebSocket Events (`events.ts`)
 
@@ -710,6 +716,8 @@ export interface ClientToServerEvents {
 **`protocol` is a handshake, not a version banner.** The event maps are shared at build time, so in development the two ends always agree and this field does nothing. In production they can disagree: a browser holding a cached bundle stays connected across a deploy, and without the check the mismatch surfaces as `undefined` fields and silent failures a player reports as "it doesn't work". `stale-client` carries the version the server expects so the client can say what to do about it. The web transport checks it, before a join ever reaches the session (§7.2); a transport with no cached bundle to go stale checks nothing.
 
 **`resumeId` is what makes reconnection survivable.** socket.io reconnects on its own, which is listed as a feature in §4, but a reconnecting player arrives before their previous connection has died — so the name is still held, by them, and the plain rule would answer `name-taken` and lock them out of their own character until a timeout they cannot see. Presenting the `playerId` from a previous `game:welcome` is a **takeover**, and `ConnectionHandler` carries it out against `IPlayerConnection` rather than against anything socket.io-specific: the old connection is closed, the new one inherits the `Player`, and the room is told nothing because from its side nothing happened — no `onLeave`, no `room:playerLeft`, no `room:playerJoined`. A `resumeId` that does not match the name in hand is ignored, so it grants nothing a plain join would not.
+
+**A dropped connection can also be held, and a held session needs no `resumeId`.** With `reconnectGracePulses` above zero (§6.6) a connection that drops leaves its session in the world for that many pulses (§8.1). The session has no connection for a client to collide with, so a join for its name reclaims it whether or not a `resumeId` came along — a page reload loses the id, and a transport with no such field never sends one. Reclaiming is the same takeover: no `onLeave`, `onEnter` or `onPlayerJoin`, no `room:playerLeft`, no `room:playerJoined`, and the new client receives `game:welcome`, `inventory:update` and `player:stats` as for any takeover. A connected session whose holder presents no matching `resumeId` still answers `name-taken`.
 
 **`player:stats` carries the whole list, authoritative and replacing what the client holds** — the rule `inventory:update` and `room:update` already follow. It goes to the one player it concerns. The engine sends it after `inventory:update` on every join and every takeover, even when the list is empty, so a client that stayed open across a departure drops the previous session's numbers; a world's own `setPlayerStats` calls send it again afterwards. `PROTOCOL_VERSION` did not change for it. The React client draws a stat with `max` as a bar and one without as a label and a number; the telnet transport prints one compact line, and only when its text differs from the last one printed on that connection.
 
@@ -926,6 +934,7 @@ const engine = new GameEngine({
     }),
   ],
   stores: makeSqliteStores({ dbPath: join(root, 'data', 'mudloom.db') }),
+  reconnectGracePulses: 120,
 });
 
 await engine.loadWorld();
@@ -941,6 +950,7 @@ await engine.start();
 | `logger` | console | Where the engine's own output goes (§9.8). |
 | `pulseMs` | `250` | How often the engine beats, in milliseconds (§8.2). |
 | `valueFlushMs` | `5000` | How often unsaved player values are written, in milliseconds, from 1 up to the largest delay a Node timer takes (§9.4). A value outside that range throws at construction. |
+| `reconnectGracePulses` | `0` | How many pulses a session is held after its connection drops, before it is ended (§8.1). `0` holds nothing: a dropped connection ends its session at once. A whole number from 0 up; anything else throws at construction. |
 
 **Configuration comes from the environment, paths from the module.** `PORT` and `MUD_NAME` are read from `process.env` with the literals as fallbacks, because a template whose port is compiled in cannot be deployed to two environments without editing source — `PORT` is read here and handed to `SocketIOTransport`, the same way it would be handed to whichever transport a creator chose instead. `PORT` keeps the unprefixed name every PaaS already sets; what belongs to this project rather than to convention takes `MUD_`. The paths stay anchored to `import.meta.dirname`: they describe the repository's shape, not its configuration.
 
@@ -955,6 +965,8 @@ await engine.start();
 **`pulseMs` sets the engine's own heartbeat**, not a rate anything else in the world is measured in: a room that wants a longer period counts it off the pulse instead of asking the engine for a second clock (§8.2).
 
 **`valueFlushMs` is the creator's trade between disk traffic and progress at risk.** It is the interval at which the engine writes player values that changed since the last write; it is independent of `pulseMs` and the two never share a timer (§9.4).
+
+**`reconnectGracePulses` is counted in pulses, so it scales with `pulseMs`.** The template passes `120` from `app/main.ts` — thirty seconds at the default rate — and the engine's own default is `0`, which holds nothing.
 
 **`gamePath` is expected to be absolute**; a relative value resolves against the process working directory, which is not the same under every launch mode. Anchoring to `import.meta.dirname` is what keeps one expression correct in development and in production: `app/main.ts` runs as authored in every mode (§10), so the module's own location never moves. The `clientPath` passed to `SocketIOTransport`, and the `dbPath` that `makeSqliteStores` takes, follow the same rule.
 
@@ -1111,21 +1123,22 @@ The shape is flat, and stays flat: a deeper hierarchy — an abstract `Entity`, 
 
 ### 8.1 Entity Lifecycle Hooks
 
-`onEnter`, `onLeave` and `onPulse` on `Room`, `onInteract` on `NPC`, and `onPlayerJoin` on the world definition share one containment: `runHook`, beside the `runCommand` that lives in the same file, `packages/server/src/entities/entity-hooks.ts`. Neither `GameEngine.movePlayer`, `ConnectionHandler` nor `GameEngine.interactWith` invokes a definition's hook directly; the first two call `room.runEnterHook` / `room.runLeaveHook`, the engine's own pulse loop calls `room.runPulseHook` the same way, `interactWith` calls `character.interact()`, which is `NPC`'s own route to `runHook` for `onInteract`, and a join calls `WorldManager.runJoinHook` — one shared function, so no call site, present or future, can forget to contain world-authored code.
+`onEnter`, `onLeave` and `onPulse` on `Room`, `onInteract` on `NPC`, and `onPlayerJoin` and `onPulse` on the world definition share one containment: `runHook`, beside the `runCommand` that lives in the same file, `packages/server/src/entities/entity-hooks.ts`. Neither `GameEngine.movePlayer`, `ConnectionHandler` nor `GameEngine.interactWith` invokes a definition's hook directly; the first two call `room.runEnterHook` / `room.runLeaveHook`, the engine's own pulse loop calls `room.runPulseHook` and `WorldManager.runPulseHook` the same way, `interactWith` calls `character.interact()`, which is `NPC`'s own route to `runHook` for `onInteract`, and a join calls `WorldManager.runJoinHook` — one shared function, so no call site, present or future, can forget to contain world-authored code.
 
 **Each hook fires at the point that leaves it looking at a settled world.**
 
 | Hook | Fires |
 |---|---|
-| `onLeave` | Before any part of the move happens — the player is still in the origin room's occupant list and still indexed by the session. Also on disconnect, before removal from the room or from either connection index. |
+| `onLeave` | Before any part of the move happens — the player is still in the origin room's occupant list and still indexed by the session. Also when a session ends (below), before removal from the room or from any of the session indexes. |
 | `onEnter` | After every part of the move — both occupant lists updated, socket moved, the mover's own `room:update` already sent. Also at login, on the room the player joins in — the start room for a name nobody has claimed, and `players.room_id` for a returning one, which is what a move writes at this same point and what a returning login reads instead of the start room (§9.4). |
 | `onPlayerJoin` | Each time a player enters the game, new or returning — after they are placed, welcomed and sent `inventory:update` and `player:stats`, and after `room:playerJoined` and the join's log line, and immediately before the arrival room's `onEnter`, so that `onEnter` reads whatever state this hook set up. Never on a session takeover: that player never left. Handed the player id and the engine API, like a room hook; it is declared on the world definition (below), not on a room. |
-| `onPulse` | On every pulse, for every room that declares it, whether or not anyone is standing there. Runs after the pulse has carried out whatever moves the previous one deferred (below), and is handed the pulse count rather than a player id (§8.2). |
+| `onPulse` (room) | On every pulse, for every room that declares it, whether or not anyone is standing there. Runs after the pulse has carried out whatever moves the previous one deferred, expired the sessions whose hold ran out, and run the world's own `onPulse` (below), and is handed the pulse count rather than a player id (§8.2). |
+| `onPulse` (world) | On every pulse, once, whether or not anyone is connected. Runs after the deferred moves and the expired holds and before any room's `onPulse`, so whatever it changes is already true when a room's hook reads it. Handed the pulse count and the engine API (§8.2). |
 | `onInteract` | The instant a player addresses the character, inside `NPC.interact()` — and only when the character's own definition declares one; failing that, `interact()` moves on to its other two tiers instead of calling `runHook` at all (below). |
 
 A hook that calls back into the engine therefore never catches a move half-done, with the player belonging to neither room or to both. `onEnter` runs after `game:welcome` at login because a hook speaks to the player through `game:output`, and a client without the welcome has nowhere to print it.
 
-**The world definition is an optional file at the root of `game/`.** `world.ts` or `world.js` default-exports one plain `IWorldDef` object (§6.1); its absence is the ordinary world, not an incomplete one. Both files present, no default export, a default export that is not a plain object, or an `onPlayerJoin` that is not a function fails `loadWorld()` with an error naming the file. If `onPlayerJoin` ends the session — it can reach `quit` through `getCommands()` — the arrival room's `onEnter` is skipped, since the player is no longer in the room.
+**The world definition is an optional file at the root of `game/`.** `world.ts` or `world.js` default-exports one plain `IWorldDef` object (§6.1); its absence is the ordinary world, not an incomplete one. Both files present, no default export, a default export that is not a plain object, or an `onPlayerJoin` or `onPulse` that is not a function fails `loadWorld()` with an error naming the file. If `onPlayerJoin` ends the session — it can reach `quit` through `getCommands()` — the arrival room's `onEnter` is skipped, since the player is no longer in the room.
 
 **A hook that moves the player defers the move to the next pulse rather than nesting it.** `movePlayer` called while any hook is already running answers `{ status: 'scheduled' }` at once (§6.2) and queues the request instead of carrying it out; the queue is drained at the start of the following pulse, before that pulse's own `onPulse` hooks run, in the order the requests were made. A trapdoor dropping a player into a room with its own trapdoor is exactly this, and it is meant to keep working: each drop lands one pulse later than the one before it, rather than all at once on the same call stack. What is bounded is not a stack depth — nothing can make one grow now that a queued move waits for a whole beat — but how many moves in a row the world may carry one player through without that player taking a step themselves: past a fixed count, the next queued move for them is refused and logged rather than carried out, naming the player, the room they are standing in, the direction, and the limit. The count resets the moment the player moves under their own command, so it bounds a chain the world keeps extending, not a total for the session.
 
@@ -1135,9 +1148,20 @@ A hook that calls back into the engine therefore never catches a move half-done,
 
 **Commands are contained the same way, by `runCommand`.** `ICommandDef.execute` is world-authored too — it lives in `game/commands/`, the creator wrote it, and it fails the same two ways a hook does, the bivariant `void` included. It is also by far the larger surface: five hooks against every verb the world has. Uncontained, a typo in `take.ts` does not break `take`, it takes the process down with every player inside it. `CommandParser.execute` therefore routes through `runCommand`, which catches both failures, logs the command name and the input that produced it, and answers the player rather than leaving them without a reply.
 
-**One teardown, several triggers.** A player leaves three ways: they type `quit`, they press Exit in the client, or the connection dies. The third cannot be designed away, so it owns the work: `onLeave`, removal from the room, the `room:playerLeft` broadcast, the flush of that player's unsaved values, the `last_seen_at` write and clearing all three connection indexes live in the transport host's `disconnected()` (§7.1) and nowhere else. `quit` tears nothing down — it sends a goodbye, then `game:ended`, then closes the connection, which arrives at `disconnected()` like any other ending. The client's Exit button emits the `quit` command rather than closing its own connection. Teardown in two places would run `onLeave` twice and broadcast `room:playerLeft` twice.
+**One teardown, several triggers.** A session ends one way, `ConnectionHandler`'s `finishSession`: `onLeave`, removal from the room, the `room:playerLeft` broadcast, the flush of that player's unsaved values, the `last_seen_at` write and clearing all three session indexes (by connection, by player id and by folded name) live there and nowhere else. Teardown in two places would run `onLeave` twice and broadcast `room:playerLeft` twice. Four things reach it:
 
-**Two moments run no join or room hook, on purpose.** A session takeover — a reconnecting player presenting a `resumeId` that matches the name already held — runs none of `onLeave`, `onEnter` and `onPlayerJoin`: from the room's side nothing happened, so nothing is told, the same rule that already withholds `room:playerLeft` and `room:playerJoined` (§6.3). `ConnectionHandler.clear()`, called when the engine stops, removes every remaining player from their room without running `onLeave` either: the transport has already disconnected each client by the time it runs, so whoever was still connected has already left through the ordinary path, hook included — what `clear()` finds is the residue of a server stopping, not a player walking out of a room.
+| Trigger | How it reaches `finishSession` |
+|---|---|
+| The connection drops, and `reconnectGracePulses` is `0` | The transport host's `disconnected()` (§7.1) ends the session on the spot. |
+| The connection drops, and `reconnectGracePulses` is above `0` | The session is held (below). When the hold runs out, the pulse ends it (§8.2). |
+| `quit`, or the client's Exit button, which emits the `quit` command | `quit` sends a goodbye, then `game:ended`, then closes the connection; the player is marked as leaving, so the `disconnected()` that close produces ends the session rather than holding it. A player already held when `quit` runs is finished directly, since no connection is left to close. |
+| `stop()` | It finishes every held session before it closes the transports, so each one runs its `onLeave` and its writes while the write queue can still take them. |
+
+A join whose own answer could not be delivered is marked as leaving the same way and is never held.
+
+**A held session is a player the world still has.** With `reconnectGracePulses` above `0`, a connection that drops leaves its player where they were for that many pulses: still in the room's occupant list and in the indexes by id and by name, keeping their inventory and values, listed by `who`, by `getPlayers()` and in the `/healthz` player count, and still reachable by the world — a hook may read their values, set them, publish their stats or move them. Nothing is announced and no hook runs when the hold begins, and anything addressed to them, including what a hook sends, is dropped silently. The hold lasts until the pulse count reaches the one it was given at the drop; it is counted in pulses, so a stalled process does not expire a player for time the world never lived through. It ends one of two ways: the player is reclaimed (§6.3), and nothing has happened; or it expires, and `finishSession` runs once — `onLeave` once, `room:playerLeft` once, values flushed, `last_seen_at` written.
+
+**Three moments run no join or room hook, on purpose.** A session takeover — a reconnecting player presenting a `resumeId` that matches the name already held, or reclaiming a held session by name — runs none of `onLeave`, `onEnter` and `onPlayerJoin`: from the room's side nothing happened, so nothing is told, the same rule that already withholds `room:playerLeft` and `room:playerJoined` (§6.3). The start of a hold runs none either, for the same reason: the player has not left yet. `ConnectionHandler.clear()`, called when the engine stops, removes every remaining player from their room without running `onLeave` either: `stop()` has already finished the held sessions and the transports have already disconnected every client by the time it runs, so whoever was in the world has already left through the ordinary path, hook included — what `clear()` finds is the residue of a server stopping, not a player walking out of a room.
 
 ### 8.2 The Pulse
 
@@ -1145,11 +1169,20 @@ The engine keeps one heartbeat, a fixed interval set by `pulseMs` (§6.6; `250` 
 
 **The engine ships a pulse, and nothing longer.** A tick, in the sense a MUD traditionally means one, is a period counted in pulses — thirty seconds of regeneration, a combat round, a season turning — and a given game needs more than one shape of it, each a decision belonging to that game rather than to every game built on this engine. So the engine hands out a count and stops there; `game/behaviour/rhythm.ts` is where a world turns that count into its own named periods. Two rooms counting the same period stay in step with each other without either one knowing the other exists, because the count they are both dividing is the same one, and it never resets under them mid-run.
 
+**Every pulse runs four steps, in this order:**
+
+| Step | What happens | Why it sits there |
+|---|---|---|
+| 1 | The moves hooks scheduled on the previous pulse are carried out. | A move a hook asks for during this pulse has to wait for the next one, so the drain comes before any hook can add to the queue. |
+| 2 | Held sessions whose hold has run out are ended (§8.1). | After step 1, so a move already owed to a held player lands before their `onLeave` reads where they are; before steps 3 and 4, so no hook on this beat acts on a session whose time ran out on it. |
+| 3 | The world's `onPulse` runs, if `game/world.ts` declares one. | Before the rooms, so anything the world changes is already true when a room's hook reads it. A throw costs the world this beat only; the rooms still pulse. |
+| 4 | Each room's `onPulse` runs, for the rooms that declared one, in the order they loaded. | — |
+
 **Only a room that declares `onPulse` costs anything on a beat.** The rooms that do are collected once, when the world loads, and it is that list — not every room in the world — the engine walks on each one; a room with no `onPulse` costs nothing whether the world holds four rooms or four thousand. Every room the engine does visit is handed the pulse count and nothing about who, if anyone, is standing in it: a room may act on its own — a candle burning down, water dripping — whether or not there is somebody there to hear it.
 
 **A pulse runs synchronously and never overlaps the next one.** The engine does not await what a pulse does, so a hook still running when the timer fires again would otherwise share the interval with the pulse behind it, each reading state the other is still writing; kept synchronous instead, a slow pulse only delays the one after it. The interval itself is allowed to drift — nothing here reads a pulse number as a clock time, only as a count other pulses are measured against — so what has to hold is that pulses stay equal to each other and close to the configured rate, not that a given one lands on an exact millisecond.
 
-**A move a hook orders during a pulse is carried out on the next one (§8.1, §6.2).** The queue of such moves is drained before that next pulse's own `onPulse` hooks run, so a room reacting to an arrival on its own beat sees a world already settled by whatever the previous beat set in motion. A chain the world keeps extending this way is bounded at forty moves for one player with no step of their own in between — long enough that no ordinary trapdoor or current runs into it, and short enough that two rooms handing a player back and forth exhaust it in about ten seconds at the engine's default rate.
+**A move a hook orders during a pulse is carried out on the next one (§8.1, §6.2).** The queue of such moves is drained before that next pulse's own `onPulse` hooks run, the world's and the rooms' alike, so a room reacting to an arrival on its own beat sees a world already settled by whatever the previous beat set in motion. A chain the world keeps extending this way is bounded at forty moves for one player with no step of their own in between — long enough that no ordinary trapdoor or current runs into it, and short enough that two rooms handing a player back and forth exhaust it in about ten seconds at the engine's default rate.
 
 ---
 
@@ -1322,7 +1355,8 @@ The join flow follows from that:
 | `player:join` with a username that… | Result |
 |---|---|
 | is not stored | A new player is created in the start room. |
-| is stored, and its owner is not connected | The player resumes: same id, same room, same inventory. |
+| is stored, and its owner is not in the game | The player resumes: same id, same room, same inventory. |
+| is stored, and its owner's session is held after a dropped connection (§8.1) | Reclaim: the held session is taken over by name alone, with no `resumeId` needed — no hook runs and the room is told nothing (§6.3). |
 | is stored, and its owner is connected | `game:rejected` with `name-taken` — one session per player. |
 | is stored, its owner is connected, and a matching `resumeId` came with it | Takeover: the previous socket is closed and this one inherits the session (§6.3). |
 | fails validation | `game:rejected` with `invalid-name` (§13.3). |
@@ -1548,7 +1582,7 @@ The criterion for creating a new agent is that a task repeats with the same inst
 - **SQL is never concatenated**: every store statement is prepared with bound parameters, so player-supplied text is data and never syntax (§9.3).
 - **The database file is not served**: `data/` sits outside the `clientPath` given to `SocketIOTransport`, and the containment check in §7.2 refuses any path that resolves outside it.
 - **Identity is a username and nothing more** (§9.6). `player:join` resumes a stored player on the name alone, so anyone who types a name gets that player. That is the chosen model for this version, not an oversight, and it bounds where the engine belongs: trusted or local play. A public server needs the credential that authentication brings (§13.5).
-- **World-authored code is contained at both entry points**: `runHook` for the five lifecycle hooks and `runCommand` for every `ICommandDef.execute` (§8.1). Both catch a synchronous throw and a rejected promise, so a creator's mistake costs one command rather than the process.
+- **World-authored code is contained at both entry points**: `runHook` for the six lifecycle hooks and `runCommand` for every `ICommandDef.execute` (§8.1). Both catch a synchronous throw and a rejected promise, so a creator's mistake costs one command rather than the process.
 - **Output is plain text** (§6.3). `GameOutput.content` is never interpreted as markup, which is what keeps a username out of an injection site; formatting arrives as structured fields, not as tags inside the string.
 - **The web transport refuses a stale client before a join ever reaches the session** (§6.3, §7.2), so a cached bundle from before a deploy fails loudly at join instead of quietly at every field it does not know about.
 - **Command rate limiting per socket** remains a future addition, and it is the largest one left here. It is not only about abuse: with no limit a single client can saturate the event loop, and `broadcastToRoom` is O(n) per command, so a busy room of *n* players all typing is O(n²) in messages. A counter per interval, no dependency — but until it exists the engine has no defence against either.
@@ -1570,7 +1604,7 @@ The criterion for creating a new agent is that a task repeats with the same inst
 
 ### 13.5 Future Scalability
 - Combat system, and with it `IEnemyDef.loot` and `onDefeat`. A **threat table** — which player an enemy already fighting chooses to attack, where healing draws attention and taking hits draws more — belongs to that system too, and belongs to it rather than to the engine for the same reason a creature turning on somebody does: it is a rule about how this particular game works. What the engine would owe combat is primitives, not the mechanic.
-- Respawn, regeneration, and a wandering NPC — the periodic behaviours the pulse (§8.2) now makes possible, waiting on the NPC and enemy entities that would carry them out.
+- Respawn and a wandering NPC — the periodic behaviours the pulse (§8.2) now makes possible, waiting on the NPC and enemy entities that would carry them out.
 - Authentication: a credential on the `players` table, an `accounts` row above it for several characters per person, and a login handshake ahead of `player:join`.
 - Containers and shops — the third and fourth `holder_kind`.
 - **A different database engine.** This is the one future item the code is already shaped for rather than merely waiting on: it is a new `storage/` implementing the eleven methods of §9.3, passing the contract suite of §9.9, and `app/main.ts` calling a different factory. Nothing in `GameEngine`, `IEngineAPI`, `game/` or the dependency list of `@mudloom/server` changes. Neither queries nor schema carry across — dialects differ on types SQLite lacks natively (boolean, timestamp, uuid) — which is precisely why no ORM was spent trying (§9.1).

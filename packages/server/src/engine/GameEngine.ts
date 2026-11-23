@@ -111,6 +111,13 @@ export interface GameEngineConfig {
   // trade against disk traffic, and only the person running the game can weigh
   // it.
   valueFlushMs?: number;
+  // How many pulses a session is held after its connection drops, so the player
+  // can come back to it with nothing having happened. The creator's for the same
+  // reason again: how long a character may stand in the world with nobody behind
+  // it is a judgement about one particular game. Counted in pulses because that
+  // is the unit every other rhythm here is counted in. Left out, it is 0: no
+  // hold, and a dropped connection ends its session at once.
+  reconnectGracePulses?: number;
 }
 
 // A move a hook asked for, waiting for the pulse that will carry it out. The
@@ -136,6 +143,7 @@ export class GameEngine implements IEngineAPI {
   private readonly logger: ILogger;
   private readonly pulseMs: number;
   private readonly valueFlushMs: number;
+  private readonly reconnectGracePulses: number;
   // The caller's objects, held for the life of the engine rather than for the
   // length of a run: they were chosen and built before this engine existed, and
   // a run is only what start() and stop() do to them. Possibly none, which is an
@@ -198,10 +206,11 @@ export class GameEngine implements IEngineAPI {
   // who never gets a turn, which is the quantity counted here.
   //
   // Keyed by the session itself and held weakly, so a count lives exactly as
-  // long as the player it belongs to: a disconnect drops the last reference to
-  // their Player and takes the count with it, rather than leaving an entry for
-  // something to remember to delete. Per player because a chain belongs to one
-  // — two players being carried at once must not spend each other's allowance.
+  // long as the player it belongs to: the end of a session drops the last
+  // reference to their Player and takes the count with it, rather than leaving
+  // an entry for something to remember to delete. Per player because a chain
+  // belongs to one — two players being carried at once must not spend each
+  // other's allowance.
   private readonly consecutiveWorldMoves = new WeakMap<Player, number>();
   // The moves hooks have asked for and the pulse has not carried out yet, in
   // the order they were asked for, so a world that schedules two steps gets
@@ -246,6 +255,10 @@ export class GameEngine implements IEngineAPI {
     this.logger = config.logger ?? consoleLogger;
     this.pulseMs = resolvePulseMs(config.pulseMs, this.name);
     this.valueFlushMs = resolveValueFlushMs(config.valueFlushMs, this.name);
+    this.reconnectGracePulses = resolveReconnectGracePulses(
+      config.reconnectGracePulses,
+      this.name,
+    );
     this.parser = new CommandParser(this.commands, this.logger);
 
     // Here and not in loadWorld(), so the engine's three are in before anything
@@ -268,8 +281,12 @@ export class GameEngine implements IEngineAPI {
       // send-off, while the statement that a session is over is the protocol's
       // and belongs to whoever holds the connection.
       //
-      // The teardown belongs to the disconnected() path this close arrives at,
-      // which is the one route a player leaving cannot avoid (§8.1).
+      // The teardown belongs to the handler's one finishSession. For a live
+      // connection, endSession closes it and the close reaches that teardown
+      // through disconnected(), the one route a player leaving cannot avoid
+      // (§8.1), marked so that it is not mistaken for a network failure and
+      // held. A player already held has no live connection to close or to report
+      // one, so endSession finishes them directly.
       createQuit((playerId) => {
         const connections = this.connections;
         const player = connections?.getPlayer(playerId);
@@ -278,10 +295,10 @@ export class GameEngine implements IEngineAPI {
         }
 
         // Through deliver(), so that a transport throwing on the announcement
-        // cannot skip the close beneath it: a session that was told it ended
+        // cannot skip the ending beneath it: a session that was told it ended
         // and then stays open is one nobody can end.
         connections.deliver(player, { type: 'game:ended' });
-        player.connection.close();
+        connections.endSession(player);
       }),
     );
   }
@@ -611,8 +628,8 @@ export class GameEngine implements IEngineAPI {
     }
 
     // Built before the session index rather than after it, and emptied by the
-    // same stop(): a disconnect hands this a write, so it has to exist before
-    // anything can connect and then drop.
+    // same stop(): a session ending hands this a write, so it has to exist
+    // before anything can connect and then drop.
     const writes = new WriteQueue(this.logger);
     this.writes = writes;
 
@@ -642,8 +659,8 @@ export class GameEngine implements IEngineAPI {
       onCommand: (playerId, input) => {
         this.parser.execute(playerId, input, this);
       },
-      // The handler fires a hook at login and at disconnect, and holds two of
-      // the three arguments one takes: the player, and a logger that is this
+      // The handler fires a hook at login and when a session ends, and holds two
+      // of the three arguments one takes: the player, and a logger that is this
       // one. The third is an IEngineAPI, which is this engine — so it is
       // supplied here rather than handed over, for the same reason as the
       // parser above. Both still call Room's own method, so there is one route
@@ -690,6 +707,10 @@ export class GameEngine implements IEngineAPI {
       flushPlayerValues: (playerId) => {
         this.flushPlayerValues(playerId);
       },
+      reconnectGracePulses: this.reconnectGracePulses,
+      // A closure, because a hold is measured from the pulse it starts on and
+      // this count moves for as long as the run lasts.
+      currentPulse: () => this.pulseCount,
     });
 
     // Set before anything is started, so a bind that fails leaves a started
@@ -733,14 +754,28 @@ export class GameEngine implements IEngineAPI {
     this.pulseTimer = setInterval(() => {
       this.pulseCount += 1;
 
-      // Before the rooms' own hooks below, and that order is the deferral
-      // itself rather than a preference. An onPulse goes through the same
-      // containment every other hook does, so a move it asks for is deferred
-      // like every other — and drained after the hooks, it would be carried
-      // out in the very pulse that asked for it, which is the deferral not
-      // happening. Drained first, what this pulse's hooks schedule waits for
-      // the next one, exactly as what the last pulse's did waited for this.
+      // Before every onPulse below, the world's and the rooms' alike, and that
+      // order is the deferral itself rather than a preference. An onPulse goes
+      // through the same containment every other hook does, so a move it asks
+      // for is deferred like every other — and drained after the hooks, it
+      // would be carried out in the very pulse that asked for it, which is the
+      // deferral not happening. Drained first, what this pulse's hooks schedule
+      // waits for the next one, exactly as what the last pulse's did waited for
+      // this.
       this.drainScheduledMoves();
+
+      // After the drain, so a move already owed to a held player lands before
+      // their onLeave reads where they are. Before every onPulse, so no hook on
+      // this beat acts on a session whose time ran out on it. The handler
+      // contains each teardown, because nothing above this timer would catch.
+      this.connections?.expireHeld(this.pulseCount);
+
+      // The world before its rooms, so that anything the world changes on this
+      // beat is already true when a room's hook reads it. The drain has already
+      // run, so a move this hook asks for lands on the next pulse. A throw is
+      // contained on the other side of runPulseHook and costs the world its own
+      // beat only: the rooms below still pulse.
+      this.world.runPulseHook(this.pulseCount, this, this.logger);
 
       // Only the rooms that declared a hook, in the order they loaded, and both
       // halves are the world manager's doing: it collected them once at load,
@@ -846,6 +881,14 @@ export class GameEngine implements IEngineAPI {
     clearInterval(this.valueFlushTimer);
     this.valueFlushTimer = undefined;
 
+    // Before the transports, because a held session has no connection for them
+    // to close: with the pulse stopped above, this is the only thing left that
+    // will end one. It also makes every disconnect the transports are about to
+    // cause a real departure rather than a new hold, and it runs early enough
+    // that each last_seen_at and value write reaches the queue before the drain
+    // further down.
+    this.connections?.beginShutdown();
+
     // The transports next: each closes every connection it holds, so nothing
     // new reaches the handler after the indexes below have been emptied.
     //
@@ -880,9 +923,9 @@ export class GameEngine implements IEngineAPI {
     this.connections?.clear();
 
     // After the teardown above rather than beside the clearInterval at the top,
-    // because that teardown can still add to this: closing the transport
-    // disconnects every client, a disconnect runs the room's onLeave, and a
-    // hook that moves the player schedules like any other. Emptied for the
+    // because that teardown can still add to this: ending the held sessions and
+    // closing the transport each run the room's onLeave for whoever they end,
+    // and a hook that moves the player schedules like any other. Emptied for the
     // reason the occupant lists are — the loop that would have drained these
     // was stopped at the top of this method, so what is left is work nothing
     // will ever run, naming players who are already gone. Carried across, the
@@ -890,16 +933,17 @@ export class GameEngine implements IEngineAPI {
     this.scheduledMoves.length = 0;
 
     // Every value still unsaved, on the last turn the queue will accept it. Here
-    // and not beside the timer at the top, because closing the transports ran
-    // every onLeave above, and any of them may have set a value.
+    // and not beside the timer at the top, because ending the held sessions and
+    // closing the transports ran every onLeave above, and any of them may have
+    // set a value.
     this.flushDirtyValues();
 
     // Drained here, after everything above that could still add to it and before
-    // the stores close under it. Closing a transport disconnects every client, a
-    // disconnect runs the room's onLeave, and what a hook does is the world's
-    // business — so this is the last moment at which a write can arrive. A queue
-    // abandoned instead would lose a change a player was already told about, and
-    // one drained after the close would fail every write it was holding.
+    // the stores close under it. Every session has ended by now, each through a
+    // room's onLeave, and what a hook does is the world's business — so this is
+    // the last moment at which a write can arrive. A queue abandoned instead
+    // would lose a change a player was already told about, and one drained after
+    // the close would fail every write it was holding.
     await this.writes?.stop();
     // Emptied the moment the drain is over. A write offered to a stopped queue is
     // dropped without its run ever firing, so the pair it marked would otherwise
@@ -942,8 +986,10 @@ export class GameEngine implements IEngineAPI {
   sendTo(playerId: string, output: GameOutput): void {
     const player = this.connections?.getPlayer(playerId);
 
-    // Not worth a throw: a player can disconnect between whatever decided to
-    // write to them and this line, which is ordinary rather than wrong.
+    // Not worth a throw: a session can end between whatever decided to write to
+    // the player and this line, which is ordinary rather than wrong. A player
+    // being held for a reconnection is found here, and deliver() is what declines
+    // to write to the connection they lost.
     if (player === undefined) {
       this.logger.debug('Dropped output for a player who is not connected', {
         player: playerId,
@@ -960,6 +1006,11 @@ export class GameEngine implements IEngineAPI {
   // the room hears this. A no-op before start(), when there is nobody to reach.
   broadcastToRoom(roomId: string, output: GameOutput): void {
     this.connections?.sendToRoom(roomId, { type: 'game:output', data: output });
+  }
+
+  // Not copied here: listPlayers already builds a fresh array on every call.
+  getPlayers(): IPlayerPublic[] {
+    return this.connections?.listPlayers() ?? [];
   }
 
   // The three readers below answer undefined rather than throwing, and the
@@ -1044,7 +1095,7 @@ export class GameEngine implements IEngineAPI {
   private performMove(playerId: string, direction: string, options?: MoveOptions): MoveResult {
     const connections = this.connections;
 
-    // A player who disconnected between typing a direction and this running,
+    // A player whose session ended between typing a direction and this running,
     // and a move attempted on an engine that is not started, are one answer:
     // there is nobody to move and nobody to answer. Returned rather than
     // thrown, because the first of those is ordinary operation.
@@ -1056,7 +1107,7 @@ export class GameEngine implements IEngineAPI {
     const originId = player.currentRoomId;
     const origin = originId === undefined ? undefined : this.world.getRoom(originId);
     if (origin === undefined) {
-      // Tracked as connected and standing nowhere the world declares — either
+      // Tracked as in the world and standing nowhere it declares — either
       // never placed, or placed in a room whose file has since been renamed.
       // Logged here because the contract says the engine has already logged it
       // and the caller only reports that something is broken: the creator needs
@@ -1199,7 +1250,7 @@ export class GameEngine implements IEngineAPI {
     for (const move of pending) {
       // The session behind the id, and it is read before anything else because
       // the count below is kept against it. Nobody there is ordinary rather
-      // than wrong: they disconnected between the hook that asked and this
+      // than wrong: their session ended between the hook that asked and this
       // pulse, which is a thing players do, and there is nothing to move and
       // nobody to answer. Nothing of theirs is left behind either — the count
       // is held weakly against the Player the handler has just dropped.
@@ -1245,8 +1296,8 @@ export class GameEngine implements IEngineAPI {
       // above. broken-world was logged by the code that found the world broken,
       // and a line here would double every one of them. Neither scheduled nor
       // no-player can arrive: no hook is running on this stack, and the player
-      // was found a few lines above with nothing since able to disconnect
-      // them.
+      // was found a few lines above with nothing since able to end their
+      // session.
       if (result.status === 'no-exit') {
         // The answer that is a mistake in a file: a hook asked for a way out
         // the room does not have. Named with enough to open that file — the
@@ -1314,10 +1365,10 @@ export class GameEngine implements IEngineAPI {
   // count precisely so a nested hook is ordinary rather than a case.
   interactWith(playerId: string, target: string): InteractResult {
     // The guard performMove opens with, and the same answer for the same two
-    // cases: a player who disconnected between typing a name and this running,
-    // and an interaction attempted on an engine that is not started, are both
-    // somebody to speak to who is not there and nobody to answer. One read
-    // covers both — before start() there is no connection index to ask.
+    // cases: a player whose session ended between typing a name and this
+    // running, and an interaction attempted on an engine that is not started,
+    // are both somebody to speak to who is not there and nobody to answer. One
+    // read covers both — before start() there is no connection index to ask.
     const player = this.connections?.getPlayer(playerId);
     if (player === undefined) {
       return { status: 'no-player' };
@@ -1326,7 +1377,7 @@ export class GameEngine implements IEngineAPI {
     const roomId = player.currentRoomId;
     const room = roomId === undefined ? undefined : this.world.getRoom(roomId);
     if (room === undefined) {
-      // Connected and standing nowhere the world declares — never placed, or
+      // In a session and standing nowhere the world declares — never placed, or
       // placed in a room whose file has since been renamed. Logged here rather
       // than answered on the player's screen, because the room id is what the
       // creator needs and none of what the player can act on.
@@ -1392,8 +1443,8 @@ export class GameEngine implements IEngineAPI {
   takeItem(playerId: string, target: string): TakeResult {
     const connections = this.connections;
 
-    // performMove's own opening guard, covering its two cases: a player who
-    // disconnected between typing a name and this running, and a take asked
+    // performMove's own opening guard, covering its two cases: a player whose
+    // session ended between typing a name and this running, and a take asked
     // for on an engine that is not started. Both are nobody to hand anything
     // to and nobody to answer. The handler goes into a local as it does there,
     // because a field cannot stay narrowed across the two messages at the
@@ -1730,6 +1781,26 @@ function resolveValueFlushMs(configured: number | undefined, name: string): numb
   }
 
   return valueFlushMs;
+}
+
+// Refused on the same terms as the two above, for the same reason: a mistake in
+// a file the creator can open. Zero is valid here where it is not for a rate,
+// because it means no hold at all. isSafeInteger covers every other refusal at
+// once — a fraction, NaN, an infinity and a number too large to count up to —
+// and a count of pulses that is not a whole number names no pulse a hold could
+// ever end on.
+function resolveReconnectGracePulses(configured: number | undefined, name: string): number {
+  const reconnectGracePulses = configured ?? 0;
+
+  if (!Number.isSafeInteger(reconnectGracePulses) || reconnectGracePulses < 0) {
+    throw new Error(
+      `Engine '${name}' was given a reconnectGracePulses of ${reconnectGracePulses}, which is ` +
+        `not a number of pulses it can hold a session for. Give it a whole number between 0 ` +
+        `and ${Number.MAX_SAFE_INTEGER}, or leave it out for 0.`,
+    );
+  }
+
+  return reconnectGracePulses;
 }
 
 // A private copy of a list a world handed over, or undefined when it is refused.

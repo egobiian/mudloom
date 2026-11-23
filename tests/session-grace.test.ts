@@ -1,0 +1,932 @@
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join as joinPath } from 'node:path';
+import { setImmediate, setTimeout } from 'node:timers';
+
+import { afterEach, describe, expect, it } from 'vitest';
+
+import type { IStat } from '@mudloom/shared';
+
+// Straight from source by relative .ts path, the way every other suite in this
+// repository imports the engine, so this file never depends on a build.
+import { GameEngine } from '../packages/server/src/engine/GameEngine.ts';
+import type { GameEngineConfig } from '../packages/server/src/engine/GameEngine.ts';
+import type { ILogger } from '../packages/server/src/logging/logger.ts';
+import type {
+  IPlayerConnection,
+  ITransport,
+  ITransportHost,
+  ServerMessage,
+} from '../packages/server/src/net/transport.ts';
+import type { IPlayerStore, IStores } from '../packages/server/src/persistence/stores.ts';
+// Every engine here gets an in-memory database unless it has to be restarted:
+// an in-memory database dies with the connection that opened it. Nothing here
+// ever reaches the project's own data/.
+import { makeSqliteStores } from '../storage/src/index.ts';
+import { MemoryTransport } from '../transports/memory/index.ts';
+import type { IMemoryClient } from '../transports/memory/index.ts';
+
+// Short enough that a suite of waits stays quick, long enough that the timer
+// callback is not racing the test body on every turn.
+const PULSE_MS = 5;
+
+// A hold long enough that a test acting straight after a drop is nowhere near
+// its end, however slow the machine. Counted in pulses and not in time, and an
+// interval does not catch up after a stall, so a stalled run delays expiry
+// rather than hurrying it.
+const LONG_GRACE = 40;
+
+// Short, for the tests whose subject is the expiry itself.
+const SHORT_GRACE = 3;
+
+const DEADLINE_MS = 3000;
+
+const silentLogger: ILogger = {
+  debug: () => {},
+  info: () => {},
+  warn: () => {},
+  error: () => {},
+};
+
+function settle(): Promise<void> {
+  return new Promise((resolve) => {
+    setImmediate(resolve);
+  });
+}
+
+// Waits on an observed condition and gives up at a deadline, so a regression
+// shows up as a failure that names what never happened rather than as a suite
+// that hangs.
+async function waitFor(what: string, condition: () => boolean): Promise<void> {
+  const deadline = Date.now() + DEADLINE_MS;
+  while (!condition()) {
+    if (Date.now() > deadline) {
+      throw new Error(`Timed out waiting for ${what}.`);
+    }
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 1);
+    });
+  }
+}
+
+// What a test has to say about the absence of an event: first wait for a later
+// pulse that could have produced it, then look.
+async function waitForPulse(engine: GameEngine, pulse: number): Promise<void> {
+  await waitFor(`pulse ${pulse}`, () => engine.getPulseCount() >= pulse);
+}
+
+// A fixture module is a file of its own, and the only channels it has to the
+// test are the sockets and the values it writes. The leave hook is the subject
+// of most of what follows, so it reports itself both ways: a counter value on
+// the leaver, which survives in the store, and a line to whoever is still in
+// the room.
+const HUB_ROOM_SOURCE = `
+export default {
+  id: 'hub',
+  name: 'Hub',
+  start: true,
+  exits: {},
+  onLeave(playerId, engine) {
+    const name = engine.getPlayer(playerId)?.username ?? 'unknown';
+    if (name === 'Boom') {
+      throw new Error('onLeave failed on purpose');
+    }
+    const leaves = engine.getPlayerValue(playerId, 'leaves');
+    engine.setPlayerValue(playerId, 'leaves', (typeof leaves === 'number' ? leaves : 0) + 1);
+    engine.sendTo(playerId, { type: 'system', content: 'farewell' });
+    engine.broadcastToRoom('hub', { type: 'system', content: 'left:' + name });
+  },
+};
+`;
+
+const SWORD_SOURCE = `
+export default {
+  id: 'sword',
+  name: 'Sword',
+  description: 'A plain sword.',
+  spawn: ['hub'],
+};
+`;
+
+const WORLD_SOURCE = `
+export default {
+  onPlayerJoin(playerId, engine) {
+    const name = engine.getPlayer(playerId)?.username ?? 'unknown';
+    engine.broadcastToRoom('hub', { type: 'system', content: 'joined-hook:' + name });
+  },
+};
+`;
+
+// Gives the player something of each kind a resumed session has to keep.
+const ARM_COMMAND_SOURCE = `
+export default {
+  name: 'arm',
+  description: 'Takes the sword and sets a value and a stat.',
+  usage: 'arm',
+  execute(playerId, _args, engine) {
+    engine.takeItem(playerId, 'sword');
+    engine.setPlayerValue(playerId, 'mood', 'cheerful');
+    engine.setPlayerStats(playerId, [{ id: 'hp', label: 'Health', value: 7, max: 10 }]);
+  },
+};
+`;
+
+const MOOD_COMMAND_SOURCE = `
+export default {
+  name: 'mood',
+  description: 'Reports the mood value.',
+  usage: 'mood',
+  execute(playerId, _args, engine) {
+    engine.sendTo(playerId, { type: 'system', content: 'mood:' + String(engine.getPlayerValue(playerId, 'mood')) });
+  },
+};
+`;
+
+const LEAVES_COMMAND_SOURCE = `
+export default {
+  name: 'leaves',
+  description: 'Reports how many times the leave hook ran for this player.',
+  usage: 'leaves',
+  execute(playerId, _args, engine) {
+    engine.sendTo(playerId, { type: 'system', content: 'leaves:' + String(engine.getPlayerValue(playerId, 'leaves')) });
+  },
+};
+`;
+
+const directories: string[] = [];
+
+// A fresh directory per test: Node caches an import by URL, so a second test
+// writing different modules to a path an earlier one imported would silently
+// get the earlier module back.
+async function makeWorldDir(): Promise<string> {
+  const dir = await mkdtemp(joinPath(tmpdir(), 'mudloom-session-grace-'));
+  directories.push(dir);
+  await mkdir(joinPath(dir, 'rooms'));
+  await mkdir(joinPath(dir, 'commands'));
+  await mkdir(joinPath(dir, 'items'));
+  await writeFile(joinPath(dir, 'rooms', 'hub.ts'), HUB_ROOM_SOURCE, 'utf8');
+  await writeFile(joinPath(dir, 'items', 'sword.ts'), SWORD_SOURCE, 'utf8');
+  await writeFile(joinPath(dir, 'world.ts'), WORLD_SOURCE, 'utf8');
+  await writeFile(joinPath(dir, 'commands', 'arm.ts'), ARM_COMMAND_SOURCE, 'utf8');
+  await writeFile(joinPath(dir, 'commands', 'mood.ts'), MOOD_COMMAND_SOURCE, 'utf8');
+  await writeFile(joinPath(dir, 'commands', 'leaves.ts'), LEAVES_COMMAND_SOURCE, 'utf8');
+  return dir;
+}
+
+// Delegates everything and records which players were touched, which is how a
+// test sees last_seen_at being written without reading a database.
+function withTouchLog(stores: IStores, touched: string[]): IStores {
+  const players: IPlayerStore = {
+    listAll: () => stores.players.listAll(),
+    findByUsername: (username) => stores.players.findByUsername(username),
+    create: (player) => stores.players.create(player),
+    setRoom: (playerId, roomId) => stores.players.setRoom(playerId, roomId),
+    touch: async (playerId) => {
+      await stores.players.touch(playerId);
+      touched.push(playerId);
+    },
+    listValues: () => stores.players.listValues(),
+    setValue: (playerId, key, value) => stores.players.setValue(playerId, key, value),
+  };
+
+  return {
+    players,
+    items: stores.items,
+    open: () => stores.open(),
+    close: () => stores.close(),
+  };
+}
+
+interface RigOptions {
+  // Left out on purpose in some tests: the default is part of what is tested.
+  grace?: number;
+  // A file for the tests that restart; everything else is in memory.
+  dbPath?: string;
+}
+
+interface Rig {
+  readonly engine: GameEngine;
+  readonly transport: MemoryTransport;
+  // Every player id the store was asked to touch, in order.
+  readonly touched: readonly string[];
+  readonly dir: string;
+  join(username: string, resumeId?: string): Promise<IMemoryClient>;
+}
+
+const stoppers: (() => Promise<void>)[] = [];
+
+afterEach(async () => {
+  // Every client closed and every engine stopped, even after a failed
+  // assertion: a suite that hangs here is something holding the event loop.
+  for (const stop of stoppers.splice(0)) {
+    await stop();
+  }
+  for (const dir of directories.splice(0)) {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+async function makeRig(options: RigOptions = {}): Promise<Rig> {
+  const dir = await makeWorldDir();
+  const touched: string[] = [];
+  const transport = new MemoryTransport();
+  const stores = withTouchLog(
+    makeSqliteStores({
+      dbPath: options.dbPath ?? ':memory:',
+      logger: silentLogger,
+    }),
+    touched,
+  );
+  const config: GameEngineConfig = {
+    name: 'Session Grace Test World',
+    gamePath: dir,
+    logger: silentLogger,
+    stores,
+    transports: [transport],
+    pulseMs: PULSE_MS,
+  };
+  // Spread only when given: an explicit undefined is not a missing key under
+  // exactOptionalPropertyTypes, and a missing key is what leaving the option
+  // out means.
+  const engine = new GameEngine(
+    options.grace === undefined ? config : { ...config, reconnectGracePulses: options.grace },
+  );
+
+  const clients: IMemoryClient[] = [];
+  stoppers.push(async () => {
+    for (const client of clients) {
+      client.close();
+    }
+    await engine.stop();
+  });
+
+  await engine.loadWorld();
+  await engine.start();
+
+  return {
+    engine,
+    transport,
+    touched,
+    dir,
+    join: async (username, resumeId) => {
+      const client = transport.connect();
+      clients.push(client);
+      client.send(
+        resumeId === undefined
+          ? { type: 'player:join', username }
+          : { type: 'player:join', username, resumeId },
+      );
+      await settle();
+      return client;
+    },
+  };
+}
+
+function outputs(client: IMemoryClient): string[] {
+  return client.received.flatMap((message: ServerMessage) =>
+    message.type === 'game:output' ? [message.data.content] : [],
+  );
+}
+
+function count(client: IMemoryClient, type: ServerMessage['type']): number {
+  return client.received.filter((message) => message.type === type).length;
+}
+
+function countOutput(client: IMemoryClient, content: string): number {
+  return outputs(client).filter((line) => line === content).length;
+}
+
+function playerIdOf(client: IMemoryClient): string {
+  const welcome = client.received.find((message) => message.type === 'game:welcome');
+  if (welcome === undefined || welcome.type !== 'game:welcome') {
+    throw new Error('Expected a game:welcome.');
+  }
+  return welcome.data.playerId;
+}
+
+function rejectionOf(client: IMemoryClient): string | undefined {
+  const rejected = client.received.find((message) => message.type === 'game:rejected');
+  return rejected !== undefined && rejected.type === 'game:rejected'
+    ? rejected.data.reason
+    : undefined;
+}
+
+function isOnline(engine: GameEngine, username: string): boolean {
+  return engine.getPlayers().some((player) => player.username === username);
+}
+
+// Drops a connection the way a network does: without a quit, and with the
+// session left for the engine to decide about.
+function drop(client: IMemoryClient): void {
+  client.close();
+}
+
+describe('a held session', () => {
+  it('stays in the room, in who and in getPlayers, and the room is told nothing', async () => {
+    const { engine, join } = await makeRig({ grace: LONG_GRACE });
+    const observer = await join('Bea');
+    const ada = await join('Ada');
+    const adaId = playerIdOf(ada);
+
+    drop(ada);
+    await waitForPulse(engine, engine.getPulseCount() + 3);
+
+    expect(
+      engine
+        .getPlayers()
+        .map((player) => player.username)
+        .sort(),
+    ).toEqual(['Ada', 'Bea']);
+    expect(engine.getPlayerRoomId(adaId)).toBe('hub');
+    expect(
+      engine
+        .getRoom('hub')
+        ?.players.map((player) => player.username)
+        .sort(),
+    ).toEqual(['Ada', 'Bea']);
+
+    observer.send({ type: 'player:command', input: 'who' });
+    const who = outputs(observer).at(-1) ?? '';
+    expect(who).toContain('Online (2):');
+    expect(who).toContain('Ada');
+
+    expect(count(observer, 'room:playerLeft')).toBe(0);
+    expect(countOutput(observer, 'left:Ada')).toBe(0);
+  });
+
+  it('runs no hook and sends no notice when the connection drops', async () => {
+    const { engine, join } = await makeRig({ grace: LONG_GRACE });
+    const observer = await join('Bea');
+    const ada = await join('Ada');
+    const before = observer.received.length;
+
+    drop(ada);
+    await waitForPulse(engine, engine.getPulseCount() + 2);
+
+    expect(observer.received.slice(before)).toEqual([]);
+  });
+});
+
+describe('an expiring hold', () => {
+  it('runs onLeave once, broadcasts once, frees the name and writes last_seen_at', async () => {
+    const { engine, join, touched } = await makeRig({ grace: SHORT_GRACE });
+    const observer = await join('Bea');
+    const ada = await join('Ada');
+    const adaId = playerIdOf(ada);
+    const touchesBefore = touched.filter((id) => id === adaId).length;
+
+    drop(ada);
+    await waitFor('Ada to expire', () => !isOnline(engine, 'Ada'));
+    // Later pulses are where a second teardown would show up.
+    await waitForPulse(engine, engine.getPulseCount() + 3);
+
+    expect(countOutput(observer, 'left:Ada')).toBe(1);
+    expect(count(observer, 'room:playerLeft')).toBe(1);
+    expect(engine.getPlayers().map((player) => player.username)).toEqual(['Bea']);
+    expect(engine.getPlayer(adaId)).toBeUndefined();
+    expect(engine.getRoom('hub')?.players.map((player) => player.username)).toEqual(['Bea']);
+
+    await waitFor(
+      'last_seen_at to be written',
+      () => touched.filter((id) => id === adaId).length > touchesBefore,
+    );
+
+    // The name is free again: a plain join is welcomed, not refused.
+    const again = await join('Ada');
+    expect(rejectionOf(again)).toBeUndefined();
+    expect(count(again, 'game:welcome')).toBe(1);
+  });
+});
+
+describe('resuming a held session', () => {
+  it('reseats the player without a notice or a hook, keeping what they carry', async () => {
+    const { engine, join } = await makeRig({ grace: LONG_GRACE });
+    const observer = await join('Bea');
+    const ada = await join('Ada');
+    const adaId = playerIdOf(ada);
+    ada.send({ type: 'player:command', input: 'arm' });
+    const stat: IStat = { id: 'hp', label: 'Health', value: 7, max: 10 };
+
+    drop(ada);
+    await waitForPulse(engine, engine.getPulseCount() + 1);
+    const before = observer.received.length;
+    const resumed = await join('Ada', adaId);
+
+    expect(playerIdOf(resumed)).toBe(adaId);
+    expect(count(resumed, 'game:welcome')).toBe(1);
+    expect(rejectionOf(resumed)).toBeUndefined();
+
+    const inventory = resumed.received.find((message) => message.type === 'inventory:update');
+    expect(
+      inventory?.type === 'inventory:update' ? inventory.data.map((item) => item.protoId) : [],
+    ).toEqual(['sword']);
+    const stats = resumed.received.find((message) => message.type === 'player:stats');
+    expect(stats?.type === 'player:stats' ? stats.data : []).toEqual([stat]);
+
+    resumed.send({ type: 'player:command', input: 'mood' });
+    resumed.send({ type: 'player:command', input: 'leaves' });
+    expect(outputs(resumed)).toContain('mood:cheerful');
+    expect(outputs(resumed)).toContain('leaves:undefined');
+
+    // Neither a leave nor a join, for the room or for the world.
+    expect(observer.received.slice(before)).toEqual([]);
+    expect(countOutput(observer, 'joined-hook:Ada')).toBe(1);
+    expect(countOutput(observer, 'left:Ada')).toBe(0);
+    expect(engine.getInventory(adaId)?.map((item) => item.protoId)).toEqual(['sword']);
+  });
+
+  it('is not undone later by the hold it replaced', async () => {
+    const { engine, join } = await makeRig({ grace: LONG_GRACE });
+    const observer = await join('Bea');
+    const ada = await join('Ada');
+    const adaId = playerIdOf(ada);
+
+    drop(ada);
+    const expiry = engine.getPulseCount() + LONG_GRACE;
+    await join('Ada', adaId);
+    await waitForPulse(engine, expiry + 2);
+
+    expect(isOnline(engine, 'Ada')).toBe(true);
+    expect(countOutput(observer, 'left:Ada')).toBe(0);
+    expect(count(observer, 'room:playerLeft')).toBe(0);
+  });
+
+  it('gives a session that drops again a fresh hold', async () => {
+    const grace = 20;
+    const { engine, join } = await makeRig({ grace });
+    const observer = await join('Bea');
+    const ada = await join('Ada');
+    const adaId = playerIdOf(ada);
+
+    drop(ada);
+    const firstExpiry = engine.getPulseCount() + grace;
+    // Well into the first hold, so the second one ends clearly later than it.
+    await waitForPulse(engine, engine.getPulseCount() + 10);
+    const resumed = await join('Ada', adaId);
+    drop(resumed);
+
+    await waitForPulse(engine, firstExpiry + 1);
+    expect(isOnline(engine, 'Ada')).toBe(true);
+    expect(countOutput(observer, 'left:Ada')).toBe(0);
+
+    await waitFor('the second hold to expire', () => !isOnline(engine, 'Ada'));
+    await waitForPulse(engine, engine.getPulseCount() + 3);
+    expect(countOutput(observer, 'left:Ada')).toBe(1);
+    expect(count(observer, 'room:playerLeft')).toBe(1);
+  });
+});
+
+function welcomeMessageOf(client: IMemoryClient): string {
+  const welcome = client.received.find((message) => message.type === 'game:welcome');
+  if (welcome === undefined || welcome.type !== 'game:welcome') {
+    throw new Error('Expected a game:welcome.');
+  }
+  return welcome.data.message ?? '';
+}
+
+describe('reclaiming a held session by name', () => {
+  it('hands a held player back to a join with the name alone, keeping everything they carry', async () => {
+    const { engine, join } = await makeRig({ grace: LONG_GRACE });
+    const ada = await join('Ada');
+    const adaId = playerIdOf(ada);
+    ada.send({ type: 'player:command', input: 'arm' });
+    const stat: IStat = { id: 'hp', label: 'Health', value: 7, max: 10 };
+
+    drop(ada);
+    await waitForPulse(engine, engine.getPulseCount() + 1);
+    const reclaimed = await join('Ada');
+
+    expect(rejectionOf(reclaimed)).toBeUndefined();
+    expect(playerIdOf(reclaimed)).toBe(adaId);
+    expect(welcomeMessageOf(reclaimed)).toContain('Welcome back');
+
+    const inventory = reclaimed.received.find((message) => message.type === 'inventory:update');
+    expect(
+      inventory?.type === 'inventory:update' ? inventory.data.map((item) => item.protoId) : [],
+    ).toEqual(['sword']);
+    const stats = reclaimed.received.find((message) => message.type === 'player:stats');
+    expect(stats?.type === 'player:stats' ? stats.data : []).toEqual([stat]);
+
+    reclaimed.send({ type: 'player:command', input: 'mood' });
+    reclaimed.send({ type: 'player:command', input: 'leaves' });
+    expect(outputs(reclaimed)).toContain('mood:cheerful');
+    expect(outputs(reclaimed)).toContain('leaves:undefined');
+    expect(engine.getInventory(adaId)?.map((item) => item.protoId)).toEqual(['sword']);
+  });
+
+  it('runs no leave and no join hook and tells the room nothing', async () => {
+    const { engine, join } = await makeRig({ grace: LONG_GRACE });
+    const observer = await join('Bea');
+    const ada = await join('Ada');
+
+    drop(ada);
+    await waitForPulse(engine, engine.getPulseCount() + 1);
+    const before = observer.received.length;
+    const reclaimed = await join('Ada');
+    // A later pulse that could have carried a late notice, before looking.
+    await waitForPulse(engine, engine.getPulseCount() + 2);
+
+    expect(observer.received.slice(before)).toEqual([]);
+    expect(count(observer, 'room:playerLeft')).toBe(0);
+    expect(count(observer, 'room:playerJoined')).toBe(1);
+    expect(countOutput(observer, 'left:Ada')).toBe(0);
+    expect(countOutput(observer, 'joined-hook:Ada')).toBe(1);
+
+    reclaimed.send({ type: 'player:command', input: 'leaves' });
+    expect(outputs(reclaimed)).toContain('leaves:undefined');
+  });
+
+  it('matches the name case-insensitively', async () => {
+    const { engine, join } = await makeRig({ grace: LONG_GRACE });
+    const ada = await join('Ada');
+    const adaId = playerIdOf(ada);
+
+    drop(ada);
+    await waitForPulse(engine, engine.getPulseCount() + 1);
+    const reclaimed = await join('aDA');
+
+    expect(rejectionOf(reclaimed)).toBeUndefined();
+    expect(playerIdOf(reclaimed)).toBe(adaId);
+    expect(welcomeMessageOf(reclaimed)).toContain('Welcome back');
+  });
+
+  it('reclaims a held player even when the resumeId sent is wrong', async () => {
+    const { engine, join } = await makeRig({ grace: LONG_GRACE });
+    const ada = await join('Ada');
+    const adaId = playerIdOf(ada);
+
+    drop(ada);
+    await waitForPulse(engine, engine.getPulseCount() + 1);
+    const reclaimed = await join('Ada', 'not-her-id');
+
+    expect(rejectionOf(reclaimed)).toBeUndefined();
+    expect(playerIdOf(reclaimed)).toBe(adaId);
+    expect(welcomeMessageOf(reclaimed)).toContain('Welcome back');
+  });
+
+  it('is not undone later by the hold it replaced', async () => {
+    const { engine, join } = await makeRig({ grace: LONG_GRACE });
+    const observer = await join('Bea');
+    const ada = await join('Ada');
+
+    drop(ada);
+    const expiry = engine.getPulseCount() + LONG_GRACE;
+    const reclaimed = await join('Ada');
+    await waitForPulse(engine, expiry + 2);
+
+    expect(isOnline(engine, 'Ada')).toBe(true);
+    expect(countOutput(observer, 'left:Ada')).toBe(0);
+    expect(count(observer, 'room:playerLeft')).toBe(0);
+    // Still seated behind the new connection, not just still listed.
+    reclaimed.send({ type: 'player:command', input: 'mood' });
+    expect(outputs(reclaimed).some((line) => line.startsWith('mood:'))).toBe(true);
+  });
+
+  it.each<[string, string | undefined]>([
+    ['without a resumeId', undefined],
+    ['with a wrong resumeId', 'not-her-id'],
+  ])('still answers name-taken for a connected holder %s, and leaves them undisturbed', async (_label, resumeId) => {
+    const { engine, join } = await makeRig({ grace: LONG_GRACE });
+    const observer = await join('Bea');
+    const ada = await join('Ada');
+    const adaId = playerIdOf(ada);
+    const adaBefore = ada.received.length;
+    const observerBefore = observer.received.length;
+
+    const intruder = await join('ADA', resumeId);
+    await waitForPulse(engine, engine.getPulseCount() + 2);
+
+    expect(rejectionOf(intruder)).toBe('name-taken');
+    expect(count(intruder, 'game:welcome')).toBe(0);
+    expect(ada.received.length).toBe(adaBefore);
+    expect(observer.received.length).toBe(observerBefore);
+    expect(engine.getPlayers().filter((player) => player.username === 'Ada')).toHaveLength(1);
+
+    // The original connection still reaches her: nothing was taken over.
+    ada.send({ type: 'player:command', input: 'mood' });
+    expect(outputs(ada)).toContain('mood:undefined');
+    expect(engine.getPlayer(adaId)?.username).toBe('Ada');
+  });
+
+  it('treats the name as an ordinary join once the hold has expired', async () => {
+    const { engine, join } = await makeRig({ grace: SHORT_GRACE });
+    const observer = await join('Bea');
+    const ada = await join('Ada');
+    const adaId = playerIdOf(ada);
+
+    drop(ada);
+    await waitFor('Ada to expire', () => !isOnline(engine, 'Ada'));
+    expect(countOutput(observer, 'joined-hook:Ada')).toBe(1);
+
+    const again = await join('Ada');
+
+    expect(rejectionOf(again)).toBeUndefined();
+    expect(playerIdOf(again)).toBe(adaId);
+    expect(welcomeMessageOf(again)).not.toContain('Welcome back');
+    expect(countOutput(observer, 'joined-hook:Ada')).toBe(2);
+    again.send({ type: 'player:command', input: 'leaves' });
+    expect(outputs(again)).toContain('leaves:1');
+  });
+});
+
+describe('endings that are never held', () => {
+  it('ends a connected player at once on quit, with the hook and the broadcast', async () => {
+    const { engine, join } = await makeRig({ grace: LONG_GRACE });
+    const observer = await join('Bea');
+    const ada = await join('Ada');
+
+    ada.send({ type: 'player:command', input: 'quit' });
+    await settle();
+
+    // Long before any pulse could have expired a hold.
+    expect(isOnline(engine, 'Ada')).toBe(false);
+    expect(countOutput(observer, 'left:Ada')).toBe(1);
+    expect(count(observer, 'room:playerLeft')).toBe(1);
+    expect(count(ada, 'game:ended')).toBe(1);
+  });
+
+  it('tears down a player who is already held when quit reaches them, once', async () => {
+    const { engine, join } = await makeRig({ grace: LONG_GRACE });
+    const observer = await join('Bea');
+    const ada = await join('Ada');
+    const adaId = playerIdOf(ada);
+    const quit = engine.getCommands().find((command) => command.name === 'quit');
+    if (quit === undefined) {
+      throw new Error('Expected a quit command.');
+    }
+
+    drop(ada);
+    await waitForPulse(engine, engine.getPulseCount() + 1);
+    expect(isOnline(engine, 'Ada')).toBe(true);
+
+    quit.execute(adaId, [], engine);
+    expect(isOnline(engine, 'Ada')).toBe(false);
+    expect(countOutput(observer, 'left:Ada')).toBe(1);
+
+    // A second arrival finds nobody, and the original hold never fires.
+    quit.execute(adaId, [], engine);
+    await waitForPulse(engine, engine.getPulseCount() + 3);
+    expect(countOutput(observer, 'left:Ada')).toBe(1);
+    expect(count(observer, 'room:playerLeft')).toBe(1);
+  });
+
+  it('runs onLeave once for a held player when the engine stops, and leaves no ghost behind', async () => {
+    const dir = await mkdtemp(joinPath(tmpdir(), 'mudloom-session-grace-db-'));
+    directories.push(dir);
+    const { engine, transport, join, touched } = await makeRig({
+      grace: LONG_GRACE,
+      dbPath: joinPath(dir, 'world.sqlite'),
+    });
+    const ada = await join('Ada');
+    const adaId = playerIdOf(ada);
+    const touchesBefore = touched.filter((id) => id === adaId).length;
+
+    // Pulses first, so a last_seen_at written at the stop is a later one.
+    await waitForPulse(engine, engine.getPulseCount() + 2);
+    drop(ada);
+    await waitForPulse(engine, engine.getPulseCount() + 1);
+    expect(isOnline(engine, 'Ada')).toBe(true);
+
+    await engine.stop();
+    expect(engine.getPlayers()).toEqual([]);
+    expect(touched.filter((id) => id === adaId).length).toBe(touchesBefore + 1);
+
+    await engine.start();
+    expect(engine.getPlayers()).toEqual([]);
+    expect(engine.getRoom('hub')?.players).toEqual([]);
+
+    const back = transport.connect();
+    back.send({ type: 'player:join', username: 'Ada' });
+    await settle();
+    try {
+      expect(rejectionOf(back)).toBeUndefined();
+      expect(playerIdOf(back)).toBe(adaId);
+      back.send({ type: 'player:command', input: 'leaves' });
+      // The hook ran exactly once, and what it wrote reached the file.
+      expect(outputs(back)).toContain('leaves:1');
+    } finally {
+      back.close();
+    }
+  });
+
+  it('does not hold a disconnect that arrives while the engine is stopping', async () => {
+    const dir = await mkdtemp(joinPath(tmpdir(), 'mudloom-session-grace-db-'));
+    directories.push(dir);
+    const { engine, transport, join, touched } = await makeRig({
+      grace: LONG_GRACE,
+      dbPath: joinPath(dir, 'world.sqlite'),
+    });
+    const ada = await join('Ada');
+    const adaId = playerIdOf(ada);
+    const touchesBefore = touched.filter((id) => id === adaId).length;
+
+    // Still connected: the transport closing her is the disconnect in question.
+    await engine.stop();
+    expect(touched.filter((id) => id === adaId).length).toBe(touchesBefore + 1);
+
+    await engine.start();
+    expect(engine.getPlayers()).toEqual([]);
+    const back = transport.connect();
+    back.send({ type: 'player:join', username: 'Ada' });
+    await settle();
+    try {
+      expect(rejectionOf(back)).toBeUndefined();
+      // A held session would have been dropped by the stop without its hook.
+      back.send({ type: 'player:command', input: 'leaves' });
+      expect(outputs(back)).toContain('leaves:1');
+    } finally {
+      back.close();
+    }
+  });
+
+  it('ends a session whose welcome could not be delivered instead of holding it', async () => {
+    const dir = await makeWorldDir();
+    const transport = new ThrowingTransport();
+    const engine = new GameEngine({
+      name: 'Session Grace Test World',
+      gamePath: dir,
+      logger: silentLogger,
+      stores: makeSqliteStores({ dbPath: ':memory:', logger: silentLogger }),
+      transports: [transport],
+      pulseMs: PULSE_MS,
+      reconnectGracePulses: LONG_GRACE,
+    });
+    stoppers.push(() => engine.stop());
+    await engine.loadWorld();
+    await engine.start();
+
+    const connection = transport.connect();
+    transport.deliver(connection, { type: 'player:join', username: 'Ada' });
+    await waitFor('the broken connection to be closed', () => connection.closes > 0);
+
+    expect(connection.closes).toBe(1);
+    expect(engine.getPlayers()).toEqual([]);
+    expect(engine.getRoom('hub')?.players).toEqual([]);
+
+    // Not held, so the name is free for whoever plays it next.
+    const second = transport.connect();
+    second.mute = true;
+    transport.deliver(second, { type: 'player:join', username: 'Ada' });
+    await settle();
+    expect(rejectionOf2(second)).toBeUndefined();
+    expect(second.sent.some((message) => message.type === 'game:welcome')).toBe(true);
+    second.close();
+  });
+});
+
+describe('delivery to a connection that is gone', () => {
+  it('reaches nobody on the old client while held, including an onLeave at expiry', async () => {
+    const { engine, join } = await makeRig({ grace: SHORT_GRACE });
+    const observer = await join('Bea');
+    const ada = await join('Ada');
+    const adaId = playerIdOf(ada);
+
+    drop(ada);
+    const before = ada.received.length;
+
+    engine.sendTo(adaId, { type: 'system', content: 'direct' });
+    engine.broadcastToRoom('hub', { type: 'system', content: 'room-wide' });
+    expect(ada.received.length).toBe(before);
+    expect(countOutput(observer, 'room-wide')).toBe(1);
+
+    // The expiry runs onLeave, which writes to the leaver and to the room.
+    await waitFor('Ada to expire', () => !isOnline(engine, 'Ada'));
+    expect(countOutput(observer, 'left:Ada')).toBe(1);
+    expect(ada.received.length).toBe(before);
+    expect(outputs(ada)).not.toContain('farewell');
+  });
+});
+
+describe('without a grace', () => {
+  it.each<[string, number | undefined]>([
+    ['left out', undefined],
+    ['zero', 0],
+  ])('ends the session at once on a drop when the option is %s', async (_label, grace) => {
+    const { engine, join } = await makeRig(grace === undefined ? {} : { grace });
+    const observer = await join('Bea');
+    const ada = await join('Ada');
+
+    drop(ada);
+
+    // Synchronously: nothing waits on a pulse.
+    expect(isOnline(engine, 'Ada')).toBe(false);
+    expect(countOutput(observer, 'left:Ada')).toBe(1);
+    expect(count(observer, 'room:playerLeft')).toBe(1);
+  });
+});
+
+describe('the reconnectGracePulses option', () => {
+  function buildWith(grace: number): GameEngine {
+    return new GameEngine({
+      name: 'Option Test World',
+      gamePath: joinPath(tmpdir(), 'mudloom-session-grace-never-loaded'),
+      logger: silentLogger,
+      stores: makeSqliteStores({ dbPath: ':memory:', logger: silentLogger }),
+      transports: [],
+      reconnectGracePulses: grace,
+    });
+  }
+
+  it.each<[string, number]>([
+    ['negative', -1],
+    ['fractional', 1.5],
+    ['NaN', Number.NaN],
+    ['positive infinity', Number.POSITIVE_INFINITY],
+    ['negative infinity', Number.NEGATIVE_INFINITY],
+    ['unsafe', Number.MAX_SAFE_INTEGER + 1],
+  ])('refuses a %s value at construction', (_label, grace) => {
+    expect(() => buildWith(grace)).toThrow(/reconnectGracePulses/);
+  });
+
+  it.each([0, 1, Number.MAX_SAFE_INTEGER])('accepts %s', (grace) => {
+    expect(() => buildWith(grace)).not.toThrow();
+  });
+});
+
+describe('expiry order', () => {
+  it('lets one throwing onLeave leave the other expiring player and the pulse alone', async () => {
+    const { engine, join } = await makeRig({ grace: SHORT_GRACE });
+    const observer = await join('Bea');
+    const boom = await join('Boom');
+    const cleo = await join('Cleo');
+
+    // Dropped in the same turn, so both holds end on the same pulse.
+    drop(boom);
+    drop(cleo);
+
+    await waitFor(
+      'both holds to expire',
+      () => !isOnline(engine, 'Boom') && !isOnline(engine, 'Cleo'),
+    );
+    expect(countOutput(observer, 'left:Cleo')).toBe(1);
+
+    const pulse = engine.getPulseCount();
+    await waitForPulse(engine, pulse + 2);
+    expect(engine.getPlayers().map((player) => player.username)).toEqual(['Bea']);
+    expect(engine.getRoom('hub')?.players.map((player) => player.username)).toEqual(['Bea']);
+  });
+});
+
+interface FakeConnection extends IPlayerConnection {
+  closes: number;
+  mute: boolean;
+  readonly sent: ServerMessage[];
+}
+
+// MemoryTransport cannot throw from send(), and a failed welcome is exactly a
+// send() that does. This transport hands the host connections that throw on
+// every message but a rejection, and reports a close back the one time the
+// contract promises.
+class ThrowingTransport implements ITransport {
+  private host: ITransportHost | undefined = undefined;
+  private nextId = 1;
+
+  async start(host: ITransportHost): Promise<void> {
+    this.host = host;
+  }
+
+  async stop(): Promise<void> {
+    this.host = undefined;
+  }
+
+  connect(): FakeConnection {
+    const host = this.host;
+    if (host === undefined) {
+      throw new Error('connect() before start().');
+    }
+    const sent: ServerMessage[] = [];
+    const id = `fake-${this.nextId}`;
+    this.nextId += 1;
+    const connection: FakeConnection = {
+      id,
+      closes: 0,
+      mute: false,
+      sent,
+      send(message) {
+        if (!connection.mute) {
+          throw new Error('the wire is broken');
+        }
+        sent.push(message);
+      },
+      close() {
+        if (connection.closes > 0) {
+          return;
+        }
+        connection.closes += 1;
+        host.disconnected(connection);
+      },
+    };
+    return connection;
+  }
+
+  deliver(connection: FakeConnection, message: Parameters<ITransportHost['received']>[1]): void {
+    this.host?.received(connection, message);
+  }
+}
+
+function rejectionOf2(connection: FakeConnection): string | undefined {
+  const rejected = connection.sent.find((message) => message.type === 'game:rejected');
+  return rejected !== undefined && rejected.type === 'game:rejected'
+    ? rejected.data.reason
+    : undefined;
+}

@@ -18,6 +18,7 @@ export function createStubEngine(overrides: Partial<IEngineAPI> = {}): IEngineAP
     broadcastToRoom: () => {},
     getPlayer: () => undefined,
     getPlayerRoomId: () => undefined,
+    getPlayers: () => [],
     getRoom: () => undefined,
     broadcastChat: () => {},
     movePlayer: () => ({ status: 'no-player' }),

@@ -44,6 +44,14 @@ function envPort(name: string, fallback: number): number {
 // not its to take — so the decision is made once, in the file that runs.
 const logger = consoleLogger;
 
+// How many pulses a session is held after its connection drops. At the
+// engine's default rate of four a second, 120 is thirty seconds: long enough to
+// survive a page reload or a network change, and short enough that a character
+// nobody came back for does not linger. Because it is counted in pulses, it
+// scales if the rate changes. Not the GRACE_MS further down, which is how long
+// the process gets to shut down and has nothing to do with a player's session.
+const RECONNECT_GRACE_PULSES = 120;
+
 // The one file in the repository that names both the engine and a protocol, and
 // now the engine and a database as well. That is the arrangement rather than an
 // accident: the engine is handed the transports it runs on and the stores it
@@ -53,6 +61,7 @@ const engine = new GameEngine({
   name: envText('MUD_NAME', 'Mudloom'),
   gamePath: join(root, 'game'),
   logger,
+  reconnectGracePulses: RECONNECT_GRACE_PULSES,
   // Built here and handed over already open and already migrated, which is what
   // lets loadWorld() read it below. The path gets the same treatment as the port
   // — an environment variable with the repository's own default behind it — so a

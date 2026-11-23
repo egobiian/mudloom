@@ -146,11 +146,12 @@ export interface ITransportHost {
   //
   // (1) The close always arrives. Every connection that dies ends here exactly
   // once, whatever ended it: the client dropped, the transport stopped, or the
-  // engine called close(). The whole teardown of a session hangs off this one
-  // call — it is where a player is unindexed, where their room is told, and
-  // where their name is released — so a transport that closed a connection
-  // quietly would leave a player indexed forever, holding a name nobody can use
-  // again.
+  // engine called close(). This is the session's only notice of the death, and
+  // what happens to the player starts here: either the teardown runs now — the
+  // player unindexed, their room told, their name released — or the session is
+  // held for a reconnection and that teardown runs when the hold ends. A
+  // transport that closed a connection quietly would get neither, and leave a
+  // player indexed forever, holding a name nobody can use again.
   //
   // (2) A connection the host never heard of is ordinary here, not an error.
   // Two cases produce one: a connection that opened, said nothing and died, and
