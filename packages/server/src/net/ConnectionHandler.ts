@@ -112,12 +112,12 @@ export class ConnectionHandler {
   private readonly currentPulse: () => number;
   // Three views of the players in the world, each answering a question the
   // others cannot. The connection is the teardown key, player.id is what the
-  // engine sends to, and the folded name is what answers `name-taken` and what a
-  // resumeId is matched against. A session with a live connection is in all
-  // three; a held one has lost its connection and is in the last two, which is
-  // what keeps it in the world while nothing on the wire can speak for it. All
-  // three are emptied together: a name index that does not clear leaves the
-  // world uninhabitable by accumulated ghosts.
+  // engine sends to, and the folded name is what answers `name-taken` and what
+  // finds the session a returning player takes over. A session with a live
+  // connection is in all three; a held one has lost its connection and is in the
+  // last two, which is what keeps it in the world while nothing on the wire can
+  // speak for it. All three are emptied together: a name index that does not
+  // clear leaves the world uninhabitable by accumulated ghosts.
   //
   // Keyed by the connection object and never by its id, which is the whole of
   // why a transport is free to number its connections however reads best in its
@@ -535,18 +535,22 @@ export class ConnectionHandler {
     const folded = username.toLowerCase();
     const holder = this.byFoldedName.get(folded);
     if (holder !== undefined) {
-      // A resumeId is only ever an answer about the player already holding this
-      // name, so it grants nothing a plain join would not.
-      if (resumeId === holder.id) {
+      // Two ways back into a session. A matching resumeId reclaims one whose old
+      // connection may not have died yet. A hold needs no id at all, because a
+      // page reload loses it and telnet never sends one. That grants nothing
+      // new: identity is the username alone, and typing a name already claims
+      // that player whenever they are offline, which is what a held player is
+      // about to be.
+      if (resumeId === holder.id || this.held.has(holder.id)) {
         this.takeOver(holder, connection);
         return;
       }
 
       // name-taken, and what it now means is that this player is already
-      // playing, or is held waiting for a reconnection that did not present
-      // their id — not that somebody else is using the name. One session per
-      // player: the second one would be the same character in two places, each
-      // walking out from under the other.
+      // playing on a live connection and this join did not present their id —
+      // not that somebody else is using the name. One session per player: the
+      // second one would be the same character in two places, each walking out
+      // from under the other.
       this.reject(connection, { reason: 'name-taken' });
       return;
     }

@@ -474,19 +474,158 @@ describe('resuming a held session', () => {
     expect(countOutput(observer, 'left:Ada')).toBe(1);
     expect(count(observer, 'room:playerLeft')).toBe(1);
   });
+});
 
-  it('still answers name-taken to a join without the resumeId', async () => {
+function welcomeMessageOf(client: IMemoryClient): string {
+  const welcome = client.received.find((message) => message.type === 'game:welcome');
+  if (welcome === undefined || welcome.type !== 'game:welcome') {
+    throw new Error('Expected a game:welcome.');
+  }
+  return welcome.data.message ?? '';
+}
+
+describe('reclaiming a held session by name', () => {
+  it('hands a held player back to a join with the name alone, keeping everything they carry', async () => {
     const { engine, join } = await makeRig({ grace: LONG_GRACE });
+    const ada = await join('Ada');
+    const adaId = playerIdOf(ada);
+    ada.send({ type: 'player:command', input: 'arm' });
+    const stat: IStat = { id: 'hp', label: 'Health', value: 7, max: 10 };
+
+    drop(ada);
+    await waitForPulse(engine, engine.getPulseCount() + 1);
+    const reclaimed = await join('Ada');
+
+    expect(rejectionOf(reclaimed)).toBeUndefined();
+    expect(playerIdOf(reclaimed)).toBe(adaId);
+    expect(welcomeMessageOf(reclaimed)).toContain('Welcome back');
+
+    const inventory = reclaimed.received.find((message) => message.type === 'inventory:update');
+    expect(
+      inventory?.type === 'inventory:update' ? inventory.data.map((item) => item.protoId) : [],
+    ).toEqual(['sword']);
+    const stats = reclaimed.received.find((message) => message.type === 'player:stats');
+    expect(stats?.type === 'player:stats' ? stats.data : []).toEqual([stat]);
+
+    reclaimed.send({ type: 'player:command', input: 'mood' });
+    reclaimed.send({ type: 'player:command', input: 'leaves' });
+    expect(outputs(reclaimed)).toContain('mood:cheerful');
+    expect(outputs(reclaimed)).toContain('leaves:undefined');
+    expect(engine.getInventory(adaId)?.map((item) => item.protoId)).toEqual(['sword']);
+  });
+
+  it('runs no leave and no join hook and tells the room nothing', async () => {
+    const { engine, join } = await makeRig({ grace: LONG_GRACE });
+    const observer = await join('Bea');
     const ada = await join('Ada');
 
     drop(ada);
     await waitForPulse(engine, engine.getPulseCount() + 1);
+    const before = observer.received.length;
+    const reclaimed = await join('Ada');
+    // A later pulse that could have carried a late notice, before looking.
+    await waitForPulse(engine, engine.getPulseCount() + 2);
 
-    const bare = await join('ada');
-    expect(rejectionOf(bare)).toBe('name-taken');
-    const wrong = await join('Ada', 'not-her-id');
-    expect(rejectionOf(wrong)).toBe('name-taken');
+    expect(observer.received.slice(before)).toEqual([]);
+    expect(count(observer, 'room:playerLeft')).toBe(0);
+    expect(count(observer, 'room:playerJoined')).toBe(1);
+    expect(countOutput(observer, 'left:Ada')).toBe(0);
+    expect(countOutput(observer, 'joined-hook:Ada')).toBe(1);
+
+    reclaimed.send({ type: 'player:command', input: 'leaves' });
+    expect(outputs(reclaimed)).toContain('leaves:undefined');
+  });
+
+  it('matches the name case-insensitively', async () => {
+    const { engine, join } = await makeRig({ grace: LONG_GRACE });
+    const ada = await join('Ada');
+    const adaId = playerIdOf(ada);
+
+    drop(ada);
+    await waitForPulse(engine, engine.getPulseCount() + 1);
+    const reclaimed = await join('aDA');
+
+    expect(rejectionOf(reclaimed)).toBeUndefined();
+    expect(playerIdOf(reclaimed)).toBe(adaId);
+    expect(welcomeMessageOf(reclaimed)).toContain('Welcome back');
+  });
+
+  it('reclaims a held player even when the resumeId sent is wrong', async () => {
+    const { engine, join } = await makeRig({ grace: LONG_GRACE });
+    const ada = await join('Ada');
+    const adaId = playerIdOf(ada);
+
+    drop(ada);
+    await waitForPulse(engine, engine.getPulseCount() + 1);
+    const reclaimed = await join('Ada', 'not-her-id');
+
+    expect(rejectionOf(reclaimed)).toBeUndefined();
+    expect(playerIdOf(reclaimed)).toBe(adaId);
+    expect(welcomeMessageOf(reclaimed)).toContain('Welcome back');
+  });
+
+  it('is not undone later by the hold it replaced', async () => {
+    const { engine, join } = await makeRig({ grace: LONG_GRACE });
+    const observer = await join('Bea');
+    const ada = await join('Ada');
+
+    drop(ada);
+    const expiry = engine.getPulseCount() + LONG_GRACE;
+    const reclaimed = await join('Ada');
+    await waitForPulse(engine, expiry + 2);
+
     expect(isOnline(engine, 'Ada')).toBe(true);
+    expect(countOutput(observer, 'left:Ada')).toBe(0);
+    expect(count(observer, 'room:playerLeft')).toBe(0);
+    // Still seated behind the new connection, not just still listed.
+    reclaimed.send({ type: 'player:command', input: 'mood' });
+    expect(outputs(reclaimed).some((line) => line.startsWith('mood:'))).toBe(true);
+  });
+
+  it.each<[string, string | undefined]>([
+    ['without a resumeId', undefined],
+    ['with a wrong resumeId', 'not-her-id'],
+  ])('still answers name-taken for a connected holder %s, and leaves them undisturbed', async (_label, resumeId) => {
+    const { engine, join } = await makeRig({ grace: LONG_GRACE });
+    const observer = await join('Bea');
+    const ada = await join('Ada');
+    const adaId = playerIdOf(ada);
+    const adaBefore = ada.received.length;
+    const observerBefore = observer.received.length;
+
+    const intruder = await join('ADA', resumeId);
+    await waitForPulse(engine, engine.getPulseCount() + 2);
+
+    expect(rejectionOf(intruder)).toBe('name-taken');
+    expect(count(intruder, 'game:welcome')).toBe(0);
+    expect(ada.received.length).toBe(adaBefore);
+    expect(observer.received.length).toBe(observerBefore);
+    expect(engine.getPlayers().filter((player) => player.username === 'Ada')).toHaveLength(1);
+
+    // The original connection still reaches her: nothing was taken over.
+    ada.send({ type: 'player:command', input: 'mood' });
+    expect(outputs(ada)).toContain('mood:undefined');
+    expect(engine.getPlayer(adaId)?.username).toBe('Ada');
+  });
+
+  it('treats the name as an ordinary join once the hold has expired', async () => {
+    const { engine, join } = await makeRig({ grace: SHORT_GRACE });
+    const observer = await join('Bea');
+    const ada = await join('Ada');
+    const adaId = playerIdOf(ada);
+
+    drop(ada);
+    await waitFor('Ada to expire', () => !isOnline(engine, 'Ada'));
+    expect(countOutput(observer, 'joined-hook:Ada')).toBe(1);
+
+    const again = await join('Ada');
+
+    expect(rejectionOf(again)).toBeUndefined();
+    expect(playerIdOf(again)).toBe(adaId);
+    expect(welcomeMessageOf(again)).not.toContain('Welcome back');
+    expect(countOutput(observer, 'joined-hook:Ada')).toBe(2);
+    again.send({ type: 'player:command', input: 'leaves' });
+    expect(outputs(again)).toContain('leaves:1');
   });
 });
 
