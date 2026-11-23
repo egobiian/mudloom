@@ -102,7 +102,7 @@ function makeDeferred(): Deferred {
 
 // A delegating IStores whose players.findByUsername awaits `gate` before it
 // asks the real store anything. Every other method — listAll, create,
-// setRoom, touch, and the whole of items — passes straight through
+// setRoom, touch, the two value methods, and the whole of items — passes straight through
 // unchanged: the defect lives behind this one await, and this is an
 // ordinary caller's move against IPlayerStore, not a second implementation
 // of it.
@@ -116,6 +116,8 @@ function withGatedFindByUsername(stores: IStores, gate: Deferred): IStores {
     create: (player) => stores.players.create(player),
     setRoom: (playerId, roomId) => stores.players.setRoom(playerId, roomId),
     touch: (playerId) => stores.players.touch(playerId),
+    listValues: () => stores.players.listValues(),
+    setValue: (playerId, key, value) => stores.players.setValue(playerId, key, value),
   };
 
   return {

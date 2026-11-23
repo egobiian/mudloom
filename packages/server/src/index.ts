@@ -32,6 +32,7 @@ export type {
   IPlayerStore,
   IStoredItem,
   IStoredPlayer,
+  IStoredPlayerValue,
   IStores,
   ItemHolder,
 } from './persistence/stores.js';
