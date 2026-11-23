@@ -3,10 +3,12 @@ import type { ICommandDef } from '@mudloom/shared';
 // Leaving: a goodbye, an ended session, and it tears nothing down.
 //
 // Removing the player from the room, the room:playerLeft broadcast and the
-// emptying of the three connection indexes all stay in the teardown the
-// transport reports a close to, which owns them because a dying connection is
-// the one ending that cannot be designed away (§8.1). Unwound here as well,
-// closing the connection would then run that teardown over a player already
+// emptying of the three connection indexes all stay in the session's one
+// teardown, which owns them because a dying connection is the one ending that
+// cannot be designed away (§8.1). With a live connection the engine closes it
+// and the transport's report of that close runs the teardown; a player held
+// after losing theirs has no close to report, so the engine runs it directly.
+// Unwound here as well, that teardown would then run over a player already
 // retired: onLeave twice, room:playerLeft twice, and an index cleared that was
 // already empty.
 //
