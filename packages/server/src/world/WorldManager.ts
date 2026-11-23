@@ -2,7 +2,14 @@ import { lstat } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-import type { IEngineAPI, IItemDef, INPCDef, IRoomDef, IWorldDef } from '@mudloom/shared';
+import type {
+  IEnemyDef,
+  IEngineAPI,
+  IItemDef,
+  INPCDef,
+  IRoomDef,
+  IWorldDef,
+} from '@mudloom/shared';
 
 import { Enemy } from '../entities/Enemy.js';
 import { runHook } from '../entities/entity-hooks.js';
@@ -172,20 +179,23 @@ export class WorldManager {
   // of trusting the door it arrived through, so the constructor named here is
   // what decides whether a client draws a shopkeeper or a threat.
   //
-  // Enemy takes an IEnemyDef and the check below reads an INPCDef, which is the
-  // same statement twice: IEnemyDef adds health and damage, both optional, so
-  // every definition that passes as one passes as the other. Neither number is
-  // checked, for the reason a description is not — nothing reads them until
-  // combat lands, and the day it does they are checked here.
+  // The shared path checks what every character has, and IEnemyDef adds health
+  // and damage on top, so those two are checked here, in the one step only an
+  // enemy goes through. It runs before the constructor and before placement, so
+  // a refused definition is neither built nor standing in a room, and an NPC
+  // never reaches it: a stray health on one stays a field nothing reads.
   async loadEnemies(dirPath: string): Promise<void> {
-    this.enemyCount += await this.loadCharacters(dirPath, ENEMY_KIND, (def) => new Enemy(def));
+    this.enemyCount += await this.loadCharacters(dirPath, ENEMY_KIND, (def, file) => {
+      assertEnemyNumbers(def, file);
+      return new Enemy(def);
+    });
   }
 
   // One body for both kinds, unlike Room's two hook methods written out side by
   // side: those differ in when the caller runs them, which is a fact only the
-  // caller knows, while these differ in one constructor call and one word in a
-  // message. A second copy would be somewhere for the two policies to drift
-  // apart, and the policy is the whole of what this method is.
+  // caller knows, while these differ in the build step each passes in and one
+  // word in a message. A second copy would be somewhere for the two policies to
+  // drift apart, and the policy is the whole of what this method is.
   //
   // Answers with how many it placed rather than counting for the callers, so
   // each adds to the counter that is its own and neither has to classify what
@@ -193,7 +203,7 @@ export class WorldManager {
   private async loadCharacters(
     dirPath: string,
     kind: ICharacterKind,
-    build: (def: INPCDef) => NPC,
+    build: (def: INPCDef, file: string) => NPC,
   ): Promise<number> {
     const listing = await listContentFiles(dirPath);
 
@@ -212,7 +222,7 @@ export class WorldManager {
     // answered.
     for (const file of listing.files) {
       const def = await importCharacterDef(file, kind);
-      const character = build(def);
+      const character = build(def, file);
 
       const room = this.rooms.get(character.roomId);
 
@@ -683,6 +693,48 @@ function assertCharacterDef(
         'when a player interacts with them; leave it out for one that only talks.',
     );
   }
+}
+
+// Apart from assertCharacterDef because that one runs for NPCs too, and a field
+// an NPC never declared is not a mistake in its file. Each number is held as
+// unknown, because type stripping means IEnemyDef has promised nothing yet.
+//
+// Zero is refused for health and accepted for damage: a creature with no health
+// is a contradiction, while one that deals no damage is a thing a world can
+// want. NaN and Infinity are typeof 'number', so the type alone would pass them.
+function assertEnemyNumbers(def: INPCDef, file: string): asserts def is IEnemyDef {
+  const health: unknown = 'health' in def ? def.health : undefined;
+
+  if (
+    health !== undefined &&
+    (typeof health !== 'number' || !Number.isFinite(health) || health <= 0)
+  ) {
+    throw new Error(
+      `${file}: enemy '${def.id}' has health set to ${describeEnemyNumber(health)}, not a ` +
+        'positive finite number. health is a number above 0, such as 20; leave it out for ' +
+        'an enemy without one.',
+    );
+  }
+
+  const damage: unknown = 'damage' in def ? def.damage : undefined;
+
+  if (
+    damage !== undefined &&
+    (typeof damage !== 'number' || !Number.isFinite(damage) || damage < 0)
+  ) {
+    throw new Error(
+      `${file}: enemy '${def.id}' has damage set to ${describeEnemyNumber(damage)}, not a ` +
+        'non-negative finite number. damage is 0 or a number above it, such as 4; leave ' +
+        'it out for an enemy without one.',
+    );
+  }
+}
+
+// describe() with the one answer that would read as nonsense here: "health set
+// to a number, not a positive finite number". The value itself stays out for
+// describe()'s reason.
+function describeEnemyNumber(value: unknown): string {
+  return typeof value === 'number' ? 'an out-of-range number' : describe(value);
 }
 
 // The item equivalent of importRoomDef, separate for the reason
