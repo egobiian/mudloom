@@ -6,6 +6,7 @@ import type {
   IItemPublic,
   IPlayerPublic,
   IRoomState,
+  IStat,
   JoinRejection,
   PlayerNotification,
   WelcomePayload,
@@ -36,6 +37,10 @@ export default function App() {
   // persisting for a reconnection — the server sends it again behind every
   // game:welcome.
   const [inventory, setInventory] = useState<IItemPublic[]>([]);
+  // The same rule once more, for the player's stats: player:stats carries the
+  // whole list, set outright, and arrives behind every game:welcome even when
+  // it is empty.
+  const [stats, setStats] = useState<IStat[]>([]);
   const [entries, setEntries] = useState<readonly LogEntry[]>([]);
   const [visited, setVisited] = useState<ReadonlyMap<string, VisitedRoom>>(new Map());
   const [rejection, setRejection] = useState<string | undefined>(undefined);
@@ -155,6 +160,7 @@ export default function App() {
       setPlayerId(undefined);
       setRoom(undefined);
       setInventory([]);
+      setStats([]);
       setEntries([]);
       setVisited(new Map());
       setRejection(undefined);
@@ -210,6 +216,13 @@ export default function App() {
       setInventory(items);
     };
 
+    // Replaces the list held, never merged into it: a stat the world no longer
+    // publishes has to disappear from the panel, and only a replacement can
+    // say so.
+    const handleStats = (next: IStat[]): void => {
+      setStats(next);
+    };
+
     // The other half of §6.3: everybody who did not move patches their own
     // occupant list from a notification. The same notification also becomes a
     // log line, built in ChatLog rather than here — turning it into a sentence
@@ -243,6 +256,7 @@ export default function App() {
     socket.on('room:chat', handleChat);
     socket.on('room:update', handleRoomUpdate);
     socket.on('inventory:update', handleInventory);
+    socket.on('player:stats', handleStats);
     socket.on('room:playerJoined', handleJoined);
     socket.on('room:playerLeft', handleLeft);
 
@@ -256,6 +270,7 @@ export default function App() {
       socket.off('room:chat', handleChat);
       socket.off('room:update', handleRoomUpdate);
       socket.off('inventory:update', handleInventory);
+      socket.off('player:stats', handleStats);
       socket.off('room:playerJoined', handleJoined);
       socket.off('room:playerLeft', handleLeft);
     };
@@ -278,7 +293,7 @@ export default function App() {
       header={<Header onCommand={sendCommand} />}
       left={
         <>
-          <CharacterPanel player={me} />
+          <CharacterPanel player={me} stats={stats} />
           <RoomPanel room={room} onCommand={sendCommand} />
           <Minimap
             visited={visited}
