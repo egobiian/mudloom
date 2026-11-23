@@ -1,6 +1,7 @@
 import type { ICommandDef } from './commands.js';
 import type { IEnemyPublic, IItemPublic, INPCPublic, IPlayerPublic, IRoomState } from './entities.js';
 import type { ChatMessage, GameOutput } from './events.js';
+import type { JsonValue, SetValueResult } from './values.js';
 
 // What became of an attempted move. Three failures, not one boolean or a
 // nullable room, because each needs a different answer: no-exit carries the
@@ -137,6 +138,23 @@ export interface IEngineAPI {
   // the player is carrying rather than what the room holds, then moving
   // the instance back.
   dropItem(playerId: string, target: string): DropResult;
+
+  // Values are opaque to the engine: the world keys and shapes them, and no
+  // key carries any meaning here. Undefined for a player who is not
+  // connected, the same as every other reader on this interface, and for a
+  // key that was never set. What comes back is frozen, so a world changes a
+  // value by setting it again, never by mutating what it read.
+  getPlayerValue(playerId: string, key: string): JsonValue | undefined;
+
+  // no-target for a player who is not connected, invalid-key for a blank
+  // key, invalid-value for something that is not JSON or whose expanded
+  // JSON exceeds 64 KiB. The check runs at runtime because world files run
+  // type-stripped, so the compiler never saw what was passed. A set changes
+  // memory at once. Storage follows by autosave: on a configurable
+  // interval, when the player leaves, and when the engine stops. So a world
+  // may set a value on every pulse without writing on every pulse, and a
+  // crash can lose the changes of the last interval.
+  setPlayerValue(playerId: string, key: string, value: JsonValue): SetValueResult;
 
   // readonly so a command handed this API cannot register or remove
   // commands through it. The engine's own help reads the registry directly;

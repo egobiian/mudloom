@@ -341,9 +341,9 @@ describe("the pulse loop's lifecycle", () => {
     await engine.loadWorld();
     await engine.start();
     await waitForPulseCount(engine, 2, "the engine's second pulse");
-    // The running engine really does hold one live timer — otherwise the
-    // count below would be meaningless.
-    expect(countActiveTimeouts()).toBe(before + 1);
+    // The running engine really does hold its two live timers, the pulse and
+    // the value autosave — otherwise the count below would be meaningless.
+    expect(countActiveTimeouts()).toBe(before + 2);
 
     await engine.stop();
     const stoppedAt = engine.getPulseCount();
@@ -793,7 +793,8 @@ describe('an engine that has been stopped', () => {
       for (let cycle = 0; cycle < 2; cycle += 1) {
         await engine.start();
         await waitForPulseCount(engine, 1, `cycle ${cycle}'s first pulse`);
-        expect(countActiveTimeouts()).toBe(baseline + 1);
+        // The pulse and the value autosave.
+        expect(countActiveTimeouts()).toBe(baseline + 2);
 
         await engine.stop();
         expect(countActiveTimeouts()).toBe(baseline);

@@ -27,9 +27,10 @@ export interface ConnectionHandlerOptions {
   // The record behind a name, which is the session's own business: this class
   // is what decides whether somebody may come in, and with persistence that
   // question is answered by a row rather than by an index in memory. The store
-  // and not the engine that holds it — three of the five methods are called
-  // from here, and the other two belong to the moments the engine owns, a move
-  // and a load.
+  // and not the engine that holds it — four of the seven methods are called
+  // from here: findByUsername, create, touch, and setRoom for a stored room the
+  // world has lost. The other three belong to the moments the engine owns, a
+  // load and a value being written, as a move is when it calls setRoom too.
   players: IPlayerStore;
   // Where a write goes when there is no promise for the caller to await. The
   // teardown below is one of those: a transport calls disconnected() and reads
@@ -69,6 +70,11 @@ export interface ConnectionHandlerOptions {
   // able to reach it on its own would be a handler holding the engine.
   attachInventory: (player: Player) => void;
   detachInventory: (player: Player) => void;
+  // Hands this player's unsaved values to the write queue. A departure is a real
+  // event, so what they changed since the last autosave is written now rather
+  // than left waiting on a timer. A callback for the reason the two above are:
+  // the values are a field on the engine.
+  flushPlayerValues: (playerId: string) => void;
 }
 
 // The session lifecycle: who is connected, who they are, and where they stand.
@@ -86,6 +92,7 @@ export class ConnectionHandler {
   private readonly runLeaveHook: (room: Room, playerId: string) => void;
   private readonly attachInventory: (player: Player) => void;
   private readonly detachInventory: (player: Player) => void;
+  private readonly flushPlayerValues: (playerId: string) => void;
   // Three views of the same players, each answering a question the others
   // cannot. The connection is the teardown key, player.id is what the engine
   // sends to, and the folded name is what answers `name-taken` and what a
@@ -134,6 +141,7 @@ export class ConnectionHandler {
     this.runLeaveHook = options.runLeaveHook;
     this.attachInventory = options.attachInventory;
     this.detachInventory = options.detachInventory;
+    this.flushPlayerValues = options.flushPlayerValues;
   }
 
   // One of the two doors a transport knocks on, and everything a client can say
@@ -728,6 +736,13 @@ export class ConnectionHandler {
     // it holds mirror rows that still name this player, so they go back to the
     // engine's keeping rather than out with the session.
     this.detachInventory(player);
+
+    // Outside the room block above, so a player standing in a room the world no
+    // longer declares still has their values saved, and after the leave hook
+    // inside it, so whatever an onLeave set goes out with the rest. Only this
+    // path reaches here: a takeover removed the old connection from the index
+    // first, because a player who reconnected has not left.
+    this.flushPlayerValues(player.id);
 
     // The last thing the record hears about this session, and the reason it is
     // a write rather than nothing: the name is no longer held in memory, so

@@ -25,6 +25,8 @@ export function createStubEngine(overrides: Partial<IEngineAPI> = {}): IEngineAP
     getInventory: () => undefined,
     takeItem: () => ({ status: 'no-player' }),
     dropItem: () => ({ status: 'no-player' }),
+    getPlayerValue: () => undefined,
+    setPlayerValue: () => ({ status: 'no-target' }),
     getCommands: () => [],
     ...overrides,
   };

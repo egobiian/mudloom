@@ -11,8 +11,10 @@ import type {
   InteractResult,
   IPlayerPublic,
   IRoomState,
+  JsonValue,
   MoveOptions,
   MoveResult,
+  SetValueResult,
   TakeResult,
 } from '@mudloom/shared';
 import { matchByName } from '@mudloom/shared';
@@ -30,6 +32,7 @@ import type { ILogger } from '../logging/logger.js';
 import { consoleLogger } from '../logging/logger.js';
 import { ConnectionHandler } from '../net/ConnectionHandler.js';
 import type { ITransport, ITransportHost } from '../net/transport.js';
+import { toFrozenJson } from '../persistence/json-value.js';
 import type { IStores } from '../persistence/stores.js';
 import { WriteQueue } from '../persistence/WriteQueue.js';
 import { findCharacterIn } from '../world/characters.js';
@@ -60,6 +63,13 @@ const DEFAULT_PULSE_MS = 250;
 // here for what Node does with a larger one — warn on stderr and fall back to
 // 1ms, turning the slowest world ever configured into the fastest.
 const MAX_PULSE_MS = 2_147_483_647;
+
+// How often changed player values are saved, in milliseconds. A value can change
+// on every pulse, so saving on change would put the disk on the pulse; saving on
+// this interval costs one write per changed key however often it changed. Five
+// seconds is what a crash can lose at worst, since a departure and an orderly
+// stop both save at once and never wait for it.
+const DEFAULT_VALUE_FLUSH_MS = 5_000;
 
 // The engine's own options, which is why they live here and not in
 // @mudloom/shared: the world's name, a path on the server's disk, the rate the
@@ -95,6 +105,10 @@ export interface GameEngineConfig {
   // same rate, and nothing the world declares can be read before an engine
   // exists to read it.
   pulseMs?: number;
+  // The creator's for the same reason: how much progress a crash may cost is a
+  // trade against disk traffic, and only the person running the game can weigh
+  // it.
+  valueFlushMs?: number;
 }
 
 // A move a hook asked for, waiting for the pulse that will carry it out. The
@@ -119,6 +133,7 @@ export class GameEngine implements IEngineAPI {
   private readonly gamePath: string;
   private readonly logger: ILogger;
   private readonly pulseMs: number;
+  private readonly valueFlushMs: number;
   // The caller's objects, held for the life of the engine rather than for the
   // length of a run: they were chosen and built before this engine existed, and
   // a run is only what start() and stop() do to them. Possibly none, which is an
@@ -158,6 +173,8 @@ export class GameEngine implements IEngineAPI {
   // ReturnType rather than a named handle type, so the field can only ever hold
   // what this module's own setInterval returned.
   private pulseTimer: ReturnType<typeof setInterval> | undefined = undefined;
+  // The autosave, held and cleared exactly as the pulse above is.
+  private valueFlushTimer: ReturnType<typeof setInterval> | undefined = undefined;
   // Which pulse the current run is on, monotonic from zero and never reset by
   // anything but a start(). It counts the run and not the object's life: stop()
   // disconnects every player and empties every room, and between it and the next
@@ -201,6 +218,23 @@ export class GameEngine implements IEngineAPI {
   // exactly one in-memory holder. Not a WeakMap like the move counts above,
   // because the whole point is surviving the object that would key one.
   private readonly offlineInventories = new Map<string, Item[]>();
+  // Every player's values, keyed by the stored player id and then by the world's
+  // own key. Unlike an inventory nothing has to change hands at the edges of a
+  // session: no Player object ever holds these, so one map serves somebody
+  // online and somebody offline alike, and a join or a leave moves nothing. Each
+  // value is frozen, which is what lets a reader be handed it without a copy.
+  private readonly playerValues = new Map<string, Map<string, JsonValue>>();
+  // The (player, key) pairs changed in memory since they were last handed to the
+  // queue. A set only marks one of these, which is what keeps a world changing a
+  // value on every pulse off the disk until the next flush. Nested rather than
+  // one set of joined strings, because a key is the world's to choose and no
+  // separator is safe from it.
+  private readonly dirtyValues = new Map<string, Set<string>>();
+  // The pairs with a write already in the queue, nested for the same reason.
+  // That write reads the latest value when its turn comes, so a flush finding
+  // the pair here has nothing to add, and a store slower than the flush interval
+  // holds at most one waiting write per key instead of a growing backlog.
+  private readonly pendingValueWrites = new Map<string, Set<string>>();
 
   constructor(config: GameEngineConfig) {
     this.name = config.name;
@@ -209,6 +243,7 @@ export class GameEngine implements IEngineAPI {
     this.stores = config.stores;
     this.logger = config.logger ?? consoleLogger;
     this.pulseMs = resolvePulseMs(config.pulseMs, this.name);
+    this.valueFlushMs = resolveValueFlushMs(config.valueFlushMs, this.name);
     this.parser = new CommandParser(this.commands, this.logger);
 
     // Here and not in loadWorld(), so the engine's three are in before anything
@@ -313,6 +348,8 @@ export class GameEngine implements IEngineAPI {
     await this.reconcilePlayers(startRoom.id);
 
     await this.loadItemInstances();
+
+    await this.loadPlayerValues();
 
     // Set only once nothing above threw: a world that failed to load is not one
     // a player can be let into, and this is what /healthz answers with.
@@ -514,6 +551,45 @@ export class GameEngine implements IEngineAPI {
     }
   }
 
+  // The one read of the stored values a run makes; from here on memory is the
+  // record, written through on change and never read back.
+  //
+  // Checked rather than trusted, because the row may have been written by an
+  // older version of this code or by hand, and a value handed to a world has to
+  // be one the contract allows. One bad value costs that value and not the boot:
+  // everybody else's state is fine, and a server that refuses to start over one
+  // key is a worse outcome than a world seeing that key as never set.
+  private async loadPlayerValues(): Promise<void> {
+    const stored = await this.stores.players.listValues();
+
+    // Both together: a pair still marked dirty would describe a change to the
+    // memory being replaced here.
+    this.playerValues.clear();
+    this.dirtyValues.clear();
+    for (const row of stored) {
+      const value = toFrozenJson(row.value);
+      if (value === undefined) {
+        this.logger.error('Skipped a stored player value the engine refuses to hold', {
+          world: this.name,
+          player: row.playerId,
+          key: row.key,
+        });
+        continue;
+      }
+
+      this.holdPlayerValue(row.playerId, row.key, value);
+    }
+  }
+
+  private holdPlayerValue(playerId: string, key: string, value: JsonValue): void {
+    const values = this.playerValues.get(playerId);
+    if (values === undefined) {
+      this.playerValues.set(playerId, new Map([[key, value]]));
+    } else {
+      values.set(key, value);
+    }
+  }
+
   // Resolves once every transport is accepting connections, which each one's
   // own start() guarantees: whoever holds the resolved promise may connect on
   // any of them. An engine handed none resolves having opened nothing, and beats
@@ -543,9 +619,11 @@ export class GameEngine implements IEngineAPI {
       worldName: this.name,
       // The store itself and not a call taken off it, unlike everything below:
       // deciding who may come in is the session's whole subject, and with
-      // persistence that decision reads a row. Three of the five methods are
-      // called from there; the other two belong to a move and to a load, which
-      // are this engine's own moments.
+      // persistence that decision reads a row. Four of the seven methods are
+      // called from there: findByUsername, create, touch, and setRoom for a
+      // stored room the world has lost. The other three belong to a load and to
+      // a value being written, which are this engine's own moments, as a move
+      // is when it calls setRoom too.
       players: this.stores.players,
       // The local and not the field, which would be `WriteQueue | undefined`
       // for the length of a run in which it is never undefined. Per run, like
@@ -597,6 +675,9 @@ export class GameEngine implements IEngineAPI {
         }
 
         this.offlineInventories.set(player.id, [...items]);
+      },
+      flushPlayerValues: (playerId) => {
+        this.flushPlayerValues(playerId);
       },
     });
 
@@ -665,6 +746,14 @@ export class GameEngine implements IEngineAPI {
         room.runPulseHook(this.pulseCount, this, this.logger);
       }
     }, this.pulseMs);
+
+    // Beside the pulse and on its own period, because saving is not a beat of
+    // the world. Synchronous like the pulse: it only hands writes to the queue,
+    // and with nothing changed it hands over nothing, so an idle world still
+    // never touches the disk.
+    this.valueFlushTimer = setInterval(() => {
+      this.flushDirtyValues();
+    }, this.valueFlushMs);
 
     // What every transport is handed at the moment it starts, and the answer to
     // the question the seam opens: a transport knows nothing of sessions, logs
@@ -743,6 +832,8 @@ export class GameEngine implements IEngineAPI {
     // are shut here before anything is taken apart.
     clearInterval(this.pulseTimer);
     this.pulseTimer = undefined;
+    clearInterval(this.valueFlushTimer);
+    this.valueFlushTimer = undefined;
 
     // The transports next: each closes every connection it holds, so nothing
     // new reaches the handler after the indexes below have been emptied.
@@ -787,6 +878,11 @@ export class GameEngine implements IEngineAPI {
     // next start() would open by moving the last run's ghosts.
     this.scheduledMoves.length = 0;
 
+    // Every value still unsaved, on the last turn the queue will accept it. Here
+    // and not beside the timer at the top, because closing the transports ran
+    // every onLeave above, and any of them may have set a value.
+    this.flushDirtyValues();
+
     // Drained here, after everything above that could still add to it and before
     // the stores close under it. Closing a transport disconnects every client, a
     // disconnect runs the room's onLeave, and what a hook does is the world's
@@ -794,6 +890,12 @@ export class GameEngine implements IEngineAPI {
     // abandoned instead would lose a change a player was already told about, and
     // one drained after the close would fail every write it was holding.
     await this.writes?.stop();
+    // Emptied the moment the drain is over. A write offered to a stopped queue is
+    // dropped without its run ever firing, so the pair it marked would otherwise
+    // stay pending into the next run and silently block that key's writes there.
+    // The dirty marks go too: nothing is left to write them to in this run.
+    this.pendingValueWrites.clear();
+    this.dirtyValues.clear();
     this.writes = undefined;
 
     // Closed like a transport, and a failure treated like one: reported and
@@ -1423,6 +1525,116 @@ export class GameEngine implements IEngineAPI {
     return { status: 'dropped', item: item.toPublic() };
   }
 
+  // Answered from memory, and the frozen value itself rather than a copy: a
+  // world cannot change it by mutating what it read, so there is nothing a copy
+  // would protect.
+  getPlayerValue(playerId: string, key: string): JsonValue | undefined {
+    if (this.connections?.getPlayer(playerId) === undefined) {
+      return undefined;
+    }
+
+    return this.playerValues.get(playerId)?.get(key);
+  }
+
+  // Synchronous by contract like every other method here, so memory changes now
+  // and the row follows at the next flush. The checks run at runtime because
+  // world files are type-stripped: the signature promises a string and a
+  // JsonValue, and nothing has verified either by the time this is called.
+  setPlayerValue(playerId: string, key: string, value: JsonValue): SetValueResult {
+    const player = this.connections?.getPlayer(playerId);
+    if (player === undefined) {
+      return { status: 'no-target' };
+    }
+
+    if (typeof key !== 'string' || key.trim() === '') {
+      return { status: 'invalid-key' };
+    }
+
+    const frozen = toFrozenJson(value);
+    if (frozen === undefined) {
+      return { status: 'invalid-value' };
+    }
+
+    this.holdPlayerValue(player.id, key, frozen);
+
+    const dirtyKeys = this.dirtyValues.get(player.id);
+    if (dirtyKeys === undefined) {
+      this.dirtyValues.set(player.id, new Set([key]));
+    } else {
+      dirtyKeys.add(key);
+    }
+
+    return { status: 'set' };
+  }
+
+  // Every player's unsaved values: the autosave's whole body, and the last thing
+  // stop() does before the queue drains.
+  private flushDirtyValues(): void {
+    for (const playerId of this.dirtyValues.keys()) {
+      this.flushPlayerValues(playerId);
+    }
+  }
+
+  // Moves one player's dirty pairs into the queue. With no queue they stay
+  // marked, since consuming them would be losing the record that they are unsaved.
+  private flushPlayerValues(playerId: string): void {
+    if (this.writes === undefined) {
+      return;
+    }
+
+    const keys = this.dirtyValues.get(playerId);
+    if (keys === undefined) {
+      return;
+    }
+
+    this.dirtyValues.delete(playerId);
+    for (const key of keys) {
+      this.queueValueWrite(playerId, key);
+    }
+  }
+
+  // Hands the queue one write for this pair unless one is already waiting.
+  private queueValueWrite(playerId: string, key: string): void {
+    // Marked only when there is a queue to honour the mark: with none, no write
+    // would ever run to clear it.
+    const writes = this.writes;
+    if (writes === undefined) {
+      return;
+    }
+
+    const pendingKeys = this.pendingValueWrites.get(playerId) ?? new Set<string>();
+    if (pendingKeys.has(key)) {
+      return;
+    }
+    pendingKeys.add(key);
+    this.pendingValueWrites.set(playerId, pendingKeys);
+
+    writes.enqueue('players.setValue', { player: playerId, key }, async () => {
+      // The mark comes off before the value is read and before the store is
+      // awaited. A set landing during that await has changed something this
+      // write may not carry, so the next flush has to be free to queue another.
+      this.clearPendingValueWrite(playerId, key);
+
+      const latest = this.playerValues.get(playerId)?.get(key);
+      // Only a load replacing memory behind a queued write can get here, and
+      // what it loaded is what storage already holds.
+      if (latest === undefined) {
+        return;
+      }
+
+      await this.stores.players.setValue(playerId, key, latest);
+    });
+  }
+
+  private clearPendingValueWrite(playerId: string, key: string): void {
+    const pendingKeys = this.pendingValueWrites.get(playerId);
+    pendingKeys?.delete(key);
+    // An empty set says only what a missing one already says.
+    if (pendingKeys?.size === 0) {
+      this.pendingValueWrites.delete(playerId);
+    }
+  }
+
   // The registry's own frozen list, rebuilt on registration rather than per
   // call: the contract promises a command cannot register anything through the
   // API it was handed, and a fresh mutable copy would let one push onto it,
@@ -1459,6 +1671,23 @@ function resolvePulseMs(configured: number | undefined, name: string): number {
   }
 
   return pulseMs;
+}
+
+// Refused on resolvePulseMs' terms and for its reasons, against the same Node
+// timer ceiling. A fraction below 1 is refused too rather than left for Node to
+// round up, so that the range the message names is the range accepted.
+function resolveValueFlushMs(configured: number | undefined, name: string): number {
+  const valueFlushMs = configured ?? DEFAULT_VALUE_FLUSH_MS;
+
+  if (!Number.isFinite(valueFlushMs) || valueFlushMs < 1 || valueFlushMs > MAX_PULSE_MS) {
+    throw new Error(
+      `Engine '${name}' was given a valueFlushMs of ${valueFlushMs}, which is not an interval ` +
+        `it can save on. Give it a number of milliseconds between 1 and ${MAX_PULSE_MS}, or ` +
+        `leave it out for ${DEFAULT_VALUE_FLUSH_MS}.`,
+    );
+  }
+
+  return valueFlushMs;
 }
 
 // What a rejected close is worth putting in a log line. The engine's own copy of
