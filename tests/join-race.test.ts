@@ -102,7 +102,7 @@ function makeDeferred(): Deferred {
 
 // A delegating IStores whose players.findByUsername awaits `gate` before it
 // asks the real store anything. Every other method — listAll, create,
-// setRoom, touch, and the whole of items — passes straight through
+// setRoom, touch, the two value methods, and the whole of items — passes straight through
 // unchanged: the defect lives behind this one await, and this is an
 // ordinary caller's move against IPlayerStore, not a second implementation
 // of it.
@@ -116,6 +116,8 @@ function withGatedFindByUsername(stores: IStores, gate: Deferred): IStores {
     create: (player) => stores.players.create(player),
     setRoom: (playerId, roomId) => stores.players.setRoom(playerId, roomId),
     touch: (playerId) => stores.players.touch(playerId),
+    listValues: () => stores.players.listValues(),
+    setValue: (playerId, key, value) => stores.players.setValue(playerId, key, value),
   };
 
   return {
@@ -227,7 +229,7 @@ describe('a join whose connection dies while the store is still answering', () =
       // colliding with it or duplicating it.
       const welcome = welcomeDataOf(survivor.received[0]);
       expect(welcome.playerId).toBe(abandonedRow?.id);
-      expect(survivor.received).toHaveLength(2);
+      expect(survivor.received).toHaveLength(4);
 
       // Exactly one live player in the start room: the ghost was never
       // indexed and never placed, so nothing had to be swept out for this
@@ -265,13 +267,15 @@ describe('a second player:join sent on the same connection while the first is st
       const ilse = await harness.rawPlayers.findByUsername('Ilse');
       expect(ilse).toBeDefined();
 
-      // Two messages on this connection, and both belong to Ilse's own
-      // join: the welcome, and the inventory:update a seated session always
-      // sends immediately behind it. The second join produced neither a
+      // Four messages on this connection, and all belong to Ilse's own
+      // join: the welcome, the inventory:update and the engine's empty
+      // player:stats a seated session always sends immediately behind it, and
+      // the player:stats the demo world's onPlayerJoin publishes after those.
+      // The second join produced neither a
       // welcome nor a rejection — ConnectionHandler.received() only logs a
       // warning for it — so a rejection here would be as wrong a count as a
       // second welcome would be.
-      expect(client.received).toHaveLength(2);
+      expect(client.received).toHaveLength(4);
       const welcome = welcomeDataOf(client.received[0]);
       expect(welcome.playerId).toBe(ilse?.id);
 
@@ -302,7 +306,7 @@ describe('an ordinary join through the same gated store', () => {
 
       const welcome = welcomeDataOf(client.received[0]);
       expect(welcome.room.id).toBe('town-square');
-      expect(client.received).toHaveLength(2);
+      expect(client.received).toHaveLength(4);
 
       const room = harness.engine.getRoom('town-square');
       expect(room?.players).toEqual([{ id: welcome.playerId, username: 'Odalys' }]);

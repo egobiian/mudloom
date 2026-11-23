@@ -27,9 +27,10 @@ export interface ConnectionHandlerOptions {
   // The record behind a name, which is the session's own business: this class
   // is what decides whether somebody may come in, and with persistence that
   // question is answered by a row rather than by an index in memory. The store
-  // and not the engine that holds it — three of the five methods are called
-  // from here, and the other two belong to the moments the engine owns, a move
-  // and a load.
+  // and not the engine that holds it — four of the seven methods are called
+  // from here: findByUsername, create, touch, and setRoom for a stored room the
+  // world has lost. The other three belong to the moments the engine owns, a
+  // load and a value being written, as a move is when it calls setRoom too.
   players: IPlayerStore;
   // Where a write goes when there is no promise for the caller to await. The
   // teardown below is one of those: a transport calls disconnected() and reads
@@ -59,6 +60,10 @@ export interface ConnectionHandlerOptions {
   // into it, and each of these runs one hook and nothing else.
   runEnterHook: (room: Room, playerId: string) => void;
   runLeaveHook: (room: Room, playerId: string) => void;
+  // The world's own onPlayerJoin, withheld for the reason the two above are: it
+  // runs against the engine. No room in the signature, because the hook is about
+  // the world and the player entering it rather than about where they stand.
+  runJoinHook: (playerId: string) => void;
   // The inventory mirror changing hands, in both directions. A Player object
   // lives exactly as long as its session, while the item instances a player
   // holds outlive every session — so the engine keeps the inventories of
@@ -69,6 +74,11 @@ export interface ConnectionHandlerOptions {
   // able to reach it on its own would be a handler holding the engine.
   attachInventory: (player: Player) => void;
   detachInventory: (player: Player) => void;
+  // Hands this player's unsaved values to the write queue. A departure is a real
+  // event, so what they changed since the last autosave is written now rather
+  // than left waiting on a timer. A callback for the reason the two above are:
+  // the values are a field on the engine.
+  flushPlayerValues: (playerId: string) => void;
 }
 
 // The session lifecycle: who is connected, who they are, and where they stand.
@@ -84,8 +94,10 @@ export class ConnectionHandler {
   private readonly onCommand: (playerId: string, input: string) => void;
   private readonly runEnterHook: (room: Room, playerId: string) => void;
   private readonly runLeaveHook: (room: Room, playerId: string) => void;
+  private readonly runJoinHook: (playerId: string) => void;
   private readonly attachInventory: (player: Player) => void;
   private readonly detachInventory: (player: Player) => void;
+  private readonly flushPlayerValues: (playerId: string) => void;
   // Three views of the same players, each answering a question the others
   // cannot. The connection is the teardown key, player.id is what the engine
   // sends to, and the folded name is what answers `name-taken` and what a
@@ -132,8 +144,10 @@ export class ConnectionHandler {
     this.onCommand = options.onCommand;
     this.runEnterHook = options.runEnterHook;
     this.runLeaveHook = options.runLeaveHook;
+    this.runJoinHook = options.runJoinHook;
     this.attachInventory = options.attachInventory;
     this.detachInventory = options.detachInventory;
+    this.flushPlayerValues = options.flushPlayerValues;
   }
 
   // One of the two doors a transport knocks on, and everything a client can say
@@ -495,7 +509,7 @@ export class ConnectionHandler {
 
     // Before the player is indexed or placed, so from the first moment
     // anything can reach them they are carrying what the record says they
-    // carry: the enter hook at the bottom of this method reads a whole player.
+    // carry: the two hooks at the bottom of this method read a whole player.
     this.attachInventory(player);
 
     // Indexed and placed before the welcome is sent, so the state the newcomer
@@ -546,6 +560,14 @@ export class ConnectionHandler {
       data: player.getItems().map((item) => item.toPublic()),
     });
 
+    // Behind the inventory, through deliver() for the same reason. The list is
+    // always empty at this point, since this Player was built a few lines up and
+    // stats are never stored, and it is sent anyway: a client that stayed open
+    // across a departure still holds the last session's numbers, and this message
+    // is what replaces them. Ahead of the hooks below, so a list the world
+    // publishes from onPlayerJoin lands after this one rather than being wiped.
+    this.deliver(player, { type: 'player:stats', data: player.getStats() });
+
     // The newcomer left out, whose own view of this arrived above. No `origin`:
     // it is absent exactly when a player spawns into the world rather than
     // walking in from somewhere (§6.3) — which is what returning to the room
@@ -558,14 +580,27 @@ export class ConnectionHandler {
 
     this.logger.info('Player joined', { player: player.username, room: room.id });
 
-    // Last of everything above, and the welcome is the part that matters: a
-    // hook speaks to the player through game:output, and a client that has not
-    // been welcomed is still on the login screen with nowhere to print it
-    // (§8.1). By this line the newcomer is placed and indexed, so a hook that
-    // asks the engine about them is answered about a player who is already
-    // wholly in the world. Behind the log line too, so a hook that fails is
-    // reported after the join it belongs to.
+    // The two hooks come last of everything above, and the welcome is the part
+    // that matters: a hook speaks to the player through game:output, and a
+    // client that has not been welcomed is still on the login screen with
+    // nowhere to print it (§8.1). By this line the newcomer is placed and
+    // indexed, so a hook that asks the engine about them is answered about a
+    // player who is already wholly in the world. Behind the log line too, so a
+    // hook that fails is reported after the join it belongs to.
     //
+    // The world's before the room's, so that an onEnter reads whatever state
+    // onPlayerJoin initialized. Here and not in takeOver(), because a player
+    // reclaiming their own session never left.
+    this.runJoinHook(player.id);
+
+    // The join hook can end this session: it can reach the quit command through
+    // getCommands(), and a transport may deliver disconnected() synchronously
+    // inside close(). That teardown has already run onLeave and taken them out
+    // of the room, so an onEnter now would greet somebody who is not there.
+    if (this.byPlayerId.get(player.id) !== player) {
+      return;
+    }
+
     // The room they actually entered, which for a returning player is the one
     // they left: a room's onEnter is what that room does about somebody
     // standing in it, and firing the start room's for a player who arrived
@@ -655,6 +690,11 @@ export class ConnectionHandler {
       data: player.getItems().map((item) => item.toPublic()),
     });
 
+    // The one place the list is not empty on arrival. No hook runs on a takeover,
+    // so the world has no moment to publish it again: the Player kept it through
+    // the reconnection, and only this puts it back on the new client's screen.
+    this.deliver(player, { type: 'player:stats', data: player.getStats() });
+
     this.logger.info('Player resumed a session', { player: player.username, room: room.id });
   }
 
@@ -728,6 +768,13 @@ export class ConnectionHandler {
     // it holds mirror rows that still name this player, so they go back to the
     // engine's keeping rather than out with the session.
     this.detachInventory(player);
+
+    // Outside the room block above, so a player standing in a room the world no
+    // longer declares still has their values saved, and after the leave hook
+    // inside it, so whatever an onLeave set goes out with the rest. Only this
+    // path reaches here: a takeover removed the old connection from the index
+    // first, because a player who reconnected has not left.
+    this.flushPlayerValues(player.id);
 
     // The last thing the record hears about this session, and the reason it is
     // a write rather than nothing: the name is no longer held in memory, so

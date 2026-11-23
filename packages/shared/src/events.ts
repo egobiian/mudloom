@@ -1,4 +1,4 @@
-import type { IItemPublic, IPlayerPublic, IRoomState } from './entities.js';
+import type { IItemPublic, IPlayerPublic, IRoomState, IStat } from './entities.js';
 
 // ── Payloads ────────────────────────────────────────
 
@@ -60,6 +60,9 @@ export interface ServerToClientEvents {
   // The whole inventory, authoritative and replacing what the client
   // holds — the same rule room:update already follows for a room.
   'inventory:update': (data: IItemPublic[]) => void;
+  // The whole list, authoritative and replacing what the client holds — the
+  // same rule inventory:update follows.
+  'player:stats': (data: IStat[]) => void;
   'room:playerJoined': (data: PlayerNotification) => void;
   'room:playerLeft': (data: PlayerNotification) => void;
   // No payload: today a session only ends because the player asked, by

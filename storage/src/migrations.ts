@@ -17,10 +17,11 @@
 // loses its data in silence, because a column left out of a SELECT list is not
 // an error anywhere.
 //
-// Two entries so far: the first brought who a player is and where they were
-// standing, and the second brought which concrete items exist and who holds
-// each one — appended when the engine gained something that makes instances,
-// exactly as the first entry's comment promised.
+// Three entries so far: the first brought who a player is and where they were
+// standing, the second brought which concrete items exist and who holds each
+// one — appended when the engine gained something that makes instances, exactly
+// as the first entry's comment promised — and the third brought the values a
+// player holds under keys of their own.
 export const MIGRATIONS: readonly string[] = [
   // Two columns for one name, which is the only part of this table that is not
   // obvious. The UNIQUE is on the folded name, so User1, user1 and USER1 are one
@@ -74,4 +75,27 @@ export const MIGRATIONS: readonly string[] = [
     holder_id   TEXT NOT NULL
   );
   CREATE INDEX item_instances_by_holder ON item_instances (holder_kind, holder_id)`,
+
+  // One row per value a player holds, addressed by whose it is and under which
+  // key. That pair is the only way this table is ever reached, so WITHOUT ROWID
+  // makes the primary key the table itself instead of an index kept beside a
+  // rowid nothing would read.
+  //
+  // value is JSON in a TEXT column, and the database never looks inside it: the
+  // shape of a value belongs to whoever stored it, and PlayerStore is what
+  // serializes it on the way in and checks it on the way out.
+  //
+  // player_id names a row in players and deliberately declares no foreign key,
+  // because a reference here is what would make rebuilding players dangerous.
+  // Database.ts turns enforcement on and runs every migration inside a
+  // transaction, where PRAGMA foreign_keys is a silent no-op, so a migration has
+  // no way to suspend it. The DROP TABLE in a rebuild then deletes every player
+  // implicitly: a plain reference makes the rebuild fail, and ON DELETE CASCADE
+  // lets it succeed with every stored value gone.
+  `CREATE TABLE player_values (
+    player_id TEXT NOT NULL,
+    key       TEXT NOT NULL,
+    value     TEXT NOT NULL,
+    PRIMARY KEY (player_id, key)
+  ) WITHOUT ROWID`,
 ];

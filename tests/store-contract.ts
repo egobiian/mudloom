@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
+import type { JsonValue } from '@mudloom/shared';
+
 // Not exported from @mudloom/server's public entry point on purpose, the same
 // reasoning every other suite in this repository gives for its own imports:
 // straight from source by relative .ts path, so this file never depends on
@@ -183,6 +185,136 @@ export function runStoreContractSuite(config: StoreContractConfig): void {
 
         await expect(stores.players.touch('no-such-player')).resolves.toBeUndefined();
         await expect(stores.players.listAll()).resolves.toEqual([]);
+
+        await stores.close();
+      });
+
+      // listValues() promises no order, so every case below sorts or looks a
+      // row up by what it holds rather than by where it landed in the answer.
+      it('listValues answers an empty list before any value has been stored', async () => {
+        const stores = config.createStore();
+
+        await expect(stores.players.listValues()).resolves.toEqual([]);
+
+        await stores.close();
+      });
+
+      it('setValue stores a value under a key, and listValues answers it with the player and key it was stored under', async () => {
+        const stores = config.createStore();
+        const player = await stores.players.create({ username: 'Collector', roomId: 'start' });
+
+        await stores.players.setValue(player.id, 'gold', 25);
+
+        await expect(stores.players.listValues()).resolves.toEqual([
+          { playerId: player.id, key: 'gold', value: 25 },
+        ]);
+
+        await stores.close();
+      });
+
+      it('setValue on a key that already holds a value replaces it: one row is left, carrying the new value', async () => {
+        const stores = config.createStore();
+        const player = await stores.players.create({ username: 'Fickle', roomId: 'start' });
+
+        await stores.players.setValue(player.id, 'mood', 'calm');
+        await stores.players.setValue(player.id, 'mood', { state: 'angry', level: 3 });
+
+        await expect(stores.players.listValues()).resolves.toEqual([
+          { playerId: player.id, key: 'mood', value: { state: 'angry', level: 3 } },
+        ]);
+
+        await stores.close();
+      });
+
+      it('carries nested objects, arrays, strings, numbers, booleans and null through setValue and listValues unchanged', async () => {
+        const stores = config.createStore();
+        const player = await stores.players.create({ username: 'Archivist', roomId: 'start' });
+        const nested: JsonValue = {
+          text: 'plain',
+          count: 42,
+          ratio: -0.5,
+          flag: true,
+          off: false,
+          nothing: null,
+          list: [1, 'two', false, null, { deep: [[], {}] }],
+          inner: { a: { b: { c: 'bottom' } } },
+        };
+        // Scalars and empty containers at the top level, because a value is
+        // not required to be an object, and falsy ones are what a store that
+        // tests truthiness instead of presence loses.
+        const stored: Record<string, JsonValue> = {
+          nested,
+          string: 'hello',
+          number: 7,
+          zero: 0,
+          boolean: true,
+          no: false,
+          nothing: null,
+          emptyString: '',
+          emptyList: [],
+          emptyObject: {},
+        };
+
+        for (const [key, value] of Object.entries(stored)) {
+          await stores.players.setValue(player.id, key, value);
+        }
+
+        const rows = await stores.players.listValues();
+        expect(rows).toHaveLength(Object.keys(stored).length);
+        for (const [key, value] of Object.entries(stored)) {
+          const row = rows.find((candidate) => candidate.key === key);
+          expect(row?.playerId).toBe(player.id);
+          expect(row?.value).toEqual(value);
+        }
+
+        await stores.close();
+      });
+
+      it('carries quotes, a percent sign and characters outside ASCII through setValue and listValues unchanged, as a key and as a value', async () => {
+        const stores = config.createStore();
+        const player = await stores.players.create({ username: 'Scribe', roomId: 'start' });
+
+        await stores.players.setValue(player.id, HOSTILE_TEXT, HOSTILE_TEXT);
+        await stores.players.setValue(player.id, 'plain', { [HOSTILE_TEXT]: [HOSTILE_TEXT] });
+
+        const rows = await stores.players.listValues();
+        expect(rows).toHaveLength(2);
+        expect(rows.find((row) => row.key === HOSTILE_TEXT)).toEqual({
+          playerId: player.id,
+          key: HOSTILE_TEXT,
+          value: HOSTILE_TEXT,
+        });
+        expect(rows.find((row) => row.key === 'plain')?.value).toEqual({
+          [HOSTILE_TEXT]: [HOSTILE_TEXT],
+        });
+
+        await stores.close();
+      });
+
+      it('keeps values apart per player: the same key holds two separate values, and writing one leaves the other alone', async () => {
+        const stores = config.createStore();
+        const first = await stores.players.create({ username: 'First', roomId: 'start' });
+        const second = await stores.players.create({ username: 'Second', roomId: 'start' });
+
+        await stores.players.setValue(first.id, 'title', 'knight');
+        await stores.players.setValue(second.id, 'title', 'bard');
+        await stores.players.setValue(first.id, 'only-first', true);
+
+        // Overwriting the first player's key must not reach the second's.
+        await stores.players.setValue(first.id, 'title', 'king');
+
+        const rows = await stores.players.listValues();
+        expect(rows).toHaveLength(3);
+        expect(rows.find((row) => row.playerId === first.id && row.key === 'title')?.value).toBe(
+          'king',
+        );
+        expect(rows.find((row) => row.playerId === second.id && row.key === 'title')?.value).toBe(
+          'bard',
+        );
+        expect(
+          rows.find((row) => row.playerId === first.id && row.key === 'only-first')?.value,
+        ).toBe(true);
+        expect(rows.filter((row) => row.playerId === second.id)).toHaveLength(1);
 
         await stores.close();
       });

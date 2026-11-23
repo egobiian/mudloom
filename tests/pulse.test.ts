@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import type { GameOutput, WelcomePayload } from '@mudloom/shared';
 import { PROTOCOL_VERSION } from '@mudloom/shared';
@@ -32,6 +32,44 @@ import { SocketIOTransport } from '../transports/socketio/index.ts';
 // tests/navigation.test.ts's and tests/notifications.test.ts's own subjects —
 // this file's fixture rooms never declare an exit that leads anywhere, on
 // purpose, so a move is never once the thing under test here.
+
+// The intervals the engine holds right now, as GameEngine itself created and
+// cleared them. GameEngine imports setInterval and clearInterval by name from
+// node:timers, and Vitest's own machinery uses the globals, so wrapping just
+// those two named exports sees every timer the engine registers and none of
+// the runner's. The wrappers delegate to the real functions: the pulse still
+// beats on real time, and every other test in this file runs exactly as it
+// would without the mock.
+const engineIntervals = vi.hoisted(() => {
+  const live = new Set<unknown>();
+  return {
+    live,
+    track(handle: unknown): void {
+      live.add(handle);
+    },
+    untrack(handle: unknown): void {
+      live.delete(handle);
+    },
+  };
+});
+
+vi.mock('node:timers', async (importOriginal) => {
+  const original = await importOriginal<typeof import('node:timers')>();
+  return {
+    ...original,
+    setInterval: ((...args: Parameters<typeof original.setInterval>) => {
+      const handle = original.setInterval(...args);
+      engineIntervals.track(handle);
+      return handle;
+    }) as typeof original.setInterval,
+    // clearInterval(undefined) stays harmless: stop() on an engine that never
+    // started reaches it, and Set.delete of an unknown value does nothing.
+    clearInterval: ((handle: Parameters<typeof original.clearInterval>[0]) => {
+      engineIntervals.untrack(handle);
+      original.clearInterval(handle);
+    }) as typeof original.clearInterval,
+  };
+});
 
 const silentLogger: ILogger = {
   debug: () => {},
@@ -129,15 +167,19 @@ function waitForPulseCount(engine: GameEngine, target: number, description: stri
   return waitUntil(() => engine.getPulseCount() >= target, description).then(() => Date.now() - startedAt);
 }
 
-// The one in-process signal a timer GameEngine.stop() failed to clear would
-// actually leave behind: Node counts a live setInterval as an active
-// 'Timeout' resource, and clearInterval removes it from that count the
-// instant it runs — synchronously, with nothing to await — which is what
-// makes a before/after reading of this exact figure a structural proof that
-// nothing remains able to call the pulse body again, rather than a guess
-// dressed up as one bought by sleeping and hoping nothing happened meanwhile.
-function countActiveTimeouts(): number {
-  return process.getActiveResourcesInfo().filter((resource) => resource === 'Timeout').length;
+// How many intervals GameEngine has registered and not yet cleared: the one
+// in-process signal a timer stop() failed to clear would actually leave
+// behind. clearInterval removes its handle from the set the instant it runs,
+// synchronously, with nothing to await, so a before/after reading of this
+// figure is a structural proof that nothing the engine registered remains able
+// to call the pulse body again, rather than a guess bought by sleeping and
+// hoping nothing happened meanwhile. It counts only what the engine itself
+// registered, on purpose: process.getActiveResourcesInfo() lists every live
+// Timeout in the process, Vitest's own among them, and those come and go
+// between two readings, which made a before/after comparison of that list
+// fail with the engine behaving correctly.
+function countEngineIntervals(): number {
+  return engineIntervals.live.size;
 }
 
 // The ceiling a Node timer's delay holds — a signed 32-bit integer of
@@ -336,19 +378,19 @@ describe("the pulse loop's lifecycle", () => {
   });
 
   it('freezes its pulse count the instant it is stopped, with no timer left registered to move it', async () => {
-    const before = countActiveTimeouts();
+    const before = countEngineIntervals();
     const engine = makeEngine('Freezes On Stop', dir, silentLogger, 20);
     await engine.loadWorld();
     await engine.start();
     await waitForPulseCount(engine, 2, "the engine's second pulse");
-    // The running engine really does hold one live timer — otherwise the
-    // count below would be meaningless.
-    expect(countActiveTimeouts()).toBe(before + 1);
+    // The running engine really does hold its two live timers, the pulse and
+    // the value autosave — otherwise the count below would be meaningless.
+    expect(countEngineIntervals()).toBe(before + 2);
 
     await engine.stop();
     const stoppedAt = engine.getPulseCount();
 
-    expect(countActiveTimeouts()).toBe(before);
+    expect(countEngineIntervals()).toBe(before);
     // Nothing remains that could ever call the pulse body again, so this
     // reading is the count for the rest of this engine's life, not merely
     // the count observed at this instant — a structural fact rather than one
@@ -765,38 +807,37 @@ describe("a room's onPulse hook", () => {
 describe('an engine that has been stopped', () => {
   // The failure this test exists to catch is not a red assertion but
   // `npm test` never returning, so what it asserts is the one thing that
-  // would cause that: a live handle counted by the event loop.
-  // process.getActiveResourcesInfo() is the best signal reachable from
-  // inside this process, and it is honest about what it does and does not
-  // prove. It proves that stopping this engine — through two full
-  // start/stop cycles, so a leak that only a second start() would reveal
-  // gets the chance to — leaves the count of live 'Timeout' handles exactly
-  // where it found it. It cannot speak for the whole process a real
-  // `npm test` run shares with every other suite file and with Vitest's own
-  // machinery, only for what this one engine adds and takes away. The
-  // authoritative version of this check — spawn a bare Node process that
-  // does nothing but construct, start and stop one GameEngine, and assert
-  // from outside it that the process exits on its own within a timeout,
-  // without calling process.exit() — needs the engine running from compiled
-  // output: raw Node does not resolve this repository's `.js`-suffixed
-  // relative imports back to the `.ts` files tests/ runs against without a
-  // build, and depending on packages/server/dist is exactly what this
-  // suite's own conventions exist to avoid. That check belongs next to the
-  // build pipeline, as a post-build smoke test, rather than inside tests/.
+  // would cause that: an interval the engine registered and never cleared.
+  // It is honest about what it does and does not prove. It proves that
+  // stopping this engine, through two full start/stop cycles so a leak that
+  // only a second start() would reveal gets the chance to, leaves the set of
+  // intervals GameEngine registered through node:timers exactly as it found
+  // it. It does not prove the process itself would exit: it never looks at a
+  // handle the engine did not create through that import, and it does not
+  // spawn a bare Node process that does nothing but construct, start and stop
+  // one GameEngine and assert from outside it that the process exits on its
+  // own within a timeout, without calling process.exit(). That check needs
+  // the engine running from compiled output: raw Node does not resolve this
+  // repository's `.js`-suffixed relative imports back to the `.ts` files
+  // tests/ runs against without a build, and depending on packages/server/dist
+  // is exactly what this suite's own conventions exist to avoid. It belongs
+  // next to the build pipeline, as a post-build smoke test, rather than
+  // inside tests/.
   it('leaves nothing registered that could call its pulse body again, cycle after cycle', async () => {
     const dir = await makeMinimalWorldDir();
     try {
-      const baseline = countActiveTimeouts();
+      const baseline = countEngineIntervals();
       const engine = makeEngine('Nothing Left Open', dir, silentLogger, 10);
       await engine.loadWorld();
 
       for (let cycle = 0; cycle < 2; cycle += 1) {
         await engine.start();
         await waitForPulseCount(engine, 1, `cycle ${cycle}'s first pulse`);
-        expect(countActiveTimeouts()).toBe(baseline + 1);
+        // The pulse and the value autosave.
+        expect(countEngineIntervals()).toBe(baseline + 2);
 
         await engine.stop();
-        expect(countActiveTimeouts()).toBe(baseline);
+        expect(countEngineIntervals()).toBe(baseline);
       }
     } finally {
       await rm(dir, { recursive: true, force: true });

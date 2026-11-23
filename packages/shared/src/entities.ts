@@ -65,6 +65,17 @@ export interface IPlayerPublic {
   username: string;
 }
 
+// The engine gives these no meaning. Which stats exist and what they measure
+// is the world's. A stat with max is drawn as a bar by a client that can. It
+// is private to its player and deliberately separate from IPlayerPublic,
+// which everyone in a room sees.
+export interface IStat {
+  id: string;
+  label: string;
+  value: number;
+  max?: number;
+}
+
 // ── NPCs ─────────────────────────────────────────────
 
 export interface INPCDef extends IEntityBase {
@@ -117,4 +128,19 @@ export interface IItemDef extends IEntityBase {
 // this instance's own id.
 export interface IItemPublic extends IEntityBase {
   protoId: string;
+}
+
+// ── World ────────────────────────────────────────────
+
+// The optional default export of a world.ts or world.js at the root of game/:
+// what a world declares about itself rather than about one room or character.
+// It lives in the contract because world files run type-stripped and may only
+// import @mudloom/shared.
+export interface IWorldDef {
+  // Runs once each time a player enters the game, new or returning, after
+  // they are placed and welcomed and before the onEnter of the room they
+  // arrive in, so that hook sees whatever state this one initialized. It does
+  // not run when a player reconnects and takes over their own live session,
+  // because that player never left.
+  onPlayerJoin?: (playerId: string, engine: IEngineAPI) => void;
 }

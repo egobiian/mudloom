@@ -1,44 +1,31 @@
-import type { IPlayerPublic } from '@mudloom/shared';
-
-// There is no `health` anywhere on IPlayerPublic, or on any player type in
-// @mudloom/shared: combat, and a real health field with it, arrives much
-// later. These two numbers are the client's own placeholder until the
-// server has something to say about them — taken as props with a default
-// rather than read off the player, so that wiring in a real value later is a
-// prop change here, not a rewrite.
-const DEFAULT_HEALTH = 100;
-const DEFAULT_MAX_HEALTH = 100;
+import type { IPlayerPublic, IStat } from '@mudloom/shared';
 
 export interface CharacterPanelProps {
   player: IPlayerPublic;
-  health?: number;
-  maxHealth?: number;
+  stats: readonly IStat[];
 }
 
 // The one number on this component that is data rather than styling, which is
-// why it reaches the element as a custom property instead of a class. A class
+// why it reaches the element as an inline width instead of a class. A class
 // per width would have to quantise — 58 of 70 is 83%, and a bar that rounds it
-// to 80 is reporting a health the player does not have. global.css still owns
+// to 80 is reporting a value the player does not have. global.css still owns
 // the height, the colour and the radius; only the extent comes from here.
-function healthPercent(health: number, maxHealth: number): number {
-  if (maxHealth <= 0) {
+// The server guarantees max is above zero, but a bar that divides by it stays
+// guarded anyway, and a value outside the range is clamped rather than drawn
+// past the track.
+function barPercent(value: number, max: number): number {
+  if (max <= 0) {
     return 0;
   }
-  const percent = (health / maxHealth) * 100;
+  const percent = (value / max) * 100;
   return Math.min(100, Math.max(0, percent));
 }
 
-// The portrait, the name and a health bar, in the panel treatment the
-// design uses. This is not a horizontal bar across the page: the design puts
-// health inside this card, at the top of the left column. Only health — no
-// mana, no energy, no level, no class: none of those exist in the contract.
-export function CharacterPanel({
-  player,
-  health = DEFAULT_HEALTH,
-  maxHealth = DEFAULT_MAX_HEALTH,
-}: CharacterPanelProps) {
-  const percent = healthPercent(health, maxHealth);
-
+// The portrait, the name and whatever stats the world publishes for this
+// player, in the panel treatment the design uses. The engine gives a stat no
+// meaning beyond its label, value and optional max, so every row is drawn the
+// same way: with a max it gets a bar, without one it is a label and a number.
+export function CharacterPanel({ player, stats }: CharacterPanelProps) {
   return (
     <div className="panel character-panel">
       <span className="section-label">Character</span>
@@ -47,20 +34,28 @@ export function CharacterPanel({
           for every entity that has no image. */}
       <div className="character-panel-portrait" />
       <p className="character-panel-name">{player.username}</p>
-      <div className="character-panel-health">
-        <div className="character-panel-health-label">
-          <span className="character-panel-health-caption">Health</span>
-          <span className="character-panel-health-value">
-            {health}/{maxHealth}
-          </span>
+      {stats.length > 0 && (
+        <div className="character-panel-stats">
+          {stats.map((stat) => (
+            <div key={stat.id} className="character-panel-stat">
+              <div className="character-panel-stat-label">
+                <span className="character-panel-stat-caption">{stat.label}</span>
+                <span className="character-panel-stat-value">
+                  {stat.max !== undefined ? `${stat.value}/${stat.max}` : stat.value}
+                </span>
+              </div>
+              {stat.max !== undefined && (
+                <div className="character-panel-stat-track">
+                  <div
+                    className="character-panel-stat-fill"
+                    style={{ width: `${barPercent(stat.value, stat.max)}%` }}
+                  />
+                </div>
+              )}
+            </div>
+          ))}
         </div>
-        <div className="character-panel-health-track">
-          <div
-            className="character-panel-health-fill"
-            style={{ width: `${percent}%` }}
-          />
-        </div>
-      </div>
+      )}
     </div>
   );
 }

@@ -1,3 +1,5 @@
+import type { JsonValue } from '@mudloom/shared';
+
 // What the engine needs from persistence, and the whole of it. The engine
 // declares this and is handed an implementation, exactly as it declares its
 // transports in net/transport.ts and is handed one: whoever constructs the
@@ -18,7 +20,7 @@
 // implementation beside game/ waits for nothing — its driver is synchronous, so
 // the promise is already resolved when it is handed back — and making one method
 // synchronous because today's driver happens to be would shut the door on the
-// one with a network in the middle. Nine asynchronous methods is what the swap
+// one with a network in the middle. Eleven asynchronous methods is what the swap
 // costs, and it is what lets IEngineAPI stay synchronous through a change of
 // database engine.
 
@@ -48,6 +50,17 @@ export interface IStoredPlayer {
 export interface INewPlayer {
   username: string;
   roomId: string;
+}
+
+// One value a player holds under one key. Apart from IStoredPlayer because a
+// player has any number of these and the record has a fixed shape, and because
+// writing one value should not mean rewriting who the player is.
+export interface IStoredPlayerValue {
+  playerId: string;
+  // Unique per player rather than across players: two players holding the same
+  // key hold two separate values.
+  key: string;
+  value: JsonValue;
 }
 
 // Where an item instance is: standing in a room, or carried by a player. A union
@@ -101,6 +114,16 @@ export interface IPlayerStore {
   // have been here lately — and somebody who joins, stands still and leaves
   // makes the second true without ever changing the first.
   touch(playerId: string): Promise<void>;
+
+  // Every value of every player in one answer, because asking player by player
+  // would cost a round trip each on a store with a network in the middle.
+  // readonly for the reason listAll's answer is.
+  listValues(): Promise<readonly IStoredPlayerValue[]>;
+
+  // Makes this the value under this key, whether or not the key held one: a
+  // write states what is true now, so the caller never has to learn what was
+  // there first. Nothing is answered, for the reason setRoom answers nothing.
+  setValue(playerId: string, key: string, value: JsonValue): Promise<void>;
 }
 
 export interface IItemStore {

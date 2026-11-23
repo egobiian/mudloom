@@ -1,6 +1,7 @@
 import type { ICommandDef } from './commands.js';
-import type { IEnemyPublic, IItemPublic, INPCPublic, IPlayerPublic, IRoomState } from './entities.js';
+import type { IEnemyPublic, IItemPublic, INPCPublic, IPlayerPublic, IRoomState, IStat } from './entities.js';
 import type { ChatMessage, GameOutput } from './events.js';
+import type { JsonValue, SetValueResult } from './values.js';
 
 // What became of an attempted move. Three failures, not one boolean or a
 // nullable room, because each needs a different answer: no-exit carries the
@@ -83,6 +84,14 @@ export type DropResult =
   | { status: 'no-player' }
   | { status: 'broken-world' };
 
+// What became of an attempted setPlayerStats. no-target is a player who is
+// not connected; invalid-stats is a list the engine refused, and nothing was
+// changed.
+export type SetStatsResult =
+  | { status: 'set' }
+  | { status: 'no-target' }
+  | { status: 'invalid-stats' };
+
 // IEngineAPI is a surface of capabilities, not one method per shipped
 // command. It grows a method at a time, as the engine gains more to offer
 // the world — never ahead of the first world-authored command with a
@@ -137,6 +146,32 @@ export interface IEngineAPI {
   // the player is carrying rather than what the room holds, then moving
   // the instance back.
   dropItem(playerId: string, target: string): DropResult;
+
+  // Values are opaque to the engine: the world keys and shapes them, and no
+  // key carries any meaning here. Undefined for a player who is not
+  // connected, the same as every other reader on this interface, and for a
+  // key that was never set. What comes back is frozen, so a world changes a
+  // value by setting it again, never by mutating what it read.
+  getPlayerValue(playerId: string, key: string): JsonValue | undefined;
+
+  // no-target for a player who is not connected, invalid-key for a blank
+  // key, invalid-value for something that is not JSON or whose expanded
+  // JSON exceeds 64 KiB. The check runs at runtime because world files run
+  // type-stripped, so the compiler never saw what was passed. A set changes
+  // memory at once. Storage follows by autosave: on a configurable
+  // interval, when the player leaves, and when the engine stops. So a world
+  // may set a value on every pulse without writing on every pulse, and a
+  // crash can lose the changes of the last interval.
+  setPlayerValue(playerId: string, key: string, value: JsonValue): SetValueResult;
+
+  // The list replaces the whole of what that player's client holds, and an
+  // empty list is valid: it clears it. no-target for a player who is not
+  // connected; invalid-stats for a blank or duplicate id, a blank label, a
+  // non-finite number, or a max that is not above zero. The check runs at
+  // runtime because world files run type-stripped. Stats belong to the
+  // session and are not stored: a world that wants them to persist keeps the
+  // numbers in player values and publishes them again.
+  setPlayerStats(playerId: string, stats: readonly IStat[]): SetStatsResult;
 
   // readonly so a command handed this API cannot register or remove
   // commands through it. The engine's own help reads the registry directly;

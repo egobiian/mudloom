@@ -1,11 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import type { SQLOutputValue } from 'node:sqlite';
 
-import type { INewPlayer, IPlayerStore, IStoredPlayer } from '@mudloom/server';
+import type { INewPlayer, IPlayerStore, IStoredPlayer, IStoredPlayerValue } from '@mudloom/server';
+import type { JsonValue } from '@mudloom/shared';
 
 import type { Database } from './Database.ts';
 
-// The engine's IPlayerStore over SQLite. Five methods, each one prepared
+// The engine's IPlayerStore over SQLite. Seven methods, each one prepared
 // statement with every value bound: a name a player typed reaches the database
 // as a parameter and never as part of the SQL, which is the whole of what stands
 // between this file and an injection.
@@ -17,10 +18,10 @@ import type { Database } from './Database.ts';
 // them again when it starts — and a field assigned at construction would be
 // pointing at a connection that has since been released.
 //
-// Four columns are read and six are written. created_at is written once and
-// never read back, because nothing in the engine asks how long somebody has been
-// playing; it is here because the answer is unrecoverable if it is not recorded
-// at the one moment it is known.
+// Of the players table, four columns are read and six are written. created_at
+// is written once and never read back, because nothing in the engine asks how
+// long somebody has been playing; it is here because the answer is unrecoverable
+// if it is not recorded at the one moment it is known.
 const LIST_ALL = 'SELECT id, username, room_id, last_seen_at FROM players';
 
 const FIND_BY_USERNAME =
@@ -33,6 +34,12 @@ const INSERT =
 const SET_ROOM = 'UPDATE players SET room_id = ? WHERE id = ?';
 
 const TOUCH = 'UPDATE players SET last_seen_at = ? WHERE id = ?';
+
+const LIST_VALUES = 'SELECT player_id, key, value FROM player_values';
+
+const SET_VALUE =
+  'INSERT INTO player_values (player_id, key, value) VALUES (?, ?, ?) ' +
+  'ON CONFLICT (player_id, key) DO UPDATE SET value = excluded.value';
 
 export class PlayerStore implements IPlayerStore {
   private readonly database: Database;
@@ -97,6 +104,18 @@ export class PlayerStore implements IPlayerStore {
   async touch(playerId: string): Promise<void> {
     this.database.prepare(TOUCH).run(Date.now(), playerId);
   }
+
+  async listValues(): Promise<readonly IStoredPlayerValue[]> {
+    const rows = this.database.prepare(LIST_VALUES).all();
+    return rows.map(toStoredPlayerValue);
+  }
+
+  // Unlike setRoom, an id that matches nobody does leave a row behind: this is
+  // an insert, and the table has no foreign key to refuse it (migrations.ts says
+  // why). Knowing the player exists is the caller's side of this call.
+  async setValue(playerId: string, key: string, value: JsonValue): Promise<void> {
+    this.database.prepare(SET_VALUE).run(playerId, key, JSON.stringify(value));
+  }
 }
 
 // One name, folded the one way. A function rather than a call at each site so
@@ -113,17 +132,41 @@ function fold(username: string): string {
 // the schema that is actually wrong.
 function toStoredPlayer(row: Record<string, SQLOutputValue>): IStoredPlayer {
   return {
-    id: requireText(row, 'id'),
-    username: requireText(row, 'username'),
-    roomId: requireText(row, 'room_id'),
+    id: requireText(row, 'players', 'id'),
+    username: requireText(row, 'players', 'username'),
+    roomId: requireText(row, 'players', 'room_id'),
     lastSeenAt: requireNumber(row, 'last_seen_at'),
   };
 }
 
-function requireText(row: Record<string, SQLOutputValue>, column: string): string {
+// Checked on the same terms, with one more way to be wrong: text that is not
+// JSON. The error names the player and the key because the parser's own message
+// cannot, and those two are what somebody needs to find the row; what the parser
+// said travels as the cause.
+function toStoredPlayerValue(row: Record<string, SQLOutputValue>): IStoredPlayerValue {
+  const playerId = requireText(row, 'player_values', 'player_id');
+  const key = requireText(row, 'player_values', 'key');
+  const text = requireText(row, 'player_values', 'value');
+
+  let value: JsonValue;
+  try {
+    value = JSON.parse(text);
+  } catch (cause) {
+    throw new Error(
+      `The player_values table holds unparseable JSON for player ${playerId}, key '${key}'.`,
+      { cause },
+    );
+  }
+
+  return { playerId, key, value };
+}
+
+// The table is an argument because this file reads two, and an error naming the
+// wrong one sends whoever reads it to a schema that is fine.
+function requireText(row: Record<string, SQLOutputValue>, table: string, column: string): string {
   const value = row[column];
   if (typeof value !== 'string') {
-    throw new Error(`The players table answered ${column} with ${describe(value)}, not text.`);
+    throw new Error(`The ${table} table answered ${column} with ${describe(value)}, not text.`);
   }
   return value;
 }
