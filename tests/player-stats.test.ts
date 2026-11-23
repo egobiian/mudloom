@@ -1,5 +1,7 @@
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createConnection } from 'node:net';
 import type { Socket } from 'node:net';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setImmediate } from 'node:timers';
 
@@ -27,10 +29,73 @@ const silentLogger: ILogger = {
   error: () => {},
 };
 
-// The repository's own game/, which already has a start room a join lands in.
-// Stats are the engine's and the world gives them no meaning, so no world of
-// this suite's own is needed.
-const gamePath = join(import.meta.dirname, '..', 'game');
+// A world of this suite's own, written to a temporary directory, and not the
+// repository's game/: that one publishes health on join, so a list that starts
+// empty would be a fact about the demo rather than about the engine. This world
+// has no world.ts, which is what keeps "nothing published" a real state, and
+// only the two commands the tests below drive: a move and speech.
+const TOWN_SQUARE_SOURCE = `
+export default {
+  id: 'town-square',
+  name: 'Town Square',
+  start: true,
+  exits: { north: 'tavern' },
+};
+`;
+
+const TAVERN_SOURCE = `
+export default {
+  id: 'tavern',
+  name: 'Tavern',
+  exits: { south: 'town-square' },
+};
+`;
+
+const NORTH_SOURCE = `
+export default {
+  name: 'north',
+  description: 'Walk north.',
+  usage: 'north',
+  execute(playerId, _args, engine) {
+    engine.movePlayer(playerId, 'north', { announce: true });
+  },
+};
+`;
+
+// The telnet cases use speech as a round trip through the same ordered stream
+// the stats travel on, so it has to reach the speaker too.
+const SAY_SOURCE = `
+export default {
+  name: 'say',
+  description: 'Speak out loud.',
+  usage: 'say <words>',
+  execute(playerId, args, engine) {
+    const player = engine.getPlayer(playerId);
+    const roomId = engine.getPlayerRoomId(playerId);
+    if (player === undefined || roomId === undefined) {
+      return;
+    }
+    engine.broadcastChat(roomId, { from: player.username, message: args.join(' '), timestamp: Date.now() });
+  },
+};
+`;
+
+// A fresh directory per call, which matters beyond tidiness: Node caches an
+// import by URL, so reusing a path would hand a later engine an earlier
+// engine's modules.
+const directories: string[] = [];
+
+async function makeWorld(): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), 'mudloom-player-stats-'));
+  directories.push(dir);
+  await mkdir(join(dir, 'rooms'));
+  await mkdir(join(dir, 'commands'));
+  await writeFile(join(dir, 'rooms', 'town-square.ts'), TOWN_SQUARE_SOURCE, 'utf8');
+  await writeFile(join(dir, 'rooms', 'tavern.ts'), TAVERN_SOURCE, 'utf8');
+  await writeFile(join(dir, 'commands', 'north.ts'), NORTH_SOURCE, 'utf8');
+  await writeFile(join(dir, 'commands', 'say.ts'), SAY_SOURCE, 'utf8');
+  return dir;
+}
 
 // World files run type-stripped, so a list the signature forbids is exactly
 // what a creator's code can hand over. This is the one place that says so.
@@ -60,6 +125,9 @@ afterEach(async () => {
   for (const engine of engines.splice(0)) {
     await engine.stop();
   }
+  for (const dir of directories.splice(0)) {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 interface IMemoryHarness {
@@ -76,7 +144,7 @@ async function startMemory(): Promise<IMemoryHarness> {
   const transport = new MemoryTransport();
   const engine = new GameEngine({
     name: 'Player Stats Test World',
-    gamePath,
+    gamePath: await makeWorld(),
     logger: silentLogger,
     stores: makeSqliteStores({ dbPath: ':memory:', logger: silentLogger }),
     transports: [transport],
@@ -479,7 +547,7 @@ async function startTelnet(): Promise<ITelnetHarness> {
   const transport = new TelnetTransport({ port: 0 });
   const engine = new GameEngine({
     name: 'Player Stats Telnet Test World',
-    gamePath,
+    gamePath: await makeWorld(),
     logger: silentLogger,
     stores: makeSqliteStores({ dbPath: ':memory:', logger: silentLogger }),
     transports: [transport],

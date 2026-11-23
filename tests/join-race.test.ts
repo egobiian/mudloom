@@ -229,7 +229,7 @@ describe('a join whose connection dies while the store is still answering', () =
       // colliding with it or duplicating it.
       const welcome = welcomeDataOf(survivor.received[0]);
       expect(welcome.playerId).toBe(abandonedRow?.id);
-      expect(survivor.received).toHaveLength(3);
+      expect(survivor.received).toHaveLength(4);
 
       // Exactly one live player in the start room: the ghost was never
       // indexed and never placed, so nothing had to be swept out for this
@@ -267,13 +267,15 @@ describe('a second player:join sent on the same connection while the first is st
       const ilse = await harness.rawPlayers.findByUsername('Ilse');
       expect(ilse).toBeDefined();
 
-      // Three messages on this connection, and all belong to Ilse's own
-      // join: the welcome, and the inventory:update and player:stats a seated
-      // session always sends immediately behind it. The second join produced neither a
+      // Four messages on this connection, and all belong to Ilse's own
+      // join: the welcome, the inventory:update and the engine's empty
+      // player:stats a seated session always sends immediately behind it, and
+      // the player:stats the demo world's onPlayerJoin publishes after those.
+      // The second join produced neither a
       // welcome nor a rejection — ConnectionHandler.received() only logs a
       // warning for it — so a rejection here would be as wrong a count as a
       // second welcome would be.
-      expect(client.received).toHaveLength(3);
+      expect(client.received).toHaveLength(4);
       const welcome = welcomeDataOf(client.received[0]);
       expect(welcome.playerId).toBe(ilse?.id);
 
@@ -304,7 +306,7 @@ describe('an ordinary join through the same gated store', () => {
 
       const welcome = welcomeDataOf(client.received[0]);
       expect(welcome.room.id).toBe('town-square');
-      expect(client.received).toHaveLength(3);
+      expect(client.received).toHaveLength(4);
 
       const room = harness.engine.getRoom('town-square');
       expect(room?.players).toEqual([{ id: welcome.playerId, username: 'Odalys' }]);
