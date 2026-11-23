@@ -27,6 +27,12 @@ export type Vitals = { health: number; maxHealth: number };
 export const STARTING_HEALTH = 100;
 export const STARTING_MAX_HEALTH = 100;
 
+// What a body mends each time the world's tick comes round. Counted per tick and
+// never per second, so that slowing the engine slows healing along with
+// everything else. Small against the ceiling on purpose: getting back from
+// nothing takes many ticks, which is what keeps a wound worth avoiding.
+export const HEALTH_PER_TICK = 5;
+
 // Named once because a key is a promise between sessions: a value stored under
 // it has to be found under it again, by a process that has since restarted.
 export const VITALS_KEY = 'vitals';

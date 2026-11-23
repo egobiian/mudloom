@@ -1,6 +1,13 @@
-import type { IEngineAPI, IWorldDef } from '@mudloom/shared';
+import type {
+  IEngineAPI,
+  IWorldDef,
+  SetStatsResult,
+  SetValueResult,
+} from '@mudloom/shared';
 
+import { completesPeriod, TICK_PULSES } from './behaviour/rhythm.ts';
 import {
+  HEALTH_PER_TICK,
   publishVitals,
   readVitals,
   STARTING_HEALTH,
@@ -9,8 +16,81 @@ import {
 } from './behaviour/vitals.ts';
 import type { Vitals } from './behaviour/vitals.ts';
 
-// What this world does about a person arriving, as opposed to a person arriving
-// in one particular room: every body in it has vitals, wherever it wakes up.
+// What this world does about its people as a whole, as opposed to what one room
+// does about whoever is standing in it: every body here has vitals, wherever it
+// wakes up, and mends on the same tick, wherever it has got to.
+
+// How one attempt on a player's vitals ended, in the three answers its callers
+// act on. A fault is carried rather than thrown because they need different
+// things from it: a join has one player and raises it at once, while a tick
+// still has everybody else to heal and has to hold it until the walk is over.
+type VitalsStep =
+  | { status: 'settled' }
+  | { status: 'gone' }
+  | { status: 'faulty'; message: string };
+
+function stepAfterWrite(playerId: string, result: SetValueResult): VitalsStep {
+  switch (result.status) {
+    case 'set':
+      return { status: 'settled' };
+
+    case 'no-target':
+      // They disconnected before this reached them, which is ordinary. There is
+      // nobody left to set anything up for.
+      return { status: 'gone' };
+
+    case 'invalid-key':
+    case 'invalid-value':
+      // Nothing a player did can produce either: the key and the shape are both
+      // this world's own. Reported so the engine's hook containment logs it with
+      // the hook's name, where the creator will see it.
+      return {
+        status: 'faulty',
+        message: `Could not store vitals for ${playerId}: ${result.status}`,
+      };
+
+    default: {
+      // Unreachable while every member has a case above, and the assignment is
+      // what turns the next member added to the contract into a compile error
+      // here rather than somebody quietly left without health. A fault and not a
+      // throw, because this file runs type-stripped and a tick must survive it.
+      const unreported: never = result;
+      return {
+        status: 'faulty',
+        message: `Unhandled value result: ${JSON.stringify(unreported)}`,
+      };
+    }
+  }
+}
+
+function stepAfterPublish(playerId: string, result: SetStatsResult): VitalsStep {
+  switch (result.status) {
+    case 'set':
+      return { status: 'settled' };
+
+    case 'no-target':
+      // Gone before the publish. Their value is kept and the next join publishes
+      // it, so nothing is lost by stopping here.
+      return { status: 'gone' };
+
+    case 'invalid-stats':
+      // The guard admits only what the engine accepts, so reaching this means
+      // the two have drifted apart, which is a mistake in this world's code.
+      return {
+        status: 'faulty',
+        message: `Could not publish vitals for ${playerId}: ${result.status}`,
+      };
+
+    default: {
+      // The same compile-time check as the write above, for this union.
+      const unreported: never = result;
+      return {
+        status: 'faulty',
+        message: `Unhandled stats result: ${JSON.stringify(unreported)}`,
+      };
+    }
+  }
+}
 
 // The vitals this player enters with, or undefined if they left before any could
 // be settled. A returning player keeps what is stored, wounds included, because
@@ -26,32 +106,45 @@ function settleVitals(playerId: string, engine: IEngineAPI): Vitals | undefined 
   }
 
   const fresh: Vitals = { health: STARTING_HEALTH, maxHealth: STARTING_MAX_HEALTH };
-  const result = writeVitals(playerId, fresh, engine);
+  const step = stepAfterWrite(playerId, writeVitals(playerId, fresh, engine));
 
-  switch (result.status) {
-    case 'set':
-      return fresh;
-
-    case 'no-target':
-      // They disconnected before the hook reached them, which is ordinary.
-      // There is nobody left to set anything up for.
-      return undefined;
-
-    case 'invalid-key':
-    case 'invalid-value':
-      // Nothing a player did can produce either: the key and the shape are both
-      // this world's own. Thrown so the engine's hook containment logs it with
-      // the hook's name, where the creator will see it, and the join carries on.
-      throw new Error(`Could not store vitals for ${playerId}: ${result.status}`);
-
-    default: {
-      // Unreachable while every member has a case above, and the assignment is
-      // what turns the next member added to the contract into a compile error
-      // here rather than a join that quietly leaves somebody without health.
-      const unreported: never = result;
-      throw new Error(`Unhandled value result: ${JSON.stringify(unreported)}`);
-    }
+  if (step.status === 'faulty') {
+    throw new Error(step.message);
   }
+
+  return step.status === 'settled' ? fresh : undefined;
+}
+
+// One player's share of a tick. A player with no readable vitals is left alone:
+// the guard refusing a value is no licence to invent one, and the next join is
+// what replaces it.
+//
+// Compared after the ceiling is applied rather than checked against it first, so
+// the one test covers a body at full health and a number too large for the
+// addition to change it. Either way nothing moved, and nothing moved must cost no
+// write: a set marks the value for the next autosave, so healing the healthy
+// would have an idle world saving every player forever.
+function regenerate(playerId: string, engine: IEngineAPI): VitalsStep {
+  const vitals = readVitals(playerId, engine);
+
+  if (vitals === undefined) {
+    return { status: 'settled' };
+  }
+
+  const health = Math.min(vitals.maxHealth, vitals.health + HEALTH_PER_TICK);
+
+  if (health === vitals.health) {
+    return { status: 'settled' };
+  }
+
+  const healed: Vitals = { health, maxHealth: vitals.maxHealth };
+  const written = stepAfterWrite(playerId, writeVitals(playerId, healed, engine));
+
+  if (written.status !== 'settled') {
+    return written;
+  }
+
+  return stepAfterPublish(playerId, publishVitals(playerId, healed, engine));
 }
 
 const world: IWorldDef = {
@@ -62,27 +155,39 @@ const world: IWorldDef = {
       return;
     }
 
-    const result = publishVitals(playerId, vitals, engine);
+    const step = stepAfterPublish(playerId, publishVitals(playerId, vitals, engine));
 
-    switch (result.status) {
-      case 'set':
-        return;
+    if (step.status === 'faulty') {
+      throw new Error(step.message);
+    }
+  },
 
-      case 'no-target':
-        // Gone between the write and the publish. Their value is kept and the
-        // next join publishes it, so nothing is lost by stopping here.
-        return;
+  // Silent: the health bar moving is the whole of what a player needs to see,
+  // and a line every tick for as long as they are hurt would bury everything
+  // else in their log.
+  onPulse(pulse, engine) {
+    if (!completesPeriod(pulse, TICK_PULSES)) {
+      return;
+    }
 
-      case 'invalid-stats':
-        // The guard admits only what the engine accepts, so reaching this means
-        // the two have drifted apart, which is a mistake in this world's code.
-        throw new Error(`Could not publish vitals for ${playerId}: ${result.status}`);
+    const faultyIds: string[] = [];
+    const messages: string[] = [];
 
-      default: {
-        // The same compile-time check as the write above, for this union.
-        const unreported: never = result;
-        throw new Error(`Unhandled stats result: ${JSON.stringify(unreported)}`);
+    for (const { id } of engine.getPlayers()) {
+      const step = regenerate(id, engine);
+
+      if (step.status === 'faulty') {
+        faultyIds.push(id);
+        messages.push(step.message);
       }
+    }
+
+    // Once and after the walk, so that a mistake showing up on one player costs
+    // nobody else their healing and the log gets one line per tick, not one each.
+    if (faultyIds.length > 0) {
+      throw new Error(
+        `Could not regenerate health for ${faultyIds.join(', ')}: ${messages.join('; ')}`,
+      );
     }
   },
 };
