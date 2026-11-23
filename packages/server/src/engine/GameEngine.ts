@@ -30,6 +30,7 @@ import { createWho } from '../commands/session/who.js';
 import { isHookRunning } from '../entities/entity-hooks.js';
 import { Item } from '../entities/Item.js';
 import type { Player } from '../entities/Player.js';
+import type { Room } from '../entities/Room.js';
 import type { ILogger } from '../logging/logger.js';
 import { consoleLogger } from '../logging/logger.js';
 import { ConnectionHandler } from '../net/ConnectionHandler.js';
@@ -1148,10 +1149,26 @@ export class GameEngine implements IEngineAPI {
       return { status: 'broken-world' };
     }
 
-    // Below every failure above and above every change below, which is both
-    // halves of when a farewell is owed: the move is certain from here, so a
-    // no-exit or a dangling exit never says goodbye for a player who did not
-    // go, and nothing has moved yet, so the hook still finds them in the
+    const room = this.relocate(connections, player, origin, destination, options);
+
+    return { status: 'moved', room };
+  }
+
+  // The steps of a move that do not depend on how the destination was chosen,
+  // which is why they stand apart from the exit resolution in performMove. The
+  // handler is a parameter because the caller has already narrowed it. Answers
+  // with the state it sent, leaving the result type to the caller.
+  private relocate(
+    connections: ConnectionHandler,
+    player: Player,
+    origin: Room,
+    destination: Room,
+    options: MoveOptions | undefined,
+  ): IRoomState {
+    // Past every failure the caller answers and above every change below, which
+    // is both halves of when a farewell is owed: the move is certain from here,
+    // so a no-exit or a dangling exit never says goodbye for a player who did
+    // not go, and nothing has moved yet, so the hook still finds them in the
     // origin's occupant list, which is where a room's messages find them
     // (§8.1).
     origin.runLeaveHook(player.id, this, this.logger);
@@ -1160,15 +1177,15 @@ export class GameEngine implements IEngineAPI {
     destination.addPlayer(player.id);
     player.currentRoomId = destination.id;
 
-    // Below the three lines that moved them and below every failure above, so
-    // only a move that actually happened is written: a no-exit or a dangling
-    // exit left the player where they were, and a row saying otherwise would
-    // put them through a wall at the next start.
+    // Below the three lines that moved them and past every failure the caller
+    // answers, so only a move that actually happened is written: a no-exit or a
+    // dangling exit left the player where they were, and a row saying otherwise
+    // would put them through a wall at the next start.
     //
-    // Queued rather than awaited, because this method is synchronous by
-    // contract and every command in game/ depends on that. What it costs is
-    // named in WriteQueue's own comment: a failure here is logged with the two
-    // ids, and until the next start memory and storage disagree about one room.
+    // Queued rather than awaited, because a move is synchronous by contract and
+    // every command in game/ depends on that. What it costs is named in
+    // WriteQueue's own comment: a failure here is logged with the two ids, and
+    // until the next start memory and storage disagree about one room.
     this.writes?.enqueue(
       'players.setRoom',
       { player: player.id, room: destination.id },
@@ -1231,7 +1248,7 @@ export class GameEngine implements IEngineAPI {
     // narrating after this line, and no command could put itself in front of it.
     destination.runEnterHook(player.id, this, this.logger);
 
-    return { status: 'moved', room };
+    return room;
   }
 
   // Everything the hooks of one pulse asked for, carried out at the start of
@@ -1423,7 +1440,7 @@ export class GameEngine implements IEngineAPI {
   // instances to their rooms, carried ones to the sessions and to the offline
   // keeping — and every question they answer is a memory read: nothing here
   // ever asks the store where anything is. Two of them also change that
-  // mirror, and they change it in performMove's order — memory first, then the
+  // mirror, and they change it in relocate's order — memory first, then the
   // row behind it handed to the queue, then the people who can see the
   // difference told. The store is written through and never read back, which
   // is what lets these stay synchronous by contract like everything else on
