@@ -970,6 +970,11 @@ export class GameEngine implements IEngineAPI {
     this.connections?.sendToRoom(roomId, { type: 'game:output', data: output });
   }
 
+  // Not copied here: listPlayers already builds a fresh array on every call.
+  getPlayers(): IPlayerPublic[] {
+    return this.connections?.listPlayers() ?? [];
+  }
+
   // The three readers below answer undefined rather than throwing, and the
   // reason is the caller: a world-authored command runs an unknown time after
   // the input that asked for it, and the player who typed it may already be
