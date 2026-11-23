@@ -143,4 +143,13 @@ export interface IWorldDef {
   // not run when a player reconnects and takes over their own live session,
   // because that player never left.
   onPlayerJoin?: (playerId: string, engine: IEngineAPI) => void;
+  // Runs once per engine pulse for the world as a whole, with no player
+  // attached, whether or not anyone is connected. Within a pulse, moves
+  // scheduled by earlier hooks are carried out first, then this hook, then
+  // each room's onPulse. A move requested from inside it is deferred and
+  // lands on the next pulse, as with every hook. It is the place for a rhythm
+  // that belongs to the world rather than to one room, such as a day and night
+  // cycle. The pulse number is the same one rooms receive, so periods
+  // measured against it stay in step.
+  onPulse?: (pulse: number, engine: IEngineAPI) => void;
 }

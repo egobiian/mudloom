@@ -733,14 +733,22 @@ export class GameEngine implements IEngineAPI {
     this.pulseTimer = setInterval(() => {
       this.pulseCount += 1;
 
-      // Before the rooms' own hooks below, and that order is the deferral
-      // itself rather than a preference. An onPulse goes through the same
-      // containment every other hook does, so a move it asks for is deferred
-      // like every other — and drained after the hooks, it would be carried
-      // out in the very pulse that asked for it, which is the deferral not
-      // happening. Drained first, what this pulse's hooks schedule waits for
-      // the next one, exactly as what the last pulse's did waited for this.
+      // Before every onPulse below, the world's and the rooms' alike, and that
+      // order is the deferral itself rather than a preference. An onPulse goes
+      // through the same containment every other hook does, so a move it asks
+      // for is deferred like every other — and drained after the hooks, it
+      // would be carried out in the very pulse that asked for it, which is the
+      // deferral not happening. Drained first, what this pulse's hooks schedule
+      // waits for the next one, exactly as what the last pulse's did waited for
+      // this.
       this.drainScheduledMoves();
+
+      // The world before its rooms, so that anything the world changes on this
+      // beat is already true when a room's hook reads it. The drain has already
+      // run, so a move this hook asks for lands on the next pulse. A throw is
+      // contained on the other side of runPulseHook and costs the world its own
+      // beat only: the rooms below still pulse.
+      this.world.runPulseHook(this.pulseCount, this, this.logger);
 
       // Only the rooms that declared a hook, in the order they loaded, and both
       // halves are the world manager's doing: it collected them once at load,
