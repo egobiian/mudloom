@@ -959,7 +959,7 @@ export default {
     readonly message: string;
   }
 
-  async function boot(failFindFor?: string): Promise<{
+  async function boot(failFindFor?: string, grace: number = LONG_GRACE): Promise<{
     engine: GameEngine;
     transport: ThrowingTransport;
     errors: LoggedError[];
@@ -996,7 +996,7 @@ export default {
       stores: { players, items: inner.items, open: () => inner.open(), close: () => inner.close() },
       transports: [transport],
       pulseMs: PULSE_MS,
-      reconnectGracePulses: LONG_GRACE,
+      reconnectGracePulses: grace,
     });
     stoppers.push(() => engine.stop());
     await engine.loadWorld();
@@ -1101,5 +1101,117 @@ export default {
     expect(lines(observer).filter((line) => line === 'left:Ada')).toHaveLength(1);
     expect(engine.getPlayers().map((player) => player.username)).toEqual(['Bea']);
     expect(engine.getRoom('hub')?.players.map((player) => player.username)).toEqual(['Bea']);
+  });
+
+  describe('a takeover whose old connection cannot be closed', () => {
+    function welcomeIdOf(connection: FakeConnection): string {
+      const welcome = connection.sent.find((message) => message.type === 'game:welcome');
+      if (welcome === undefined || welcome.type !== 'game:welcome') {
+        throw new Error('Expected a game:welcome.');
+      }
+      return welcome.data.playerId;
+    }
+
+    function commandLines(connection: FakeConnection): string[] {
+      return lines(connection).filter((line) => line.startsWith('mood:'));
+    }
+
+    async function reclaim(
+      mode: 'throw' | 'report-then-throw',
+      grace: number = LONG_GRACE,
+    ): Promise<{
+      engine: GameEngine;
+      transport: ThrowingTransport;
+      errors: LoggedError[];
+      observer: FakeConnection;
+      oldConnection: FakeConnection;
+      newConnection: FakeConnection;
+      adaId: string;
+      unhandled: unknown;
+    }> {
+      const { engine, transport, errors } = await boot(undefined, grace);
+      const observer = listener(transport, 'Bea');
+      const oldConnection = listener(transport, 'Ada');
+      await settle();
+      const adaId = welcomeIdOf(oldConnection);
+      oldConnection.closeMode = mode;
+
+      const newConnection = transport.connect();
+      newConnection.mute = true;
+      const unhandled = await unhandledDuring(async () => {
+        transport.deliver(newConnection, { type: 'player:join', username: 'Ada', resumeId: adaId });
+        await settle();
+      });
+      return { engine, transport, errors, observer, oldConnection, newConnection, adaId, unhandled };
+    }
+
+    it('attaches the player to the new connection and tears nothing down when close throws', async () => {
+      const { engine, transport, errors, observer, oldConnection, newConnection, adaId, unhandled } =
+        await reclaim('throw');
+
+      expect(unhandled).toBeUndefined();
+      expect(newConnection.sent.some((message) => message.type === 'game:welcome')).toBe(true);
+      expect(welcomeIdOf(newConnection)).toBe(adaId);
+      expect(engine.getPlayers().map((player) => player.username).sort()).toEqual(['Ada', 'Bea']);
+      expect(engine.getRoom('hub')?.players.map((player) => player.id)).toContain(adaId);
+
+      expect(lines(observer)).not.toContain('left:Ada');
+      expect(lines(observer)).not.toContain('world-left:Ada');
+      expect(errors).toHaveLength(1);
+
+      const oldSeen = oldConnection.sent.length;
+      transport.deliver(newConnection, { type: 'player:command', input: 'mood' });
+      transport.deliver(oldConnection, { type: 'player:command', input: 'mood' });
+      engine.sendTo(adaId, { type: 'system', content: 'ping-after-takeover' });
+      await settle();
+
+      expect(commandLines(newConnection)).toHaveLength(1);
+      expect(lines(newConnection)).toContain('ping-after-takeover');
+      expect(oldConnection.sent.length).toBe(oldSeen);
+    });
+
+    it('keeps the session when the old connection reports its death and then throws', async () => {
+      const { engine, errors, observer, newConnection, adaId, unhandled } =
+        await reclaim('report-then-throw');
+
+      expect(unhandled).toBeUndefined();
+      expect(newConnection.sent.some((message) => message.type === 'game:welcome')).toBe(true);
+      expect(welcomeIdOf(newConnection)).toBe(adaId);
+      expect(engine.getPlayers().map((player) => player.username).sort()).toEqual(['Ada', 'Bea']);
+      expect(lines(observer)).not.toContain('left:Ada');
+      expect(lines(observer)).not.toContain('world-left:Ada');
+      expect(errors).toHaveLength(1);
+    });
+
+    it('ends normally when the new connection drops with no grace: one onLeave, and the name is free', async () => {
+      const { engine, transport, observer, newConnection, unhandled } = await reclaim('throw', 0);
+      expect(unhandled).toBeUndefined();
+
+      newConnection.close();
+      await settle();
+
+      expect(lines(observer).filter((line) => line === 'left:Ada')).toHaveLength(1);
+      expect(engine.getPlayers().map((player) => player.username)).toEqual(['Bea']);
+
+      const fresh = listener(transport, 'Ada');
+      await settle();
+      expect(rejectionOf2(fresh)).toBeUndefined();
+      expect(fresh.sent.some((message) => message.type === 'game:welcome')).toBe(true);
+    });
+
+    it('holds the session when the new connection drops with a grace, and it can be reclaimed again', async () => {
+      const { engine, transport, observer, newConnection, adaId, unhandled } = await reclaim('throw');
+      expect(unhandled).toBeUndefined();
+
+      newConnection.close();
+      await settle();
+      expect(lines(observer)).not.toContain('left:Ada');
+      expect(engine.getPlayers().map((player) => player.username).sort()).toEqual(['Ada', 'Bea']);
+
+      const again = listener(transport, 'Ada');
+      await settle();
+      expect(welcomeIdOf(again)).toBe(adaId);
+      expect(lines(observer)).not.toContain('left:Ada');
+    });
   });
 });

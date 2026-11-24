@@ -868,7 +868,18 @@ export class ConnectionHandler {
     // very wire that connection used, and closing it could cut the session this
     // call is in the middle of rescuing.
     if (!wasHeld) {
-      previous.close();
+      // Contained, because the player has already left the connection index: a
+      // throw here would strand them with no connection and no hold, so nothing
+      // could ever end the session and the name would stay taken.
+      try {
+        previous.close();
+      } catch (error) {
+        this.logger.error('The previous connection could not be closed on a takeover', {
+          player: player.username,
+          connection: previous.id,
+          error: messageOf(error),
+        });
+      }
     }
 
     player.attach(connection);
