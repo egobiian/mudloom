@@ -189,6 +189,9 @@ interface HarnessOptions {
   // resolved: the slow store the queue's coalescing exists for.
   gate?: Deferred;
   stores?: IStores;
+  // While `failing` is true every setValue is recorded and then rejected, and
+  // flipping it back is how a store recovers.
+  failure?: { failing: boolean };
 }
 
 function welcomeIdOf(message: ServerMessage | undefined): string {
@@ -218,6 +221,9 @@ async function buildHarness(options: HarnessOptions = {}): Promise<Harness> {
       writes.push({ playerId, key, value });
       if (gate !== undefined) {
         await gate.promise;
+      }
+      if (options.failure?.failing === true) {
+        throw new Error('the store failed on purpose');
       }
       await rawStores.players.setValue(playerId, key, value);
     },
@@ -849,6 +855,134 @@ describe('autosave', () => {
         await harness.engine.stop();
       }
     }
+  });
+});
+
+describe('a write the store refused', () => {
+  beforeEach(() => {
+    clock.reset();
+  });
+
+  async function tick(ms: number): Promise<void> {
+    clock.advance(ms);
+    await settle();
+  }
+
+  const EVERY = 1_000;
+
+  it('is retried on the next interval after one failure, with nothing set again, and the store ends up holding it', async () => {
+    const failure = { failing: true };
+    await withHarness({ valueFlushMs: EVERY, failure }, async (harness) => {
+      const { id } = await harness.join('Ada');
+      harness.engine.setPlayerValue(id, 'k', 'v');
+      await tick(EVERY);
+      expect(harness.writes).toHaveLength(1);
+      expect(await storedValue(harness, id, 'k')).toBeUndefined();
+
+      failure.failing = false;
+      await tick(EVERY);
+
+      expect(harness.writes).toHaveLength(2);
+      expect(harness.writes.at(-1)).toEqual({ playerId: id, key: 'k', value: 'v' });
+      expect(await storedValue(harness, id, 'k')).toBe('v');
+    });
+  });
+
+  it('is attempted exactly once per interval against a store that keeps failing', async () => {
+    const failure = { failing: true };
+    await withHarness({ valueFlushMs: EVERY, failure }, async (harness) => {
+      const { id } = await harness.join('Ada');
+      harness.engine.setPlayerValue(id, 'k', 'v');
+
+      for (let interval = 1; interval <= 5; interval += 1) {
+        await tick(EVERY);
+        expect(harness.writes).toHaveLength(interval);
+      }
+    });
+  });
+
+  it('retries with the newest value, in one call, when the key was set again after the failure', async () => {
+    const failure = { failing: true };
+    await withHarness({ valueFlushMs: EVERY, failure }, async (harness) => {
+      const { id } = await harness.join('Ada');
+      harness.engine.setPlayerValue(id, 'k', 'old');
+      await tick(EVERY);
+      expect(harness.writes).toHaveLength(1);
+
+      failure.failing = false;
+      harness.engine.setPlayerValue(id, 'k', 'mid');
+      harness.engine.setPlayerValue(id, 'k', 'newest');
+      await tick(EVERY);
+
+      expect(harness.writes).toHaveLength(2);
+      expect(harness.writes.at(-1)).toEqual({ playerId: id, key: 'k', value: 'newest' });
+      expect(await storedValue(harness, id, 'k')).toBe('newest');
+    });
+  });
+
+  it('is still retried by the next autosave after the player has left', async () => {
+    const failure = { failing: true };
+    await withHarness({ valueFlushMs: EVERY, failure }, async (harness) => {
+      const ada = await harness.join('Ada');
+      harness.engine.setPlayerValue(ada.id, 'k', 'v');
+      await tick(EVERY);
+
+      ada.client.close();
+      await settle();
+      expect(harness.engine.getPlayers()).toEqual([]);
+
+      failure.failing = false;
+      await tick(EVERY);
+
+      expect(await storedValue(harness, ada.id, 'k')).toBe('v');
+    });
+  });
+
+  it('is attempted once per dirty key in the final flush of stop, which neither hangs nor calls the store afterwards, and the next run does not retry it', async () => {
+    const failure = { failing: true };
+    const harness = await buildHarness({ valueFlushMs: EVERY, failure });
+    let restarted = false;
+    try {
+      const ada = await harness.join('Ada');
+      harness.engine.setPlayerValue(ada.id, 'k', 'v');
+      ada.client.close();
+      await settle();
+      const beforeStop = harness.writes.length;
+
+      await harness.engine.stop();
+
+      const final = harness.writes.slice(beforeStop);
+      expect(final.map((write) => write.key).sort()).toEqual(['k', 'left-from']);
+      const afterStop = harness.writes.length;
+      await settle();
+      await tick(EVERY * 3);
+      expect(harness.writes).toHaveLength(afterStop);
+
+      failure.failing = false;
+      await harness.engine.start();
+      restarted = true;
+      await tick(EVERY * 3);
+
+      expect(harness.writes).toHaveLength(afterStop);
+      expect(await storedValue(harness, ada.id, 'k')).toBeUndefined();
+    } finally {
+      if (restarted) {
+        await harness.engine.stop();
+      }
+    }
+  });
+
+  it('is not repeated on later idle intervals once it succeeded', async () => {
+    await withHarness({ valueFlushMs: EVERY }, async (harness) => {
+      const { id } = await harness.join('Ada');
+      harness.engine.setPlayerValue(id, 'k', 'v');
+      await tick(EVERY);
+      expect(harness.writes).toHaveLength(1);
+
+      await tick(EVERY * 5);
+      expect(harness.writes).toHaveLength(1);
+      expect(await storedValue(harness, id, 'k')).toBe('v');
+    });
   });
 });
 

@@ -251,10 +251,10 @@ export class GameEngine implements IEngineAPI {
   // value is frozen, which is what lets a reader be handed it without a copy.
   private readonly playerValues = new Map<string, Map<string, JsonValue>>();
   // The (player, key) pairs changed in memory since they were last handed to the
-  // queue. A set only marks one of these, which is what keeps a world changing a
-  // value on every pulse off the disk until the next flush. Nested rather than
-  // one set of joined strings, because a key is the world's to choose and no
-  // separator is safe from it.
+  // queue, or whose write failed. A set only marks one of these, which is what
+  // keeps a world changing a value on every pulse off the disk until the next
+  // flush. Nested rather than one set of joined strings, because a key is the
+  // world's to choose and no separator is safe from it.
   private readonly dirtyValues = new Map<string, Set<string>>();
   // The pairs with a write already in the queue, nested for the same reason.
   // That write reads the latest value when its turn comes, so a flush finding
@@ -1876,7 +1876,24 @@ export class GameEngine implements IEngineAPI {
         return;
       }
 
-      await this.stores.players.setValue(playerId, key, latest);
+      try {
+        await this.stores.players.setValue(playerId, key, latest);
+      } catch (error) {
+        // Marked again and left for the next flush, because the mark was consumed
+        // to queue this write and storage would otherwise stay behind until the
+        // world happened to set this key again. Never retried from here: one
+        // attempt per interval is what a store that stays down costs, and stop()
+        // drains this queue once and discards the marks without waiting on it.
+        const dirtyKeys = this.dirtyValues.get(playerId);
+        if (dirtyKeys === undefined) {
+          this.dirtyValues.set(playerId, new Set([key]));
+        } else {
+          dirtyKeys.add(key);
+        }
+
+        // Rethrown so the queue reports it like any other failed write.
+        throw error;
+      }
     });
   }
 
