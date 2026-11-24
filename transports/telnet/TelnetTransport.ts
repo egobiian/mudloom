@@ -60,6 +60,12 @@ const DEFAULT_MAX_LINE_BYTES = 4096;
 // label would send the cursor back and overprint the stats before it.
 const LINE_BREAKS = /[\r\n\v\f\u0085\u2028\u2029]+/g;
 
+// What must not reach a terminal, which would act on it instead of printing it:
+// the C0 controls, DEL and the C1 range, where U+009B alone opens an escape
+// sequence on a UTF-8 terminal. TAB and line feeds are text, and a carriage return
+// is kept only as the first half of a CR LF.
+const TERMINAL_CONTROLS = /\r(?!\n)|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g;
+
 // This transport's own configuration. Two fields, and both are the protocol's:
 // nothing here belongs to the engine, which has no port and no opinion about
 // how long a line may be.
@@ -507,7 +513,12 @@ class TelnetConnection implements IPlayerConnection {
       // multi-paragraph description is one GameOutput — and they go out as
       // CR LF like every ending this file writes itself, for the reason the
       // EOL constant gives: a bare LF staircases a terminal left in raw mode.
-      this.socket.write(`${text.replace(/\r?\n/g, EOL)}${EOL}`);
+      //
+      // Controls come out here because every line passes through this call, and
+      // not all of it is the creator's: what one player says reaches another's
+      // terminal, where an escape sequence would be obeyed.
+      const printable = text.replace(TERMINAL_CONTROLS, '');
+      this.socket.write(`${printable.replace(/\r?\n/g, EOL)}${EOL}`);
     } catch (error) {
       // (4) send() never throws, and a socket is somewhere a write genuinely
       // can fail — unlike an array append, this has a kernel and a peer under

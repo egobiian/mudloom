@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createConnection } from 'node:net';
 import type { Socket as NetSocket } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -10,6 +10,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import type {
   ChatMessage,
   GameOutput,
+  IItemPublic,
   IRoomState,
   JoinRejection,
   PlayerNotification,
@@ -29,6 +30,7 @@ import type {
   ClientMessage,
   IPlayerConnection,
   ITransportHost,
+  ServerMessage,
 } from '../packages/server/src/net/transport.ts';
 import { makeSqliteStores } from '../storage/src/index.ts';
 // The three implementations under test, each imported by its real .ts
@@ -552,5 +554,239 @@ describe('SocketIOTransport: a client that leaves its namespace and keeps the wi
 
     second.send(output('STILL-ALIVE'));
     await until(() => wire.framesContaining('STILL-ALIVE').length === 1, 'new session output');
+  });
+});
+
+// ── TelnetTransport: what bytes reach a terminal ─────
+
+// Everything below asserts on the raw bytes a real node:net client receives,
+// never on a decoded string: the point is which bytes a terminal is handed.
+
+const TELNET_PROMPT = 'Connected. Type a name to join.\r\n';
+const ESC = 0x1b;
+
+class RawTelnetClient {
+  private readonly chunks: Buffer[] = [];
+  private readonly socket: NetSocket;
+
+  constructor(port: number) {
+    this.socket = createConnection({ port, host: '127.0.0.1' });
+    this.socket.on('data', (chunk: Buffer) => this.chunks.push(chunk));
+    this.socket.on('error', () => {});
+  }
+
+  bytes(): Buffer {
+    return Buffer.concat(this.chunks);
+  }
+
+  // Latin-1 so one byte is one character: a search for a marker never depends
+  // on how a multi-byte sequence decodes.
+  includes(text: string): boolean {
+    return this.bytes().toString('latin1').includes(text);
+  }
+
+  write(text: string): void {
+    this.socket.write(text, 'utf8');
+  }
+
+  close(): void {
+    this.socket.destroy();
+  }
+}
+
+function sendOutput(connection: IPlayerConnection, content: string): void {
+  connection.send({ type: 'game:output', data: { type: 'narrative', content } });
+}
+
+describe('TelnetTransport: what a terminal is handed', () => {
+  const clients: RawTelnetClient[] = [];
+  const cleanups: Array<() => Promise<void>> = [];
+
+  afterEach(async () => {
+    for (const client of clients.splice(0)) {
+      client.close();
+    }
+    for (const cleanup of cleanups.splice(0).reverse()) {
+      await cleanup();
+    }
+  });
+
+  async function startStubbed(): Promise<{ host: StubHost; port: number }> {
+    const transport = new TelnetTransport({ port: 0 });
+    const host = makeStubHost();
+    await transport.start(host);
+    cleanups.push(() => transport.stop());
+    return { host, port: requireBoundTelnetPort(transport) };
+  }
+
+  // Joins one client against the stub host and hands back its connection.
+  async function joinStubbed(): Promise<{ client: RawTelnetClient; connection: IPlayerConnection }> {
+    const { host, port } = await startStubbed();
+    const client = new RawTelnetClient(port);
+    clients.push(client);
+    await until(() => client.includes(TELNET_PROMPT), 'the prompt');
+    client.write('Tester\n');
+    await until(() => host.connections.length === 1, 'join delivered');
+    const connection = host.connections[0];
+    if (connection === undefined) {
+      throw new Error('The host never received the join.');
+    }
+    return { client, connection };
+  }
+
+  // Sends every message and then a marker, waits for the marker to arrive, and
+  // returns the raw bytes in between: everything this transport wrote for them
+  // and nothing else.
+  async function bytesFor(messages: readonly ServerMessage[]): Promise<Buffer> {
+    const { client, connection } = await joinStubbed();
+    for (const message of messages) {
+      connection.send(message);
+    }
+    sendOutput(connection, 'END-MARKER');
+    await until(() => client.includes('END-MARKER\r\n'), 'the marker');
+    const all = client.bytes();
+    return all.subarray(Buffer.byteLength(TELNET_PROMPT), all.length - Buffer.byteLength('END-MARKER\r\n'));
+  }
+
+  const output = (content: string): ServerMessage => ({
+    type: 'game:output',
+    data: { type: 'narrative', content },
+  });
+
+  function expectNoByte(bytes: Buffer, value: number): void {
+    expect(bytes.indexOf(value), `byte 0x${value.toString(16)} at this offset`).toBe(-1);
+  }
+
+  it('delivers none of the control characters in world text, and the printable text around them intact', async () => {
+    const bytes = await bytesFor([output('A\x1b[2JB\x07C\x08D\x00E\x7fF\u009bG')]);
+
+    for (const control of [ESC, 0x07, 0x08, 0x00, 0x7f]) {
+      expectNoByte(bytes, control);
+    }
+    expect(bytes.includes(Buffer.from([0xc2, 0x9b]))).toBe(false);
+    expect(bytes.toString('utf8')).toBe('A[2JBCDEFG\r\n');
+  });
+
+  it('strips an escape sequence from every path a line is rendered through', async () => {
+    const seq = '\x1b[31m';
+    const item = (name: string): IItemPublic => ({ id: `i-${name}`, protoId: 'p', name: `${seq}${name}` });
+    const room: IRoomState = {
+      id: 'r',
+      name: `${seq}room-name`,
+      description: `${seq}room-description`,
+      exits: [`${seq}exit-name`],
+      players: [{ id: 'p1', username: `${seq}occupant` }],
+      npcs: [{ id: 'n1', kind: 'npc', protoId: 'n1', name: `${seq}npc-name` }],
+      enemies: [{ id: 'e1', kind: 'enemy', protoId: 'e1', name: `${seq}enemy-name` }],
+      items: [item('floor-item')],
+    };
+    const bytes = await bytesFor([
+      {
+        type: 'game:welcome',
+        data: { room, playerId: 'p1', protocol: PROTOCOL_VERSION, message: `${seq}welcome-text` },
+      },
+      { type: 'room:update', data: { ...room, detail: `${seq}room-detail` } },
+      { type: 'inventory:update', data: [item('carried-item')] },
+      { type: 'player:stats', data: [{ id: 's', label: `${seq}stat-label`, value: 1 }] },
+      { type: 'room:playerJoined', data: { player: { id: 'p2', username: `${seq}arriver` }, origin: `${seq}from-room` } },
+      { type: 'room:playerLeft', data: { player: { id: 'p2', username: `${seq}leaver` }, destination: `${seq}to-room` } },
+      { type: 'room:chat', data: { from: `${seq}chat-from`, message: `${seq}chat-message`, timestamp: 0 } },
+      { type: 'game:output', data: { type: 'dialogue', from: `${seq}output-from`, content: `${seq}output-content` } },
+      { type: 'game:rejected', data: { reason: 'invalid-name', detail: `${seq}rejection-detail` } },
+    ]);
+
+    expectNoByte(bytes, ESC);
+    const text = bytes.toString('utf8');
+    for (const word of [
+      'room-name', 'room-description', 'room-detail', 'exit-name', 'occupant', 'npc-name', 'enemy-name',
+      'floor-item', 'carried-item', 'stat-label', 'arriver', 'from-room', 'leaver', 'to-room',
+      'chat-from', 'chat-message', 'output-from', 'output-content', 'welcome-text', 'rejection-detail',
+    ]) {
+      expect(text).toContain(`[31m${word}`);
+    }
+  });
+
+  it('does not let a lone carriage return reach the client', async () => {
+    const bytes = await bytesFor([output('abc\rXYZ')]);
+
+    for (const [index, byte] of bytes.entries()) {
+      if (byte === 0x0d) {
+        expect(bytes[index + 1]).toBe(0x0a);
+      }
+    }
+    expect(bytes.toString('utf8')).toBe('abcXYZ\r\n');
+  });
+
+  it('delivers line breaks as CR LF, keeps paragraphs, and ends every line in exactly one CR LF', async () => {
+    const bytes = await bytesFor([
+      output('a\nb'),
+      output('a\r\nb'),
+      output('First paragraph.\n\nSecond paragraph.\nThird.'),
+      output('last'),
+    ]);
+
+    expect(bytes.toString('utf8')).toBe(
+      'a\r\nb\r\n' + 'a\r\nb\r\n' + 'First paragraph.\r\n\r\nSecond paragraph.\r\nThird.\r\n' + 'last\r\n',
+    );
+    const text = bytes.toString('latin1');
+    expect(text.includes('\r\r')).toBe(false);
+    expect(text.replace(/\r\n/g, '').includes('\n')).toBe(false);
+  });
+
+  it('delivers a tab and non-ASCII text byte-exact in UTF-8', async () => {
+    const bytes = await bytesFor([output('col1\tcol2 café ñ 龍')]);
+
+    expect(bytes.equals(Buffer.from('col1\tcol2 café ñ 龍\r\n', 'utf8'))).toBe(true);
+  });
+
+  it('does not deliver an escape byte typed by one player to a second player through say', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'mudloom-telnet-say-'));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    await mkdir(join(dir, 'rooms'), { recursive: true });
+    await mkdir(join(dir, 'commands'), { recursive: true });
+    await writeFile(
+      join(dir, 'rooms', 'hub.ts'),
+      `export default { id: 'hub', name: 'Hub', start: true, exits: {} };\n`,
+      'utf8',
+    );
+    // The real demo command, copied as it is: its type-only import is erased
+    // when the file loads.
+    await writeFile(
+      join(dir, 'commands', 'say.ts'),
+      await readFile(join(import.meta.dirname, '..', 'game', 'commands', 'say.ts'), 'utf8'),
+      'utf8',
+    );
+
+    const transport = new TelnetTransport({ port: 0 });
+    const engine = new GameEngine({
+      name: 'Telnet Say Test World',
+      gamePath: dir,
+      logger: silentLogger,
+      stores: makeSqliteStores({ dbPath: ':memory:', logger: silentLogger }),
+      transports: [transport],
+    });
+    await engine.loadWorld();
+    await engine.start();
+    cleanups.push(() => engine.stop());
+    const port = requireBoundTelnetPort(transport);
+
+    const ada = new RawTelnetClient(port);
+    const bea = new RawTelnetClient(port);
+    clients.push(ada, bea);
+    await until(() => ada.includes(TELNET_PROMPT) && bea.includes(TELNET_PROMPT), 'both prompts');
+    ada.write('Ada\n');
+    await until(() => ada.includes('Hub'), 'Ada in the room');
+    bea.write('Bea\n');
+    await until(() => bea.includes('Hub') && engine.getPlayers().length === 2, 'Bea in the room');
+
+    ada.write('say \x1b[2Jhello\x1b]0;owned\x07 \x08\x7f there END-OF-SAY\n');
+    await until(() => bea.includes('END-OF-SAY\r\n'), 'the chat line');
+
+    const heard = bea.bytes();
+    expectNoByte(heard, ESC);
+    expectNoByte(heard, 0x07);
+    expectNoByte(heard, 0x08);
+    expectNoByte(heard, 0x7f);
+    expect(heard.toString('utf8')).toContain('Ada: [2Jhello]0;owned  there END-OF-SAY\r\n');
   });
 });
