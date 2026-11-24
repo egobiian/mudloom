@@ -40,6 +40,15 @@ export interface PlayerNotification {
   destination?: string;
 }
 
+// Sent to everyone in the character's room. The list replaces what the client
+// holds for that character, and an empty list clears it. A message of its own
+// rather than a room:update because a value that changes on every hit must
+// not resend the whole room.
+export interface CharacterStatsPayload {
+  characterId: string;
+  stats: IStat[];
+}
+
 // Why a join did not happen. A union rather than a message string, so the
 // client can act on the case as well as print it. stale-client carries the
 // version the server expects, so the client can say what to do about it
@@ -63,6 +72,8 @@ export interface ServerToClientEvents {
   // The whole list, authoritative and replacing what the client holds — the
   // same rule inventory:update follows.
   'player:stats': (data: IStat[]) => void;
+  // Sent to everyone in the character's room; see CharacterStatsPayload.
+  'character:stats': (data: CharacterStatsPayload) => void;
   'room:playerJoined': (data: PlayerNotification) => void;
   'room:playerLeft': (data: PlayerNotification) => void;
   // No payload: today a session only ends because the player asked, by

@@ -493,11 +493,13 @@ export class WorldManager {
     return this.characters.get(id)?.character;
   }
 
-  // The characters outlive a run, being the loaded world, and their values do
-  // not. The engine calls this as a run begins.
-  clearCharacterValues(): void {
+  // The characters outlive a run, being the loaded world, and what a world set
+  // on them during one does not: their values and their stats. Where they stand
+  // is restoreCharacterPlacement's. The engine calls both as a run begins.
+  clearCharacterRuntimeState(): void {
     for (const { character } of this.characters.values()) {
       character.clearValues();
+      character.clearStats();
     }
   }
 

@@ -1,4 +1,11 @@
-import type { IEnemyPublic, IEngineAPI, INPCDef, INPCPublic, JsonValue } from '@mudloom/shared';
+import type {
+  IEnemyPublic,
+  IEngineAPI,
+  INPCDef,
+  INPCPublic,
+  IStat,
+  JsonValue,
+} from '@mudloom/shared';
 
 import type { ILogger } from '../logging/logger.js';
 import type { EntityHook } from './entity-hooks.js';
@@ -8,9 +15,9 @@ import { runHook } from './entity-hooks.js';
 // run changes. The authored fields never change while the game runs, and that
 // includes the room the definition starts it in: the definition is the source
 // of truth, so nothing stored can drift from it (§9.1). Where the character
-// stands now and the values the world keeps on it are runtime state, held in
-// memory only: every run of the engine puts it back in its authored room with
-// no values.
+// stands now, the values the world keeps on it and the stats it shows are
+// runtime state, held in memory only: every run of the engine puts it back in
+// its authored room with no values and no stats.
 //
 // Internal to the server, and not exported from the package: the client only
 // ever sees the INPCPublic that toPublic() builds.
@@ -48,6 +55,9 @@ export class NPC {
   // toPublic() never touches it. Every value is frozen before it arrives, which
   // is what lets getValue hand it out without a copy.
   private readonly values = new Map<string, JsonValue>();
+  // What the world chose to show about this character, and the opposite of the
+  // values above: everyone in its room is sent this list.
+  private stats: IStat[] = [];
 
   constructor(def: INPCDef) {
     this.id = def.id;
@@ -160,6 +170,22 @@ export class NPC {
     this.values.clear();
   }
 
+  // Replaces the list with a copy, so a caller keeping the array it passed in
+  // holds nothing that reaches this one.
+  setStats(stats: readonly IStat[]): void {
+    this.stats = stats.map(copyStat);
+  }
+
+  // Fresh objects and not only a fresh array: a stat is plain data with public
+  // fields, so a shallow copy would let a reader rewrite what the next is told.
+  getStats(): IStat[] {
+    return this.stats.map(copyStat);
+  }
+
+  clearStats(): void {
+    this.stats = [];
+  }
+
   // What a failed onInteract is blamed on. A method rather than a literal at
   // the call site so that Enemy can answer for itself (§8.1): the two share
   // this code, and a creator sent to the NPC class by a report about their
@@ -169,15 +195,16 @@ export class NPC {
     return 'NPC';
   }
 
-  // What this builds is an INPCPublic exactly — the base entity plus the kind,
-  // and the local below is typed as one so the compiler says so. The signature
-  // is the pair, and that is where the sibling contract shows through into this
-  // class: Enemy extends NPC, so a reference typed NPC may be holding an enemy,
-  // and IEnemyPublic is deliberately not an INPCPublic (§6.1) — an override
-  // narrowing the return to IEnemyPublic only typechecks against a declaration
-  // wide enough to contain it. Enemy's is narrow, so a caller holding an enemy
-  // gets IEnemyPublic and nothing else; a caller holding a character switches
-  // on `kind`, which is the whole reason the field is there.
+  // What this builds is an INPCPublic exactly — the base entity, the kind and
+  // any stats the world published — and the local below is typed as one so the
+  // compiler says so. The signature is the pair, and that is where the sibling
+  // contract shows through into this class: Enemy extends NPC, so a reference
+  // typed NPC may be holding an enemy, and IEnemyPublic is deliberately not an
+  // INPCPublic (§6.1) — an override narrowing the return to IEnemyPublic only
+  // typechecks against a declaration wide enough to contain it. Enemy's is
+  // narrow, so a caller holding an enemy gets IEnemyPublic and nothing else; a
+  // caller holding a character switches on `kind`, which is the whole reason
+  // the field is there.
   //
   // Built as a fresh literal rather than spread from `this`, the way
   // Room.toState() builds its own — and here the spread would do real damage
@@ -202,7 +229,24 @@ export class NPC {
     if (this.image !== undefined) {
       npc.image = this.image;
     }
+    // Only a list with something in it, so a character showing nothing has no
+    // key at all rather than an empty one.
+    const stats = this.getStats();
+    if (stats.length > 0) {
+      npc.stats = stats;
+    }
 
     return npc;
   }
+}
+
+// Field by field, with max assigned only when there is one: under
+// exactOptionalPropertyTypes an absent max and one holding undefined are
+// different things, and only the first is an IStat.
+function copyStat(stat: IStat): IStat {
+  const copy: IStat = { id: stat.id, label: stat.label, value: stat.value };
+  if (stat.max !== undefined) {
+    copy.max = stat.max;
+  }
+  return copy;
 }

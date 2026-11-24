@@ -97,8 +97,9 @@ export type DropResult =
   | { status: 'no-player' }
   | { status: 'broken-world' };
 
-// What became of an attempted setPlayerStats. no-target is a player who is
-// not connected; invalid-stats is a list the engine refused, and nothing was
+// What became of an attempted setPlayerStats or setCharacterStats. no-target
+// is a player who is not connected, or a character id the world does not
+// have; invalid-stats is a list the engine refused, and nothing was
 // changed.
 export type SetStatsResult =
   | { status: 'set' }
@@ -243,6 +244,13 @@ export interface IEngineAPI {
   // nothing and notifies nobody. Immediate and per-run, the same as
   // removeCharacter.
   placeCharacter(characterId: string, roomId: string): PlaceCharacterResult;
+
+  // The list replaces what the character shows, and an empty list clears it.
+  // no-target for an unknown character; invalid-stats under the same rules
+  // as setPlayerStats. A character out of the world keeps the list and shows
+  // it when placed again, with nothing sent meanwhile. Stats are not stored
+  // and start empty on every run of the engine.
+  setCharacterStats(characterId: string, stats: readonly IStat[]): SetStatsResult;
 
   // The list replaces the whole of what that player's client holds, and an
   // empty list is valid: it clears it. no-target for a player who is not

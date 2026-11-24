@@ -744,9 +744,10 @@ export class GameEngine implements IEngineAPI {
     this.pulseCount = 0;
 
     // Here rather than in stop(), because the leave hooks stop() runs may still
-    // set a value or move a character, and those belong to the run that is
-    // ending. Before the timer below, so no hook of this run can see either.
-    this.world.clearCharacterValues();
+    // set a value, publish stats or move a character, and those belong to the
+    // run that is ending. Before the timer below, so no hook of this run can see
+    // any of them.
+    this.world.clearCharacterRuntimeState();
     this.world.restoreCharacterPlacement();
 
     // Started on the same synchronous stretch as the flag above and cleared by
@@ -1597,8 +1598,8 @@ export class GameEngine implements IEngineAPI {
 
     // The public projection and not the character, which is the same boundary
     // toState() keeps: dialogue, the hook, the spawn room and an enemy's
-    // health stay on this side of it, and `kind` is what tells a command which
-    // of the two it reached.
+    // authored health stay on this side of it, and `kind` is what tells a
+    // command which of the two it reached.
     return { status: 'interacted', character: character.toPublic() };
   }
 
@@ -2000,6 +2001,38 @@ export class GameEngine implements IEngineAPI {
     return { status: 'set' };
   }
 
+  // Validated whole before anything changes, as setPlayerStats is. Where the
+  // character stands is read only afterwards, because validating can run a
+  // world's getter and a getter can move it. Never a room:update: a value that
+  // changes on every hit must not resend the whole room.
+  setCharacterStats(characterId: string, stats: readonly IStat[]): SetStatsResult {
+    const character = this.world.getCharacter(characterId);
+    if (character === undefined) {
+      return { status: 'no-target' };
+    }
+
+    const own = toOwnStats(stats);
+    if (own === undefined) {
+      return { status: 'invalid-stats' };
+    }
+
+    character.setStats(own);
+
+    // Out of the world there is no room to tell, and placing the character
+    // again shows the list through that room's own update.
+    const roomId = character.roomId;
+    if (roomId !== undefined) {
+      // Read back for setPlayerStats' reason: what a transport is handed shares
+      // nothing with the list the character keeps.
+      this.connections?.sendToRoom(roomId, {
+        type: 'character:stats',
+        data: { characterId: character.id, stats: character.getStats() },
+      });
+    }
+
+    return { status: 'set' };
+  }
+
   // The registry's own frozen list, rebuilt on registration rather than per
   // call: the contract promises a command cannot register anything through the
   // API it was handed, and a fresh mutable copy would let one push onto it,
@@ -2091,7 +2124,7 @@ function toOwnStats(stats: unknown): IStat[] | undefined {
     const entries: readonly unknown[] = stats;
     // Read once and checked, because on a Proxy this is an answer from a trap: a
     // NaN here would end the loop at once and turn a bad list into a valid empty
-    // one, which clears the player's stats.
+    // one, which clears whatever its target was showing.
     const length = entries.length;
     if (!Number.isSafeInteger(length) || length < 0) {
       return undefined;

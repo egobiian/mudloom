@@ -66,9 +66,10 @@ export interface IPlayerPublic {
 }
 
 // The engine gives these no meaning. Which stats exist and what they measure
-// is the world's. A stat with max is drawn as a bar by a client that can. It
-// is private to its player and deliberately separate from IPlayerPublic,
-// which everyone in a room sees.
+// is the world's. A stat with max is drawn as a bar by a client that can. A
+// player's stats are private to that player and deliberately separate from
+// IPlayerPublic, which everyone in a room sees. A character's stats are the
+// opposite: public to everyone in its room.
 export interface IStat {
   id: string;
   label: string;
@@ -88,6 +89,9 @@ export interface INPCDef extends IEntityBase {
 // this apart from IEnemyPublic without relying on which array it arrived in.
 export interface INPCPublic extends IEntityBase {
   kind: 'npc';
+  // What a world chose to show about this character to everyone in its room,
+  // such as a health bar. Absent when it has none.
+  stats?: IStat[];
 }
 
 // ── Enemies ──────────────────────────────────────────
@@ -97,10 +101,14 @@ export interface IEnemyDef extends INPCDef {
   damage?: number;
 }
 
-// Health and damage stay server-side, same as any NPC. kind is what the
-// client switches on to draw a threat differently from a shopkeeper.
+// The authored health and damage numbers stay server-side, same as any NPC;
+// only what the world puts in stats is published. kind is what the client
+// switches on to draw a threat differently from a shopkeeper.
 export interface IEnemyPublic extends IEntityBase {
   kind: 'enemy';
+  // What a world chose to show about this character to everyone in its room,
+  // such as a health bar. Absent when it has none.
+  stats?: IStat[];
 }
 
 // ── Items ────────────────────────────────────────────

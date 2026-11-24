@@ -34,6 +34,7 @@ export function createStubEngine(overrides: Partial<IEngineAPI> = {}): IEngineAP
     getCharacterRoomId: () => undefined,
     removeCharacter: () => ({ status: 'not-found' }),
     placeCharacter: () => ({ status: 'not-found' }),
+    setCharacterStats: () => ({ status: 'no-target' }),
     setPlayerStats: () => ({ status: 'no-target' }),
     getCommands: () => [],
     ...overrides,

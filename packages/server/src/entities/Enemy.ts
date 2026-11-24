@@ -20,16 +20,17 @@ import { NPC } from './NPC.js';
 // world. If something needs a mechanic here, the question is which primitive is
 // missing, not which mechanic to build in (§8).
 //
-// No onDefeat. The contract declares none and nothing defeats an enemy yet. It
-// arrives the day combat does, as a visible change to IEnemyDef — wired here
-// first it would be a field nothing reads, and nobody reviewing the contract
-// would see that it exists.
+// No onDefeat. The contract declares none, and the engine has no notion of a
+// defeat: a world that fights keeps its own numbers, publishes what it wants
+// shown and takes the creature out with removeCharacter. A hook arrives only if
+// combat enters the engine, as a visible change to IEnemyDef — wired here first
+// it would be a field nothing reads, and nobody reviewing the contract would
+// see that it exists.
 export class Enemy extends NPC {
   // Server-side, like every other field a definition brings that the client has
-  // no use for. With no combat in the engine there is nothing that can move
-  // either number, so a health bar on screen would be a promise the engine
-  // cannot keep — and once combat lands, what the client is sent is a decision
-  // the contract makes then, not one anticipated now.
+  // no use for. The engine holds no combat rules, so nothing here moves either
+  // number. A health bar on screen is drawn from what the world publishes as
+  // stats, which need not be these numbers at all.
   readonly health?: number;
   readonly damage?: number;
 
@@ -60,9 +61,10 @@ export class Enemy extends NPC {
   // returning the parent's projection would file an enemy under the wrong
   // category with the compiler agreeing.
   //
-  // `kind` is also the entire claim the engine makes about an enemy — enough
-  // for a client to draw a threat differently from a shopkeeper, and nothing
-  // else. health and damage stay behind, as dialogue and the hook do.
+  // `kind` is the one claim the engine itself makes about an enemy — enough for
+  // a client to draw a threat differently from a shopkeeper. Anything more on
+  // the wire is what the world put in stats. The authored health and damage
+  // stay behind, as dialogue and the hook do.
   override toPublic(): IEnemyPublic {
     const enemy: IEnemyPublic = {
       id: this.id,
@@ -77,6 +79,11 @@ export class Enemy extends NPC {
     }
     if (this.image !== undefined) {
       enemy.image = this.image;
+    }
+    // As in NPC.toPublic(): no stats, no key.
+    const stats = this.getStats();
+    if (stats.length > 0) {
+      enemy.stats = stats;
     }
 
     return enemy;

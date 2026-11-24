@@ -1,11 +1,16 @@
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { createConnection } from 'node:net';
+import type { Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setImmediate } from 'node:timers';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
-import type { IRoomState, JsonValue } from '@mudloom/shared';
+import { PROTOCOL_VERSION } from '@mudloom/shared';
+import type { CharacterStatsPayload, IStat, IRoomState, JsonValue, WelcomePayload } from '@mudloom/shared';
+import { io as ioClient } from 'socket.io-client';
+import type { Socket as IoSocket } from 'socket.io-client';
 
 // Not exported from @mudloom/server's public entry point on purpose, the same
 // reasoning every other suite in this repository gives for its own imports:
@@ -21,6 +26,8 @@ import { MAX_JSON_BYTES } from '../packages/server/src/persistence/json-value.ts
 // own data/.
 import { makeSqliteStores } from '../storage/src/index.ts';
 import { MemoryTransport } from '../transports/memory/index.ts';
+import { SocketIOTransport } from '../transports/socketio/index.ts';
+import { TelnetTransport } from '../transports/telnet/index.ts';
 import type { IMemoryClient } from '../transports/memory/index.ts';
 
 const silentLogger: ILogger = {
@@ -821,5 +828,447 @@ describe('duplicate character ids at load', () => {
 
     expect(engine.getRoom('well')?.npcs?.map((npc) => npc.id)).toEqual(['well']);
     expect(engine.setCharacterValue('well', 'k', 1)).toEqual({ status: 'set' });
+  });
+});
+
+// ── Published stats ──────────────────────────────────
+
+const HEALTH: IStat = { id: 'health', label: 'Vitality', value: 4, max: 10 };
+const RAGE: IStat = { id: 'rage', label: 'Fury', value: 2 };
+
+function statsMessages(client: IMemoryClient, mark: number): CharacterStatsPayload[] {
+  return client.received.slice(mark).flatMap((message) => (message.type === 'character:stats' ? [message.data] : []));
+}
+
+function findNpc(engine: GameEngine, roomId: string, id: string): unknown {
+  return engine.getRoom(roomId)?.npcs?.find((npc) => npc.id === id);
+}
+
+function findEnemy(engine: GameEngine, roomId: string, id: string): unknown {
+  return engine.getRoom(roomId)?.enemies?.find((enemy) => enemy.id === id);
+}
+
+describe('character stats: publishing', () => {
+  it('answers set and sends exactly one character:stats to everyone in the room, and nobody elsewhere', async () => {
+    const { engine, ada, bob, cy } = await populate(await placementWorld());
+    const marks = [ada, bob, cy].map((who) => who.client.received.length);
+
+    expect(engine.setCharacterStats('rat', [HEALTH, RAGE])).toEqual({ status: 'set' });
+    await settle();
+
+    expect(statsMessages(ada.client, marks[0] ?? 0)).toEqual([{ characterId: 'rat', stats: [HEALTH, RAGE] }]);
+    expect(ada.client.received.length).toBe((marks[0] ?? 0) + 1);
+    expect(bob.client.received.length).toBe(marks[1]);
+    expect(cy.client.received.length).toBe(marks[2]);
+  });
+
+  it('reaches every client standing in the room', async () => {
+    const running = await startEngine(await placementWorld());
+    const ada = await running.join('Ada');
+    const dee = await running.join('Dee');
+    const adaMark = ada.client.received.length;
+    const deeMark = dee.client.received.length;
+
+    running.engine.setCharacterStats('innkeeper', [HEALTH]);
+    await settle();
+
+    expect(statsMessages(ada.client, adaMark)).toEqual([{ characterId: 'innkeeper', stats: [HEALTH] }]);
+    expect(statsMessages(dee.client, deeMark)).toEqual([{ characterId: 'innkeeper', stats: [HEALTH] }]);
+  });
+
+  it('never sends a room:update', async () => {
+    const { engine, ada } = await populate(await placementWorld());
+    const mark = ada.client.received.length;
+
+    engine.setCharacterStats('rat', [HEALTH]);
+    engine.setCharacterStats('smith', [RAGE]);
+    engine.setCharacterStats('rat', []);
+    await settle();
+
+    const received = ada.client.received.slice(mark);
+    expect(received.filter((message) => message.type === 'room:update')).toEqual([]);
+    expect(received.length).toBe(3);
+  });
+});
+
+describe('character stats: projection', () => {
+  it('shows stats on an NPC and an enemy in getRoom', async () => {
+    const { engine } = await startEngine(await placementWorld());
+
+    engine.setCharacterStats('smith', [RAGE]);
+    engine.setCharacterStats('rat', [HEALTH]);
+
+    expect(findNpc(engine, 'hub', 'smith')).toMatchObject({ kind: 'npc', stats: [RAGE] });
+    expect(findEnemy(engine, 'hub', 'rat')).toMatchObject({ kind: 'enemy', stats: [HEALTH] });
+  });
+
+  it('shows them in the welcome room state of a client joining afterwards', async () => {
+    const running = await startEngine(await placementWorld());
+    running.engine.setCharacterStats('smith', [RAGE]);
+    running.engine.setCharacterStats('rat', [HEALTH]);
+
+    const client = running.transport.connect();
+    clients.push(client);
+    client.send({ type: 'player:join', username: 'Late' });
+    await settle();
+
+    const welcome = client.received.find((message) => message.type === 'game:welcome');
+    if (welcome === undefined || welcome.type !== 'game:welcome') {
+      throw new Error('Expected game:welcome.');
+    }
+    expect(welcome.data.room.npcs?.find((npc) => npc.id === 'smith')?.stats).toEqual([RAGE]);
+    expect(welcome.data.room.enemies.find((enemy) => enemy.id === 'rat')?.stats).toEqual([HEALTH]);
+    expect(welcome.data.room.enemies.find((enemy) => enemy.id === 'wolf')).not.toHaveProperty('stats');
+  });
+});
+
+describe('character stats: no key when empty', () => {
+  it('has no stats key on a character that never published, in getRoom and on the wire', async () => {
+    const { engine, ada } = await populate(await placementWorld());
+
+    expect(findNpc(engine, 'hub', 'smith')).not.toHaveProperty('stats');
+    expect(findEnemy(engine, 'hub', 'rat')).not.toHaveProperty('stats');
+    expect(JSON.stringify(ada.client.received)).not.toContain('"stats"');
+  });
+
+  it('answers set for an empty list, sends stats: [] and removes the key', async () => {
+    const { engine, ada } = await populate(await placementWorld());
+    engine.setCharacterStats('rat', [HEALTH]);
+    engine.setCharacterStats('smith', [RAGE]);
+    await settle();
+    const mark = ada.client.received.length;
+
+    expect(engine.setCharacterStats('rat', [])).toEqual({ status: 'set' });
+    expect(engine.setCharacterStats('smith', [])).toEqual({ status: 'set' });
+    await settle();
+
+    expect(statsMessages(ada.client, mark)).toEqual([
+      { characterId: 'rat', stats: [] },
+      { characterId: 'smith', stats: [] },
+    ]);
+    expect(findEnemy(engine, 'hub', 'rat')).not.toHaveProperty('stats');
+    expect(findNpc(engine, 'hub', 'smith')).not.toHaveProperty('stats');
+  });
+});
+
+describe('character stats: replacing', () => {
+  it('replaces the first list entirely with the second', async () => {
+    const { engine, ada } = await populate(await placementWorld());
+    engine.setCharacterStats('wolf', [HEALTH, RAGE]);
+    const mark = ada.client.received.length;
+    const next: IStat = { id: 'mana', label: 'Spark', value: 1 };
+
+    engine.setCharacterStats('wolf', [next]);
+    await settle();
+
+    expect(findEnemy(engine, 'hub', 'wolf')).toMatchObject({ stats: [next] });
+    expect(statsMessages(ada.client, mark)).toEqual([{ characterId: 'wolf', stats: [next] }]);
+  });
+
+  it('keeps one character\'s list apart from another\'s', async () => {
+    const { engine } = await startEngine(await placementWorld());
+
+    engine.setCharacterStats('rat', [HEALTH]);
+    engine.setCharacterStats('wolf', [RAGE]);
+
+    expect(findEnemy(engine, 'hub', 'rat')).toMatchObject({ stats: [HEALTH] });
+    expect(findEnemy(engine, 'hub', 'wolf')).toMatchObject({ stats: [RAGE] });
+  });
+});
+
+describe('character stats: refusals', () => {
+  it('answers no-target for an unknown character and for a room id, sending nothing', async () => {
+    const { engine, ada } = await populate(await placementWorld());
+    const mark = ada.client.received.length;
+
+    expect(engine.setCharacterStats('ghost', [HEALTH])).toEqual({ status: 'no-target' });
+    expect(engine.setCharacterStats('hub', [HEALTH])).toEqual({ status: 'no-target' });
+    // The target is checked first, as it is for values.
+    expect(engine.setCharacterStats('ghost', [{ ...HEALTH, id: '' }])).toEqual({ status: 'no-target' });
+    await settle();
+
+    expect(ada.client.received.length).toBe(mark);
+  });
+
+  it.each<[string, IStat[]]>([
+    ['a blank id', [{ id: '', label: 'Vitality', value: 1 }]],
+    ['a whitespace id', [{ id: '  ', label: 'Vitality', value: 1 }]],
+    ['duplicate ids', [HEALTH, { ...RAGE, id: 'health' }]],
+    ['a blank label', [{ id: 'x', label: ' ', value: 1 }]],
+    ['a NaN value', [{ id: 'x', label: 'X', value: Number.NaN }]],
+    ['an infinite value', [{ id: 'x', label: 'X', value: Number.POSITIVE_INFINITY }]],
+    ['a zero max', [{ id: 'x', label: 'X', value: 0, max: 0 }]],
+    ['a negative max', [{ id: 'x', label: 'X', value: 0, max: -3 }]],
+    ['a non-finite max', [{ id: 'x', label: 'X', value: 0, max: Number.NaN }]],
+  ])('refuses %s with invalid-stats, changing and sending nothing', async (_label, bad) => {
+    const { engine, ada } = await populate(await placementWorld());
+    engine.setCharacterStats('rat', [HEALTH]);
+    await settle();
+    const mark = ada.client.received.length;
+
+    expect(engine.setCharacterStats('rat', bad)).toEqual({ status: 'invalid-stats' });
+    await settle();
+
+    expect(findEnemy(engine, 'hub', 'rat')).toMatchObject({ stats: [HEALTH] });
+    expect(ada.client.received.length).toBe(mark);
+  });
+
+  it('refuses a list that is not an array', async () => {
+    const { engine } = await startEngine(await placementWorld());
+
+    expect(engine.setCharacterStats('rat', 'nope' as unknown as IStat[])).toEqual({ status: 'invalid-stats' });
+    expect(findEnemy(engine, 'hub', 'rat')).not.toHaveProperty('stats');
+  });
+});
+
+describe('character stats: isolation', () => {
+  it('is a private copy: mutating the array and objects passed in changes nothing', async () => {
+    const { engine } = await startEngine(await placementWorld());
+    const source: IStat[] = [{ id: 'health', label: 'Vitality', value: 4, max: 10 }];
+
+    engine.setCharacterStats('rat', source);
+    source.push({ id: 'extra', label: 'Extra', value: 1 });
+    const first = source[0];
+    if (first === undefined) {
+      throw new Error('Expected a stat.');
+    }
+    first.value = 99;
+    first.label = 'Changed';
+
+    expect(findEnemy(engine, 'hub', 'rat')).toMatchObject({ stats: [HEALTH] });
+  });
+
+  it('is not changed by mutating what getRoom returned', async () => {
+    const { engine } = await startEngine(await placementWorld());
+    engine.setCharacterStats('rat', [HEALTH]);
+
+    const room = engine.getRoom('hub');
+    const stats = room?.enemies?.find((enemy) => enemy.id === 'rat')?.stats;
+    if (stats === undefined || stats[0] === undefined) {
+      throw new Error('Expected stats.');
+    }
+    stats[0].value = 99;
+    stats.push({ id: 'extra', label: 'Extra', value: 1 });
+
+    expect(findEnemy(engine, 'hub', 'rat')).toMatchObject({ stats: [HEALTH] });
+  });
+
+  it('is not changed by mutating a delivered payload', async () => {
+    const { engine, ada, bob } = await populate(await placementWorld());
+    engine.setCharacterStats('rat', [HEALTH]);
+    await settle();
+    const delivered = statsMessages(ada.client, 0)[0];
+    if (delivered === undefined || delivered.stats[0] === undefined) {
+      throw new Error('Expected a delivered payload.');
+    }
+    delivered.stats[0].value = 99;
+    delivered.stats.push({ id: 'extra', label: 'Extra', value: 1 });
+    const mark = bob.client.received.length;
+
+    expect(findEnemy(engine, 'hub', 'rat')).toMatchObject({ stats: [HEALTH] });
+    engine.movePlayerTo(bob.id, 'hub');
+    await settle();
+    expect(roomUpdates(bob.client, mark)[0]?.enemies.find((enemy) => enemy.id === 'rat')?.stats).toEqual([HEALTH]);
+  });
+});
+
+describe('character stats: authored numbers stay private', () => {
+  const keysOf = (value: unknown): string[] => Object.keys(value as Record<string, unknown>);
+
+  it('never exposes health or damage on an enemy, with or without published stats', async () => {
+    const { engine, ada } = await populate(await placementWorld());
+
+    expect(keysOf(findEnemy(engine, 'hub', 'rat'))).not.toContain('health');
+    expect(keysOf(findEnemy(engine, 'hub', 'rat'))).not.toContain('damage');
+
+    engine.setCharacterStats('rat', [HEALTH]);
+    await settle();
+
+    const rat = findEnemy(engine, 'hub', 'rat');
+    expect(keysOf(rat)).not.toContain('health');
+    expect(keysOf(rat)).not.toContain('damage');
+    // 7 and 2 are the authored numbers; none of them reaches the wire.
+    expect(JSON.stringify(ada.client.received)).not.toMatch(/"(health|damage)"\s*:/);
+    expect(JSON.stringify(engine.getRoom('hub'))).not.toMatch(/"(health|damage)"\s*:/);
+  });
+
+  it('never exposes dialogue or the hook on a character showing stats', async () => {
+    const { engine, ada } = await populate(await placementWorld());
+
+    engine.setCharacterStats('innkeeper', [RAGE]);
+    await settle();
+
+    expect(JSON.stringify(engine.getRoom('hub'))).not.toContain('secret dialogue');
+    expect(JSON.stringify(ada.client.received)).not.toContain('secret dialogue');
+  });
+});
+
+describe('character stats: out of the world', () => {
+  it('answers set for a removed character and sends nothing, then shows them once placed again', async () => {
+    const { engine, ada } = await populate(await placementWorld());
+    engine.removeCharacter('rat');
+    await settle();
+    const mark = ada.client.received.length;
+
+    expect(engine.setCharacterStats('rat', [HEALTH])).toEqual({ status: 'set' });
+    await settle();
+    expect(ada.client.received.length).toBe(mark);
+    expect(findEnemy(engine, 'hub', 'rat')).toBeUndefined();
+
+    expect(engine.placeCharacter('rat', 'hub')).toEqual({ status: 'placed' });
+    await settle();
+
+    const updates = roomUpdates(ada.client, mark);
+    expect(updates.length).toBe(1);
+    expect(updates[0]?.enemies.find((enemy) => enemy.id === 'rat')?.stats).toEqual([HEALTH]);
+    expect(statsMessages(ada.client, mark)).toEqual([]);
+  });
+});
+
+describe('character stats: moving', () => {
+  it('keeps its stats in another room, and later publishes reach only the new room', async () => {
+    const { engine, ada, bob } = await populate(await placementWorld());
+    engine.setCharacterStats('wolf', [HEALTH]);
+    engine.placeCharacter('wolf', 'vault');
+    await settle();
+
+    const vaultUpdate = roomUpdates(bob.client, 0).at(-1);
+    expect(vaultUpdate?.enemies.find((enemy) => enemy.id === 'wolf')?.stats).toEqual([HEALTH]);
+    expect(findEnemy(engine, 'vault', 'wolf')).toMatchObject({ stats: [HEALTH] });
+
+    const adaMark = ada.client.received.length;
+    const bobMark = bob.client.received.length;
+    engine.setCharacterStats('wolf', [RAGE]);
+    await settle();
+
+    expect(statsMessages(bob.client, bobMark)).toEqual([{ characterId: 'wolf', stats: [RAGE] }]);
+    expect(ada.client.received.length).toBe(adaMark);
+  });
+});
+
+describe('character stats: each run starts empty', () => {
+  it('are gone after stop() and start()', async () => {
+    const { engine } = await startEngine(await placementWorld());
+    engine.setCharacterStats('rat', [HEALTH]);
+    engine.setCharacterStats('smith', [RAGE]);
+
+    await engine.stop();
+    await engine.start();
+
+    expect(findEnemy(engine, 'hub', 'rat')).not.toHaveProperty('stats');
+    expect(findNpc(engine, 'hub', 'smith')).not.toHaveProperty('stats');
+    expect(engine.setCharacterStats('rat', [RAGE])).toEqual({ status: 'set' });
+  });
+});
+
+// ── Published stats over the real transports ─────────
+
+const sockets: IoSocket[] = [];
+const netSockets: Socket[] = [];
+
+afterEach(() => {
+  for (const socket of sockets.splice(0)) {
+    socket.close();
+  }
+  for (const socket of netSockets.splice(0)) {
+    socket.destroy();
+  }
+});
+
+describe('character stats over socket.io', () => {
+  it('delivers the character:stats event with its payload', async () => {
+    const transport = new SocketIOTransport({ port: 0 });
+    const engine = new GameEngine({
+      name: 'Live Characters Socket Test World',
+      gamePath: await placementWorld(),
+      logger: silentLogger,
+      stores: makeSqliteStores({ dbPath: ':memory:', logger: silentLogger }),
+      transports: [transport],
+    });
+    engines.push(engine);
+    await engine.loadWorld();
+    await engine.start();
+    const port = transport.getPort();
+    if (port === undefined) {
+      throw new Error('SocketIOTransport has no bound port; did start() run?');
+    }
+
+    const socket: IoSocket = ioClient(`http://localhost:${port}`, { reconnection: false, transports: ['websocket'] });
+    sockets.push(socket);
+    await new Promise<void>((resolve, reject) => {
+      socket.once('connect', () => resolve());
+      socket.once('connect_error', (error: Error) => reject(error));
+    });
+    const welcome = await new Promise<WelcomePayload>((resolve) => {
+      socket.once('game:welcome', (payload: WelcomePayload) => resolve(payload));
+      socket.emit('player:join', { username: 'Ada', protocol: PROTOCOL_VERSION });
+    });
+    expect(welcome.room.id).toBe('hub');
+
+    const received = new Promise<CharacterStatsPayload>((resolve) => {
+      socket.once('character:stats', (payload: CharacterStatsPayload) => resolve(payload));
+    });
+    expect(engine.setCharacterStats('rat', [HEALTH, RAGE])).toEqual({ status: 'set' });
+
+    expect(await received).toEqual({ characterId: 'rat', stats: [HEALTH, RAGE] });
+  });
+});
+
+describe('character stats over telnet', () => {
+  it('writes nothing to the terminal', async () => {
+    const transport = new TelnetTransport({ port: 0 });
+    const engine = new GameEngine({
+      name: 'Live Characters Telnet Test World',
+      gamePath: await placementWorld(),
+      logger: silentLogger,
+      stores: makeSqliteStores({ dbPath: ':memory:', logger: silentLogger }),
+      transports: [transport],
+    });
+    engines.push(engine);
+    await engine.loadWorld();
+    await engine.start();
+    const port = transport.getPort();
+    if (port === undefined) {
+      throw new Error('TelnetTransport has no bound port; did start() run?');
+    }
+
+    const socket = createConnection({ port, host: '127.0.0.1' });
+    netSockets.push(socket);
+    let raw = '';
+    const waiting: Array<() => void> = [];
+    socket.on('data', (chunk: Buffer) => {
+      raw += chunk.toString('utf8');
+      for (const wake of waiting.splice(0)) {
+        wake();
+      }
+    });
+    const until = (text: string): Promise<void> =>
+      new Promise<void>((resolve) => {
+        const check = (): void => {
+          if (raw.includes(text)) {
+            resolve();
+          } else {
+            waiting.push(check);
+          }
+        };
+        check();
+      });
+
+    socket.write('Ada\n');
+    await until('Welcome');
+    const player = engine.getRoom('hub')?.players.find((candidate) => candidate.username === 'Ada');
+    if (player === undefined) {
+      throw new Error('Expected Ada in the start room.');
+    }
+
+    expect(engine.setCharacterStats('rat', [{ id: 'zz', label: 'Zzyzx', value: 3, max: 9 }])).toEqual({ status: 'set' });
+    // Written on the same ordered stream, so once it is back everything the
+    // publish would have written is already in the bytes before it.
+    engine.sendTo(player.id, { type: 'info', content: 'after-the-publish' });
+    await until('after-the-publish');
+
+    const before = raw.slice(0, raw.indexOf('after-the-publish'));
+    expect(before).not.toContain('Zzyzx');
+    expect(before).not.toContain('character:stats');
   });
 });

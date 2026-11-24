@@ -1,4 +1,5 @@
 import type {
+  CharacterStatsPayload,
   ChatMessage,
   GameOutput,
   IItemPublic,
@@ -53,6 +54,10 @@ export type ServerMessage =
   // player and never to a room: these numbers are private to whoever they
   // describe, which is why they travel apart from the IPlayerPublic a room sees.
   | { type: 'player:stats'; data: IStat[] }
+  // One character's whole list, on the same rule, but sent to everyone in its
+  // room: what a world publishes about a character is public there. Apart from
+  // room:update so that a value changing on every hit does not resend the room.
+  | { type: 'character:stats'; data: CharacterStatsPayload }
   | { type: 'room:playerJoined'; data: PlayerNotification }
   | { type: 'room:playerLeft'; data: PlayerNotification }
   // The one member with no `data`, and the absence is the contract's rather

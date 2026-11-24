@@ -356,6 +356,10 @@ class SocketConnection implements IPlayerConnection {
           this.socket.emit('player:stats', message.data);
           return;
 
+        case 'character:stats':
+          this.socket.emit('character:stats', message.data);
+          return;
+
         case 'room:playerJoined':
           this.socket.emit('room:playerJoined', message.data);
           return;

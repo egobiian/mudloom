@@ -366,6 +366,12 @@ class TelnetConnection implements IPlayerConnection {
         return;
       }
 
+      case 'character:stats':
+        // Deliberately writes nothing. This can fire on every hit, and a stream
+        // of text can only append, so printing it would flood the terminal with
+        // what the world's own combat lines have already narrated.
+        return;
+
       case 'room:playerJoined': {
         const origin = message.data.origin;
         this.write(
