@@ -735,8 +735,8 @@ export function runCombatRound(pulse: number, engine: IEngineAPI): void {
 }
 
 // One creature coming back. Found already standing, it is left exactly as it is:
-// a restarted engine puts everyone back, and an entry from the run before must
-// not reset a creature mid-fight.
+// the world may have put it back itself, and a return must not reset a creature
+// mid-fight.
 //
 // Stats before placing, because a list set out of the world is held and arrives
 // inside the one room:update that placing sends.
@@ -766,7 +766,10 @@ function returnFoe(creature: ICreature, engine: IEngineAPI): Step {
 }
 
 // Every creature due on this pulse, with a fault held to the end as a round holds
-// one, so a return that fails costs no other creature theirs.
+// one, so a return that fails costs no other creature theirs. A failed one goes
+// back in the queue for a whole period, so a creature that cannot return is
+// retried and costs the log one line per period. One whose character no longer
+// exists answers `gone` and is dropped, since no retry could bring it back.
 export function runDueReturns(pulse: number, engine: IEngineAPI): void {
   const faults: string[] = [];
 
@@ -778,9 +781,19 @@ export function runDueReturns(pulse: number, engine: IEngineAPI): void {
       continue;
     }
 
-    const step = returnFoe({ id: characterId, foe }, engine);
+    let step: Step;
+
+    // Caught here because the entries are already out of the queue: a throw
+    // leaving this loop would lose every creature due behind this one.
+    try {
+      step = returnFoe({ id: characterId, foe }, engine);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      step = { status: 'faulty', message: `Could not return ${characterId}: ${message}` };
+    }
 
     if (step.status === 'faulty') {
+      queueReturn(characterId, protoId, pulse, engine);
       faults.push(step.message);
     }
   }

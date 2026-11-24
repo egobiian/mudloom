@@ -14,6 +14,7 @@ import type { ILogger } from '../packages/server/src/logging/logger.ts';
 import type { IStores } from '../packages/server/src/persistence/stores.ts';
 import type { ServerMessage } from '../packages/server/src/net/transport.ts';
 import { isFighting, startFight as beginFight } from '../game/behaviour/combat.ts';
+import { RETURN_PULSES } from '../game/behaviour/respawn.ts';
 import { ROUND_PULSES } from '../game/behaviour/rhythm.ts';
 import world from '../game/world.ts';
 import { makeSqliteStores } from '../storage/src/index.ts';
@@ -129,6 +130,7 @@ interface IStartOptions {
   readonly reconnectGracePulses?: number;
   readonly stores?: IStores;
   readonly valueFlushMs?: number;
+  readonly logger?: ILogger;
 }
 
 async function start(options: IStartOptions = {}): Promise<IRunning> {
@@ -136,7 +138,7 @@ async function start(options: IStartOptions = {}): Promise<IRunning> {
   const engine = new GameEngine({
     name: 'Demo Combat Test World',
     gamePath,
-    logger: silentLogger,
+    logger: options.logger ?? silentLogger,
     stores: options.stores ?? makeSqliteStores({ dbPath: ':memory:', logger: silentLogger }),
     transports: [transport],
     pulseMs: options.pulseMs ?? IDLE_PULSE_MS,
@@ -1735,5 +1737,242 @@ describe('the pulse between a defeat and the move landing', () => {
     pulses(3);
     expect(running.engine.getPlayerRoomId(id)).toBe(RECOVERY_ROOM);
     expect(playerHealth(running.engine, id)).toBe(RESTORED_HEALTH);
+  });
+});
+
+// ── Creatures coming back ────────────────────────────────
+
+// A logger that keeps what the engine's hook containment says, so a test can count
+// the lines a failing return costs.
+function recordingLogger(): { readonly logger: ILogger; readonly errors: string[] } {
+  const errors: string[] = [];
+  return {
+    errors,
+    logger: { ...silentLogger, error: (message: string) => void errors.push(message) },
+  };
+}
+
+function hookFailures(errors: readonly string[]): number {
+  return errors.filter((message) => message === 'Hook failed').length;
+}
+
+// The goblin one blow from zero, felled by a player in the cave on the round at
+// pulse 8 of a stepped run, so that it is due back at pulse 248.
+async function fellGoblinOnRound(
+  running: IRunning,
+  username: string,
+): Promise<{ client: IMemoryClient; id: string }> {
+  const entered = await enterCave(running, username);
+  expect(running.engine.setCharacterValue('goblin', 'health', 4)).toEqual({ status: 'set' });
+  say(entered.client, 'attack goblin');
+  expect(lastOutput(entered.client).content).toBe('You attack the Goblin.');
+  stubRandom();
+  pulses(ROUND_PULSES);
+  vi.restoreAllMocks();
+  expect(running.engine.getPulseCount()).toBe(ROUND_PULSES);
+  expect(running.engine.getCharacterRoomId('goblin')).toBeUndefined();
+  return entered;
+}
+
+// What the engine has to pass through for every character but the one a test
+// wants to break.
+function placingExcept(
+  engine: GameEngine,
+  broken: string,
+  answer: (characterId: string) => ReturnType<GameEngine['placeCharacter']>,
+): { readonly attempts: string[] } {
+  const real = engine.placeCharacter.bind(engine);
+  const attempts: string[] = [];
+  vi.spyOn(engine, 'placeCharacter').mockImplementation((characterId, roomId) => {
+    attempts.push(characterId);
+    return characterId === broken ? answer(characterId) : real(characterId, roomId);
+  });
+  return { attempts };
+}
+
+describe('a creature coming back', () => {
+  afterEach(async () => {
+    for (const client of clients.splice(0)) {
+      client.close();
+    }
+    for (const engine of engines.splice(0)) {
+      await engine.stop();
+    }
+    stepping.on = false;
+    stepping.intervals.clear();
+  });
+
+  it('returns one interval later when its first placement failed', async () => {
+    useSteppedPulses();
+    const running = await start({ pulseMs: STEP_MS });
+    await fellGoblinOnRound(running, 'Ayla');
+    const real = running.engine.placeCharacter.bind(running.engine);
+    vi.spyOn(running.engine, 'placeCharacter')
+      .mockReturnValueOnce({ status: 'no-room' })
+      .mockImplementation((characterId, roomId) => real(characterId, roomId));
+
+    pulses(RETURN_PULSES);
+    expect(running.engine.getPulseCount()).toBe(ROUND_PULSES + RETURN_PULSES);
+    expect(running.engine.getCharacterRoomId('goblin')).toBeUndefined();
+
+    pulses(RETURN_PULSES);
+
+    expect(running.engine.getCharacterRoomId('goblin')).toBe('dark-cave');
+    expect(goblinHealth(running.engine)).toBe(GOBLIN_HEALTH);
+  });
+
+  it('is attempted once per interval while its placement keeps failing, and logs once each time', async () => {
+    useSteppedPulses();
+    const { logger, errors } = recordingLogger();
+    const running = await start({ pulseMs: STEP_MS, logger });
+    await fellGoblinOnRound(running, 'Bort');
+    const { attempts } = placingExcept(running.engine, 'goblin', () => ({ status: 'no-room' }));
+    const seen: Array<[number, number]> = [];
+    const sample = (): void => {
+      seen.push([attempts.length, hookFailures(errors)]);
+    };
+
+    // Due at 248, then 488, then 728: sampled on the pulse before each one, on it,
+    // and nowhere else.
+    pulses(RETURN_PULSES - 1);
+    sample();
+    pulses(1);
+    sample();
+    pulses(RETURN_PULSES - 1);
+    sample();
+    pulses(1);
+    sample();
+    pulses(RETURN_PULSES - 1);
+    sample();
+    pulses(1);
+    sample();
+
+    expect(seen).toEqual([
+      [0, 0],
+      [1, 1],
+      [1, 1],
+      [2, 2],
+      [2, 2],
+      [3, 3],
+    ]);
+  });
+
+  it('brings back another creature due on the same pulse when one placement fails', async () => {
+    useSteppedPulses();
+    const running = await start({ pulseMs: STEP_MS });
+    const first = await enterForest(running, 'Cyd');
+    const second = await enterForest(running, 'Dax');
+    startedFight(running, first.id, 'cave-rat');
+    startedFight(running, second.id, 'cave-rat#2');
+    vi.spyOn(Math, 'random').mockImplementation(() => HIGH);
+    pulses(ROUND_PULSES);
+    vi.restoreAllMocks();
+    expect(enemyIdsIn(running.engine, 'forest-path')).toEqual([]);
+    placingExcept(running.engine, 'cave-rat', () => ({ status: 'no-room' }));
+
+    pulses(RETURN_PULSES);
+
+    expect(running.engine.getCharacterRoomId('cave-rat#2')).toBe('forest-path');
+    expect(running.engine.getCharacterRoomId('cave-rat')).toBeUndefined();
+  });
+
+  it('brings back another creature due on the same pulse when one placement throws, and retries the one that threw', async () => {
+    useSteppedPulses();
+    const running = await start({ pulseMs: STEP_MS });
+    const first = await enterForest(running, 'Eve');
+    const second = await enterForest(running, 'Fyn');
+    startedFight(running, first.id, 'cave-rat');
+    startedFight(running, second.id, 'cave-rat#2');
+    vi.spyOn(Math, 'random').mockImplementation(() => HIGH);
+    pulses(ROUND_PULSES);
+    vi.restoreAllMocks();
+    expect(enemyIdsIn(running.engine, 'forest-path')).toEqual([]);
+    placingExcept(running.engine, 'cave-rat', () => {
+      throw new Error('the placement blew up');
+    });
+
+    pulses(RETURN_PULSES);
+
+    expect(running.engine.getCharacterRoomId('cave-rat#2')).toBe('forest-path');
+    expect(running.engine.getCharacterRoomId('cave-rat')).toBeUndefined();
+
+    vi.restoreAllMocks();
+    pulses(RETURN_PULSES);
+
+    expect(running.engine.getCharacterRoomId('cave-rat')).toBe('forest-path');
+    expect(running.engine.getCharacterValue('cave-rat', 'health')).toBe(RAT_HEALTH);
+  });
+
+  it('keeps out a creature world code removed in a new run, when an entry from the run before comes due', async () => {
+    useSteppedPulses();
+    const dir = await mkdtemp(join(tmpdir(), 'mudloom-demo-combat-'));
+    directories.push(dir);
+    const running = await start({
+      pulseMs: STEP_MS,
+      stores: makeSqliteStores({ dbPath: join(dir, 'world.db'), logger: silentLogger }),
+    });
+    await fellGoblinOnRound(running, 'Gwen');
+
+    await running.engine.stop();
+    await running.engine.start();
+    expect(running.engine.getPulseCount()).toBe(0);
+    expect(running.engine.getCharacterRoomId('goblin')).toBe('dark-cave');
+    expect(running.engine.removeCharacter('goblin')).toEqual({ status: 'removed' });
+
+    pulses(ROUND_PULSES + RETURN_PULSES + 1);
+
+    expect(running.engine.getCharacterRoomId('goblin')).toBeUndefined();
+    expect(goblinsIn(running.engine, 'dark-cave')).toEqual([]);
+  });
+
+  it('queues a fresh defeat in a new run, and returns it after one interval', async () => {
+    useSteppedPulses();
+    const dir = await mkdtemp(join(tmpdir(), 'mudloom-demo-combat-'));
+    directories.push(dir);
+    const running = await start({
+      pulseMs: STEP_MS,
+      stores: makeSqliteStores({ dbPath: join(dir, 'world.db'), logger: silentLogger }),
+    });
+    const first = await fellGoblinOnRound(running, 'Hob');
+    first.client.close();
+    await settle();
+    await running.engine.stop();
+    await running.engine.start();
+
+    const back = await running.join('Hob');
+    expect(welcomeId(back)).toBe(first.id);
+    expect(running.engine.getPlayerRoomId(first.id)).toBe('dark-cave');
+    expect(running.engine.setCharacterValue('goblin', 'health', 4)).toEqual({ status: 'set' });
+    say(back, 'attack goblin');
+    expect(lastOutput(back).content).toBe('You attack the Goblin.');
+    stubRandom();
+    pulses(ROUND_PULSES);
+    vi.restoreAllMocks();
+    expect(running.engine.getCharacterRoomId('goblin')).toBeUndefined();
+
+    pulses(RETURN_PULSES - 1);
+    expect(running.engine.getCharacterRoomId('goblin')).toBeUndefined();
+    pulses(1);
+
+    expect(running.engine.getCharacterRoomId('goblin')).toBe('dark-cave');
+    expect(goblinHealth(running.engine)).toBe(GOBLIN_HEALTH);
+  });
+
+  it('leaves a creature already standing when its entry comes due exactly as it is', async () => {
+    useSteppedPulses();
+    const running = await start({ pulseMs: STEP_MS });
+    const { client } = await fellGoblinOnRound(running, 'Ida');
+    expect(running.engine.placeCharacter('goblin', 'dark-cave')).toEqual({ status: 'placed' });
+    expect(running.engine.setCharacterValue('goblin', 'health', 12)).toEqual({ status: 'set' });
+    const mark = client.received.length;
+
+    pulses(RETURN_PULSES);
+
+    expect(running.engine.getCharacterRoomId('goblin')).toBe('dark-cave');
+    expect(goblinHealth(running.engine)).toBe(12);
+    expect(
+      outputs(client).filter((line) => line.content === 'The Goblin is back.'),
+    ).toEqual([]);
+    expect(roomUpdates(since(client, mark))).toEqual([]);
   });
 });
