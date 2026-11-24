@@ -1,8 +1,9 @@
 import type { ReactNode } from 'react';
 
-import type { IEnemyPublic, IItemPublic, INPCPublic, IPlayerPublic, IRoomState } from '@mudloom/shared';
+import type { IEnemyPublic, IItemPublic, INPCPublic, IPlayerPublic, IRoomState, IStat } from '@mudloom/shared';
 
 import { Inventory } from './Inventory.js';
+import { StatBar } from './StatBar.js';
 
 export interface SidebarProps {
   room: IRoomState;
@@ -45,16 +46,13 @@ export function Sidebar({ room, inventory, onCommand }: SidebarProps) {
           not a permanent one. */}
       <Presence title="NPCs" accent="npcs" count={room.npcs.length}>
         {room.npcs.map((npc: INPCPublic) => (
-          <InteractRow key={npc.id} name={npc.name} onCommand={onCommand} />
+          <InteractRow key={npc.id} name={npc.name} {...statsProp(npc.stats)} onCommand={onCommand} />
         ))}
       </Presence>
 
       <Presence title="Enemies" accent="enemies" count={room.enemies.length}>
-        {/* No health bar. The design draws one, but IEnemyPublic carries no
-            health and nothing yet fights — a bar over an invented
-            number would be the interface lying about the world. */}
         {room.enemies.map((enemy: IEnemyPublic) => (
-          <InteractRow key={enemy.id} name={enemy.name} onCommand={onCommand} />
+          <InteractRow key={enemy.id} name={enemy.name} {...statsProp(enemy.stats)} onCommand={onCommand} />
         ))}
       </Presence>
     </>
@@ -84,12 +82,20 @@ function Presence({ title, accent, count, children }: PresenceProps) {
   );
 }
 
+// Stats are optional on a character and exactOptionalPropertyTypes forbids
+// passing undefined to an optional prop, so the prop is spread in only when
+// there is something to show.
+function statsProp(stats: IStat[] | undefined): { stats?: readonly IStat[] } {
+  return stats !== undefined ? { stats } : {};
+}
+
 interface InteractRowProps {
   name: string;
+  stats?: readonly IStat[];
   onCommand: (input: string) => void;
 }
 
-function InteractRow({ name, onCommand }: InteractRowProps) {
+function InteractRow({ name, stats, onCommand }: InteractRowProps) {
   return (
     <div className="presence-row">
       <button
@@ -99,6 +105,13 @@ function InteractRow({ name, onCommand }: InteractRowProps) {
       >
         {name}
       </button>
+      {stats !== undefined && stats.length > 0 && (
+        <div className="presence-stats">
+          {stats.map((stat) => (
+            <StatBar key={stat.id} stat={stat} />
+          ))}
+        </div>
+      )}
     </div>
   );
 }
