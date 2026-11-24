@@ -18,6 +18,7 @@ import type {
   SetStatsResult,
   SetValueResult,
   TakeResult,
+  TeleportResult,
 } from '@mudloom/shared';
 import { matchByName } from '@mudloom/shared';
 
@@ -122,13 +123,12 @@ export interface GameEngineConfig {
 }
 
 // A move a hook asked for, waiting for the pulse that will carry it out. The
-// three arguments as they were given and not a destination worked out in
-// advance: a pulse is a whole beat away, in which the player may disconnect or
-// be moved somewhere else entirely, so what is replayed is the request and the
-// room it leads to is decided when it runs.
-interface ScheduledMove {
+// arguments as they were given and not a destination worked out in advance: a
+// pulse is a whole beat away, in which the player may disconnect or be moved
+// somewhere else entirely, so what is replayed is the request, and whether it
+// leads anywhere is decided when it runs.
+interface ScheduledRequest {
   playerId: string;
-  direction: string;
   // Required, with the undefined in the type rather than in the question mark.
   // Under exactOptionalPropertyTypes an absent property and one holding
   // undefined are different things, and this has to carry the argument exactly
@@ -137,6 +137,18 @@ interface ScheduledMove {
   // conditional spread to build.
   options: MoveOptions | undefined;
 }
+
+interface ScheduledExitMove extends ScheduledRequest {
+  kind: 'exit';
+  direction: string;
+}
+
+interface ScheduledRoomMove extends ScheduledRequest {
+  kind: 'room';
+  roomId: string;
+}
+
+type ScheduledMove = ScheduledExitMove | ScheduledRoomMove;
 
 export class GameEngine implements IEngineAPI {
   private readonly name: string;
@@ -1061,7 +1073,7 @@ export class GameEngine implements IEngineAPI {
     // the two, because there is nothing to pick: it is the same call, and
     // where it was made from is the answer.
     if (isHookRunning()) {
-      this.scheduledMoves.push({ playerId, direction, options });
+      this.scheduledMoves.push({ kind: 'exit', playerId, direction, options });
       // The status and nothing else, because nothing has happened yet. A room
       // here would have to be the one they are standing in, which is precisely
       // the answer that went stale between being handed over and being read.
@@ -1154,10 +1166,70 @@ export class GameEngine implements IEngineAPI {
     return { status: 'moved', room };
   }
 
+  // movePlayer's division of labour for a destination named by id: the deferral
+  // and the reset are decided here, and the move itself is performTeleport's, so
+  // the drain can carry one out without being read as the player acting.
+  movePlayerTo(playerId: string, roomId: string, options?: MoveOptions): TeleportResult {
+    if (isHookRunning()) {
+      this.scheduledMoves.push({ kind: 'room', playerId, roomId, options });
+      return { status: 'scheduled' };
+    }
+
+    // No hook is on the stack, so this is the player's own action, and it clears
+    // the count on the call for the reason movePlayer gives: what matters is
+    // where the call came from, not whether it went anywhere.
+    const player = this.connections?.getPlayer(playerId);
+    if (player !== undefined) {
+      this.consecutiveWorldMoves.delete(player);
+    }
+
+    return this.performTeleport(playerId, roomId, options);
+  }
+
+  private performTeleport(playerId: string, roomId: string, options?: MoveOptions): TeleportResult {
+    const connections = this.connections;
+
+    // The same single answer performMove gives for a session that ended and for
+    // an engine that is not started.
+    const player = connections?.getPlayer(playerId);
+    if (connections === undefined || player === undefined) {
+      return { status: 'no-player' };
+    }
+
+    const originId = player.currentRoomId;
+    const origin = originId === undefined ? undefined : this.world.getRoom(originId);
+    if (origin === undefined) {
+      this.logger.error('Cannot move a player who is not in a room this world declares', {
+        player: player.username,
+        room: originId,
+      });
+      return { status: 'broken-world' };
+    }
+
+    // Not logged, unlike the case above: this answer goes to whoever supplied
+    // the id, and they are the one who can act on it. The drain logs it for a
+    // scheduled move, which has nobody left to answer.
+    const destination = this.world.getRoom(roomId);
+    if (destination === undefined) {
+      return { status: 'no-room' };
+    }
+
+    // Nothing changes, so nothing is owed: no hook, no write, no notice, and no
+    // announce even if one was asked for, because the client already holds this
+    // room and naming it again would read as an arrival that did not happen.
+    if (destination === origin) {
+      return { status: 'moved', room: connections.stateOf(origin) };
+    }
+
+    const room = this.relocate(connections, player, origin, destination, options);
+
+    return { status: 'moved', room };
+  }
+
   // The steps of a move that do not depend on how the destination was chosen,
-  // which is why they stand apart from the exit resolution in performMove. The
-  // handler is a parameter because the caller has already narrowed it. Answers
-  // with the state it sent, leaving the result type to the caller.
+  // which is why they stand apart from what performMove and performTeleport each
+  // validate. The handler is a parameter because the caller has already narrowed
+  // it. Answers with the state it sent, leaving the result type to the caller.
   private relocate(
     connections: ConnectionHandler,
     player: Player,
@@ -1167,8 +1239,8 @@ export class GameEngine implements IEngineAPI {
   ): IRoomState {
     // Past every failure the caller answers and above every change below, which
     // is both halves of when a farewell is owed: the move is certain from here,
-    // so a no-exit or a dangling exit never says goodbye for a player who did
-    // not go, and nothing has moved yet, so the hook still finds them in the
+    // so a refused move never says goodbye for a player who did not go, and
+    // nothing has moved yet, so the hook still finds them in the
     // origin's occupant list, which is where a room's messages find them
     // (§8.1).
     origin.runLeaveHook(player.id, this, this.logger);
@@ -1178,9 +1250,9 @@ export class GameEngine implements IEngineAPI {
     player.currentRoomId = destination.id;
 
     // Below the three lines that moved them and past every failure the caller
-    // answers, so only a move that actually happened is written: a no-exit or a
-    // dangling exit left the player where they were, and a row saying otherwise
-    // would put them through a wall at the next start.
+    // answers, so only a move that actually happened is written: a refused move
+    // left the player where they were, and a row saying otherwise would put them
+    // through a wall at the next start.
     //
     // Queued rather than awaited, because a move is synchronous by contract and
     // every command in game/ depends on that. What it costs is named in
@@ -1276,6 +1348,14 @@ export class GameEngine implements IEngineAPI {
         continue;
       }
 
+      // Whether this asks for the room the player is already in, read now
+      // because an earlier move in this same drain may have just put them there.
+      // Such a request runs no hook, so no chain can grow from it: it neither
+      // spends the count nor is refused by it. Room moves only, because an exit
+      // leading back to its own room does run its hooks, and a self-loop that
+      // stopped counting would never be stopped.
+      const staysPut = move.kind === 'room' && move.roomId === player.currentRoomId;
+
       // What this move would make it. Refused here rather than where the hook
       // asked, and for the same reason the destination is worked out here: this
       // is where the move is, and the state a pulse-old request was made
@@ -1286,77 +1366,152 @@ export class GameEngine implements IEngineAPI {
       //
       // Only the world's moves are counted, so the player is never the one
       // refused: somebody being thrown between two rooms can still walk out of
-      // whichever of them they are standing in.
+      // whichever of them they are standing in. Both kinds share the one count,
+      // because a loop that alternates an exit with a teleport is still a player
+      // who never gets a turn.
       const ordered = (this.consecutiveWorldMoves.get(player) ?? 0) + 1;
-      if (ordered > MAX_CONSECUTIVE_WORLD_MOVES) {
-        this.reportStuckPlayer(player, move.direction);
+      if (!staysPut && ordered > MAX_CONSECUTIVE_WORLD_MOVES) {
+        this.reportStuckPlayer(player, move);
         continue;
       }
 
-      // performMove and not movePlayer, which would read a call with no hook
-      // on the stack as the player moving themselves and clear the very count
-      // being kept. That reset is the only thing this call goes without: the
-      // deferral above it cannot apply to a move already being carried out.
-      const result = this.performMove(move.playerId, move.direction, move.options);
+      const result =
+        move.kind === 'exit'
+          ? this.carryOutExitMove(player, move)
+          : this.carryOutRoomMove(player, move);
 
       // Counted once the move has happened and not before, so what is counted
       // is a player who was carried somewhere. A scheduled move that named an
-      // exit the room does not have moved nobody, and counting it would spend
-      // a legitimate trapdoor's allowance on somebody else's typo.
-      if (result.status === 'moved') {
+      // exit or a room that does not exist moved nobody, and counting it would
+      // spend a legitimate trapdoor's allowance on somebody else's typo. A
+      // staysPut request answers moved and carried nobody either.
+      if (result.status === 'moved' && !staysPut) {
         this.consecutiveWorldMoves.set(player, ordered);
       }
+    }
+  }
 
-      // Nobody is waiting on this: the hook that asked returned a pulse ago,
-      // and the player never asked at all, so nothing here writes to a connection.
-      // Four of the five answers are done with by now. moved was counted just
-      // above. broken-world was logged by the code that found the world broken,
-      // and a line here would double every one of them. Neither scheduled nor
-      // no-player can arrive: no hook is running on this stack, and the player
-      // was found a few lines above with nothing since able to end their
-      // session.
-      if (result.status === 'no-exit') {
-        // The answer that is a mistake in a file: a hook asked for a way out
-        // the room does not have. Named with enough to open that file — the
-        // room the player is standing in, which is the room the hook moved them
-        // from since nothing moved, the direction it asked for, and the exits
-        // that room does declare, so the creator reads the typo rather than
-        // going looking for it.
+  // The two below carry out one scheduled move each and report what only the
+  // drain can. performMove and performTeleport and not the public methods, which
+  // would read a call with no hook on the stack as the player moving themselves
+  // and clear the very count being kept. That reset is the only thing these
+  // calls go without: the deferral cannot apply to a move already being carried
+  // out.
+  //
+  // Nobody is waiting on the answer: the hook that asked returned a pulse ago,
+  // and the player never asked at all, so nothing here writes to a connection.
+  // Each kind has one answer to report, a mistake in a file. Of the rest, moved
+  // is counted by the drain, and broken-world was logged by the code that found
+  // the world broken, where a line here would double it. Neither scheduled nor
+  // no-player can arrive: no hook is running on this stack, and the drain found
+  // the player just before the call with nothing since able to end their
+  // session.
+  private carryOutExitMove(player: Player, move: ScheduledExitMove): MoveResult {
+    const result = this.performMove(move.playerId, move.direction, move.options);
+
+    switch (result.status) {
+      case 'no-exit':
+        // A hook asked for a way out the room does not have. Named with enough
+        // to open that file — the room the player is standing in, which is the
+        // room the hook moved them from since nothing moved, the direction it
+        // asked for, and the exits that room does declare, so the creator reads
+        // the typo rather than going looking for it.
         this.logger.error('A scheduled move asked for an exit the room does not have', {
           player: player.username,
           room: player.currentRoomId,
           direction: move.direction,
           exits: result.exits,
         });
+        break;
+
+      case 'moved':
+      case 'broken-world':
+      case 'no-player':
+      case 'scheduled':
+        break;
+
+      default: {
+        // Unreachable while every member has a case above, and the assignment
+        // turns the next member added to the contract into a compile error here.
+        const unreported: never = result;
+        this.logger.error('A scheduled move ended in an unknown answer', {
+          player: player.username,
+          result: unreported,
+        });
       }
     }
+
+    return result;
+  }
+
+  private carryOutRoomMove(player: Player, move: ScheduledRoomMove): TeleportResult {
+    const result = this.performTeleport(move.playerId, move.roomId, move.options);
+
+    switch (result.status) {
+      case 'no-room':
+        // A hook named a room this world does not have, and performTeleport left
+        // the report to whoever received the answer, which here is nobody else.
+        this.logger.error('A scheduled move asked for a room this world does not declare', {
+          player: player.username,
+          room: player.currentRoomId,
+          target: move.roomId,
+        });
+        break;
+
+      case 'moved':
+      case 'broken-world':
+      case 'no-player':
+      case 'scheduled':
+        break;
+
+      default: {
+        // The same compile-time check as the exit move above, for this union.
+        const unreported: never = result;
+        this.logger.error('A scheduled move ended in an unknown answer', {
+          player: player.username,
+          result: unreported,
+        });
+      }
+    }
+
+    return result;
   }
 
   // What a creator needs in order to find a world that will not let a player
   // stand still, which is a pair of rooms and not one: the refused move is the
   // way out of the room they are standing in now, and that file read alone
   // holds one ordinary trapdoor with nothing about it to explain this. The room
-  // on the other side is the rest of the loop, so the exit is resolved once
-  // more here for the sole purpose of naming it. The direction is the word the
-  // hook asked for rather than the exit it matched, because that word is what
-  // is written in the file about to be opened, and the limit is here so the
-  // number they ran into is not one they have to go and find.
+  // on the other side is the rest of the loop. A room move names it outright
+  // and has no direction to report; for an exit it is resolved once more here
+  // for the sole purpose of naming it. The direction is the word the hook asked
+  // for rather than the exit it matched, because that word is what is written
+  // in the file about to be opened, and the limit is here so the number they
+  // ran into is not one they have to go and find.
   //
   // Logged and nothing else, because there is nobody to answer: the hook that
   // asked returned a pulse ago and the player never asked for any of this. It
   // is broken-world by every measure that matters — the player cannot cause it
   // and cannot fix it — and with no caller left to hand that answer to, the
   // line below is the whole of the report.
-  private reportStuckPlayer(player: Player, direction: string): void {
+  private reportStuckPlayer(player: Player, move: ScheduledMove): void {
     const roomId = player.currentRoomId;
     const room = roomId === undefined ? undefined : this.world.getRoom(roomId);
-    const exit = room === undefined ? undefined : resolveDirection(direction, room.exits);
+
+    let route: { direction?: string; target: string | undefined };
+    if (move.kind === 'room') {
+      route = { target: move.roomId };
+    } else {
+      const exit = room === undefined ? undefined : resolveDirection(move.direction, room.exits);
+      route = {
+        direction: move.direction,
+        target: room === undefined || exit === undefined ? undefined : room.exits[exit],
+      };
+    }
 
     this.logger.error('Stopped a chain of moves the world kept ordering for one player', {
       player: player.username,
       room: roomId,
-      direction,
-      target: room === undefined || exit === undefined ? undefined : room.exits[exit],
+      ...route,
       limit: MAX_CONSECUTIVE_WORLD_MOVES,
     });
   }

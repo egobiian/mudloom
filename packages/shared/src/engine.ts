@@ -37,6 +37,19 @@ export interface MoveOptions {
   announce?: boolean;
 }
 
+// What became of an attempted movePlayerTo. The same answers as MoveResult
+// with one difference: no-room replaces no-exit, because there is no exit to
+// list. The target id names no room in this world, and that is a mistake in
+// whoever supplied the id, so it carries nothing for a player to act on.
+// no-player, broken-world and scheduled mean what they mean on MoveResult,
+// scheduled included: seen only by a hook, and nothing has moved yet.
+export type TeleportResult =
+  | { status: 'moved'; room: IRoomState }
+  | { status: 'no-room' }
+  | { status: 'no-player' }
+  | { status: 'broken-world' }
+  | { status: 'scheduled' };
+
 // What became of an attempted interaction. Two failures, not one boolean or
 // a nullable character, because each needs a different answer: not-found
 // carries present, the names of who is actually standing there, so a
@@ -129,6 +142,15 @@ export interface IEngineAPI {
   // of this would have to touch that bookkeeping itself, and keeping it
   // out of world-authored code is what this interface is for.
   movePlayer(playerId: string, direction: string, options?: MoveOptions): MoveResult;
+
+  // The same move, reached by room id instead of by walking an exit: a world
+  // uses it to send a defeated player to a respawn point, where no exit
+  // leads. From inside a hook it defers to the next pulse exactly as
+  // movePlayer does, and consecutive moves the world orders count against
+  // the same limit. Asking for the room the player already stands in
+  // answers moved with its state, runs no hooks and notifies nobody, since
+  // nothing changed. MoveOptions means what it means for movePlayer.
+  movePlayerTo(playerId: string, roomId: string, options?: MoveOptions): TeleportResult;
 
   // The whole interaction: resolving target against who is actually in the
   // player's room, then running the world's own hook for what that
