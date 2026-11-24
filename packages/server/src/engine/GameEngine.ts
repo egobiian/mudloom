@@ -684,10 +684,13 @@ export class GameEngine implements IEngineAPI {
       runLeaveHook: (room, playerId) => {
         room.runLeaveHook(playerId, this, this.logger);
       },
-      // Closed over this engine for the same reason, and landing on the world
-      // manager's own method, which is the one route to this hook's containment.
+      // Closed over this engine for the same reason, each landing on the world
+      // manager's own method, which is the one route to that hook's containment.
       runJoinHook: (playerId) => {
         this.world.runJoinHook(playerId, this, this.logger);
+      },
+      runPlayerLeaveHook: (playerId) => {
+        this.world.runPlayerLeaveHook(playerId, this, this.logger);
       },
       // The inventory mirror changing hands at the two edges of a session.
       // Closures over offlineInventories rather than the map itself, for the
@@ -937,8 +940,8 @@ export class GameEngine implements IEngineAPI {
 
     // After the teardown above rather than beside the clearInterval at the top,
     // because that teardown can still add to this: ending the held sessions and
-    // closing the transport each run the room's onLeave for whoever they end,
-    // and a hook that moves the player schedules like any other. Emptied for the
+    // closing the transport each run the leave hooks of whoever they end, and a
+    // hook that moves the player schedules like any other. Emptied for the
     // reason the occupant lists are — the loop that would have drained these
     // was stopped at the top of this method, so what is left is work nothing
     // will ever run, naming players who are already gone. Carried across, the
@@ -947,13 +950,13 @@ export class GameEngine implements IEngineAPI {
 
     // Every value still unsaved, on the last turn the queue will accept it. Here
     // and not beside the timer at the top, because ending the held sessions and
-    // closing the transports ran every onLeave above, and any of them may have
+    // closing the transports ran every leave hook above, and any of them may have
     // set a value.
     this.flushDirtyValues();
 
     // Drained here, after everything above that could still add to it and before
-    // the stores close under it. Every session has ended by now, each through a
-    // room's onLeave, and what a hook does is the world's business — so this is
+    // the stores close under it. Every session has ended by now, each through its
+    // leave hooks, and what a hook does is the world's business — so this is
     // the last moment at which a write can arrive. A queue abandoned instead
     // would lose a change a player was already told about, and one drained after
     // the close would fail every write it was holding.

@@ -24,13 +24,15 @@ import { listContentFiles } from './content-files.js';
 const WORLD_FILE_NAMES = ['world.ts', 'world.js'] as const;
 
 type WorldJoinHook = NonNullable<IWorldDef['onPlayerJoin']>;
+type WorldLeaveHook = NonNullable<IWorldDef['onPlayerLeave']>;
 type WorldPulseHook = NonNullable<IWorldDef['onPulse']>;
 
-// What is kept from a world definition. Both keys are always present, with the
+// What is kept from a world definition. Every key is always present, with the
 // undefined in the type rather than in a question mark, so the loader cannot
 // forget one of them: a world that declared no hook answers undefined for it.
 interface IWorldHooks {
   readonly onPlayerJoin: WorldJoinHook | undefined;
+  readonly onPlayerLeave: WorldLeaveHook | undefined;
   readonly onPulse: WorldPulseHook | undefined;
 }
 
@@ -102,6 +104,7 @@ export class WorldManager {
   // world has no id of its own, so the path is the only name a failure report
   // can give the creator to open.
   private joinHook: { hook: WorldJoinHook; file: string } | undefined = undefined;
+  private leaveHook: { hook: WorldLeaveHook; file: string } | undefined = undefined;
   private pulseHook: { hook: WorldPulseHook; file: string } | undefined = undefined;
 
   // A failed load leaves a half-built world behind, which is correct: every
@@ -326,12 +329,14 @@ export class WorldManager {
 
     if (file === undefined) {
       this.joinHook = undefined;
+      this.leaveHook = undefined;
       this.pulseHook = undefined;
       return;
     }
 
-    const { onPlayerJoin, onPulse } = await importWorldHooks(file);
+    const { onPlayerJoin, onPlayerLeave, onPulse } = await importWorldHooks(file);
     this.joinHook = onPlayerJoin === undefined ? undefined : { hook: onPlayerJoin, file };
+    this.leaveHook = onPlayerLeave === undefined ? undefined : { hook: onPlayerLeave, file };
     this.pulseHook = onPulse === undefined ? undefined : { hook: onPulse, file };
   }
 
@@ -349,6 +354,25 @@ export class WorldManager {
     runHook({
       invoke: () => hook(playerId, engine),
       hookName: 'onPlayerJoin',
+      entity: 'World',
+      entityId: file,
+      playerId,
+      logger,
+    });
+  }
+
+  // runJoinHook's shape and its reasons, for the other end of a session.
+  runPlayerLeaveHook(playerId: string, engine: IEngineAPI, logger: ILogger): void {
+    const leaveHook = this.leaveHook;
+    if (leaveHook === undefined) {
+      return;
+    }
+
+    const { hook, file } = leaveHook;
+
+    runHook({
+      invoke: () => hook(playerId, engine),
+      hookName: 'onPlayerLeave',
       entity: 'World',
       entityId: file,
       playerId,
@@ -850,9 +874,9 @@ async function isPresent(file: string): Promise<boolean> {
   }
 }
 
-// The world equivalent of importRoomDef, answering with the two things kept from
-// the definition. Each hook is read here, once, so what was checked is what
-// runs: a getter read again at each join or pulse could hand back something else.
+// The world equivalent of importRoomDef, answering with the hooks kept from the
+// definition. Each is read here, once, so what was checked is what runs: a getter
+// read again at each join, departure or pulse could hand back something else.
 async function importWorldHooks(file: string): Promise<IWorldHooks> {
   let module: unknown;
 
@@ -884,12 +908,14 @@ async function importWorldHooks(file: string): Promise<IWorldHooks> {
   }
 
   let onPlayerJoin: unknown;
+  let onPlayerLeave: unknown;
   let onPulse: unknown;
 
   try {
     // A getter is the creator's code too, and one that throws here would
     // otherwise surface as a bare error with no file attached.
     onPlayerJoin = 'onPlayerJoin' in def ? def.onPlayerJoin : undefined;
+    onPlayerLeave = 'onPlayerLeave' in def ? def.onPlayerLeave : undefined;
     onPulse = 'onPulse' in def ? def.onPulse : undefined;
   } catch (error) {
     throw new Error(`Could not load world definition ${file}: ${messageOf(error)}`, {
@@ -898,8 +924,9 @@ async function importWorldHooks(file: string): Promise<IWorldHooks> {
   }
 
   assertJoinHook(onPlayerJoin, file);
+  assertLeaveHook(onPlayerLeave, file);
   assertPulseHook(onPulse, file);
-  return { onPlayerJoin, onPulse };
+  return { onPlayerJoin, onPlayerLeave, onPulse };
 }
 
 // Stricter than the other definitions' object check, because nothing else here
@@ -936,6 +963,20 @@ function assertJoinHook(value: unknown, file: string): asserts value is WorldJoi
       `${file}: the world has ${describe(value)} where its onPlayerJoin should be. ` +
         'onPlayerJoin(playerId, engine) is what the world does each time a player enters ' +
         'the game; leave it out for a world with nothing to do then.',
+    );
+  }
+}
+
+// Refused at load for assertJoinHook's reason, once per departure instead.
+function assertLeaveHook(
+  value: unknown,
+  file: string,
+): asserts value is WorldLeaveHook | undefined {
+  if (value !== undefined && typeof value !== 'function') {
+    throw new Error(
+      `${file}: the world has ${describe(value)} where its onPlayerLeave should be. ` +
+        "onPlayerLeave(playerId, engine) is what the world does each time a player's " +
+        'session ends; leave it out for a world with nothing to do then.',
     );
   }
 }

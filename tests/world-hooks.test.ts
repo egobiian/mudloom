@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setImmediate, setTimeout } from 'node:timers';
@@ -9,7 +9,12 @@ import { afterEach, describe, expect, it } from 'vitest';
 // repository imports the engine, so this file never depends on a build.
 import { GameEngine } from '../packages/server/src/engine/GameEngine.ts';
 import type { ILogger } from '../packages/server/src/logging/logger.ts';
-import type { ServerMessage } from '../packages/server/src/net/transport.ts';
+import type {
+  IPlayerConnection,
+  ITransport,
+  ITransportHost,
+  ServerMessage,
+} from '../packages/server/src/net/transport.ts';
 // Every engine here gets an in-memory database: isolation with nothing on
 // disk, the same way port: 0 gets an isolated port. Nothing here ever reaches
 // the project's own data/.
@@ -633,3 +638,547 @@ describe('world onPulse', () => {
     expect(message).toContain('onPulse');
   });
 });
+
+// What follows is about the other end of a session. A fixture module is a file
+// of its own and, once a player has left, a socket is no use as its channel: the
+// departing connection is gone, and for an engine that stops nobody is left in
+// the room to listen. So these worlds write a line to a trace file per hook run,
+// which outlives every session and says in what order things happened.
+
+interface DepartureRigOptions {
+  readonly grace?: number;
+  readonly dbPath?: string;
+  readonly worldSource: string;
+}
+
+interface DepartureRig {
+  readonly engine: GameEngine;
+  readonly logger: RecordingLogger;
+  readonly transport: MemoryTransport;
+  readonly worldFile: string;
+  join(username: string, resumeId?: string): Promise<IMemoryClient>;
+  trace(): Promise<string[]>;
+  // Lines of the trace that start with the prefix.
+  traced(prefix: string): Promise<string[]>;
+  stop(): Promise<void>;
+}
+
+// The room reports its own onLeave to the trace and tells whoever arrives what
+// the player value 'farewell' holds, which is how a value written by a leave
+// hook is read back after a rejoin.
+function departureHubSource(tracePath: string): string {
+  return `
+import { appendFileSync } from 'node:fs';
+export default {
+  id: 'hub',
+  name: 'Hub',
+  start: true,
+  exits: {},
+  onEnter(playerId, engine) {
+    engine.sendTo(playerId, { type: 'system', content: 'enter:' + String(engine.getPlayerValue(playerId, 'farewell')) });
+  },
+  onLeave(playerId, engine) {
+    appendFileSync(${JSON.stringify(tracePath)}, 'room:onLeave:' + engine.getPlayer(playerId)?.username + '\\n');
+  },
+};
+`;
+}
+
+// The prelude a departure world starts with: a trace function and a snapshot of
+// what the engine answers about a player at that moment.
+function tracePrelude(tracePath: string): string {
+  return `
+import { appendFileSync } from 'node:fs';
+const trace = (line) => appendFileSync(${JSON.stringify(tracePath)}, line + '\\n');
+const snapshot = (playerId, engine) => {
+  const player = engine.getPlayer(playerId);
+  const roomId = engine.getPlayerRoomId(playerId);
+  const occupants = roomId === undefined ? [] : (engine.getRoom(roomId)?.players ?? []).map((p) => p.username);
+  return [player?.username, roomId, occupants.join(',')].join(':');
+};
+`;
+}
+
+async function runDeparture(
+  fixture: Fixture,
+  options: (tracePath: string) => DepartureRigOptions,
+): Promise<DepartureRig> {
+  const tracePath = join(fixture.dir, 'trace.log');
+  await writeFile(tracePath, '', 'utf8');
+  await writeFile(join(fixture.dir, 'rooms', 'hub.ts'), departureHubSource(tracePath), 'utf8');
+  const resolved = options(tracePath);
+  const worldFile = await fixture.writeWorld('world.ts', resolved.worldSource);
+
+  process.on('unhandledRejection', onUnhandled);
+  const logger = makeLogger();
+  const transport = new MemoryTransport();
+  const config = {
+    name: 'World Hooks Test World',
+    gamePath: fixture.dir,
+    logger,
+    stores: makeSqliteStores({ dbPath: resolved.dbPath ?? ':memory:', logger }),
+    transports: [transport],
+    pulseMs: FAST_PULSE_MS,
+  };
+  const engine = new GameEngine(
+    resolved.grace === undefined ? config : { ...config, reconnectGracePulses: resolved.grace },
+  );
+
+  const clients: IMemoryClient[] = [];
+  let stopped = false;
+  const stop = async (): Promise<void> => {
+    if (stopped) {
+      return;
+    }
+    stopped = true;
+    for (const client of clients) {
+      client.close();
+    }
+    await engine.stop();
+  };
+  stoppers.push(stop);
+  await engine.loadWorld();
+  await engine.start();
+
+  const trace = async (): Promise<string[]> =>
+    (await readFile(tracePath, 'utf8')).split('\n').filter((line) => line !== '');
+
+  return {
+    engine,
+    logger,
+    transport,
+    worldFile,
+    stop,
+    trace,
+    traced: async (prefix) => (await trace()).filter((line) => line.startsWith(prefix)),
+    join: async (username, resumeId) => {
+      const client = transport.connect();
+      clients.push(client);
+      client.send(
+        resumeId === undefined
+          ? { type: 'player:join', username }
+          : { type: 'player:join', username, resumeId },
+      );
+      await settle();
+      return client;
+    },
+  };
+}
+
+// A world whose hooks only trace, with a snapshot of what the engine answers.
+function tracingWorld(tracePath: string, extraLeaveBody = ''): string {
+  return `${tracePrelude(tracePath)}
+export default {
+  onPlayerJoin(playerId, engine) { trace('world:join:' + snapshot(playerId, engine)); },
+  onPlayerLeave(playerId, engine) {
+    trace('world:leave:' + snapshot(playerId, engine));
+    ${extraLeaveBody}
+  },
+};
+`;
+}
+
+function playerLeftCount(client: IMemoryClient): number {
+  return client.received.filter((message) => message.type === 'room:playerLeft').length;
+}
+
+function isOnlineIn(engine: GameEngine, username: string): boolean {
+  return engine.getPlayers().some((player) => player.username === username);
+}
+
+async function leaves(rig: DepartureRig, username: string): Promise<string[]> {
+  return rig.traced(`world:leave:${username}:`);
+}
+
+describe('world onPlayerLeave: loading', () => {
+  it.each<[string, string]>([
+    ['a string', "'nope'"],
+    ['an object', '{}'],
+    ['a number', '3'],
+  ])('names the file and the property when onPlayerLeave is %s', async (_label, value) => {
+    const fixture = await makeFixture();
+    const file = await fixture.writeWorld('world.ts', `export default { onPlayerLeave: ${value} };`);
+
+    const message = messageOf(await loadError(fixture));
+    expect(message).toContain(file);
+    expect(message).toContain('onPlayerLeave');
+  });
+
+  it('accepts a world with onPlayerLeave absent or undefined', async () => {
+    for (const body of ['{ onPlayerJoin() {} }', '{ onPlayerLeave: undefined }']) {
+      const fixture = await makeFixture();
+      await fixture.writeWorld('world.ts', `export default ${body};`);
+      const { join, logger } = await run(fixture);
+
+      const client = await join('Ada');
+      client.close();
+      await settle();
+      expect(logger.errors).toEqual([]);
+    }
+  });
+});
+
+describe('world onPlayerLeave: a normal departure', () => {
+  it('runs after the room onLeave and before the player leaves the room, with the engine still answering about them', async () => {
+    const fixture = await makeFixture();
+    const rig = await runDeparture(fixture, (tracePath) => ({ worldSource: tracingWorld(tracePath) }));
+
+    const observer = await rig.join('Bea');
+    const ada = await rig.join('Ada');
+    ada.close();
+    await waitUntil(() => !isOnlineIn(rig.engine, 'Ada'), 'Ada to leave');
+
+    const trace = await rig.trace();
+    const roomAt = trace.indexOf('room:onLeave:Ada');
+    const worldAt = trace.indexOf('world:leave:Ada:hub:Bea,Ada');
+    expect(roomAt).toBeGreaterThanOrEqual(0);
+    expect(worldAt).toBeGreaterThan(roomAt);
+    // Afterwards the player is out of the room, and the room's occupants were
+    // told only once the hook had run.
+    expect(rig.engine.getRoom('hub')?.players.map((player) => player.username)).toEqual(['Bea']);
+    expect(rig.engine.getPlayerRoomId(welcomeId(ada))).toBeUndefined();
+    expect(playerLeftCount(observer)).toBe(1);
+  });
+
+  it('runs exactly once per session, and once more for the next session of the same player', async () => {
+    const fixture = await makeFixture();
+    const rig = await runDeparture(fixture, (tracePath) => ({ worldSource: tracingWorld(tracePath) }));
+
+    const first = await rig.join('Ada');
+    first.close();
+    await waitUntil(() => !isOnlineIn(rig.engine, 'Ada'), 'Ada to leave');
+    await settle();
+    expect(await leaves(rig, 'Ada')).toHaveLength(1);
+
+    const second = await rig.join('Ada');
+    second.close();
+    await waitUntil(() => !isOnlineIn(rig.engine, 'Ada'), 'Ada to leave again');
+    expect(await leaves(rig, 'Ada')).toHaveLength(2);
+  });
+
+  it('saves a value set inside the hook, read back after the player rejoins', async () => {
+    const fixture = await makeFixture();
+    const rig = await runDeparture(fixture, (tracePath) => ({
+      worldSource: tracingWorld(
+        tracePath,
+        "engine.setPlayerValue(playerId, 'farewell', 'said-' + engine.getPlayer(playerId).username);",
+      ),
+    }));
+
+    const first = await rig.join('Ada');
+    first.close();
+    await waitUntil(() => !isOnlineIn(rig.engine, 'Ada'), 'Ada to leave');
+
+    const second = await rig.join('Ada');
+    expect(contents(second)).toContain('enter:said-Ada');
+  });
+
+  it('saves a value set inside the hook across a restart on a file database', async () => {
+    const fixture = await makeFixture();
+    const storage = await mkdtemp(join(tmpdir(), 'mudloom-world-hooks-db-'));
+    directories.push(storage);
+    const dbPath = join(storage, 'world.db');
+    const source = (tracePath: string): DepartureRigOptions => ({
+      dbPath,
+      worldSource: tracingWorld(
+        tracePath,
+        "engine.setPlayerValue(playerId, 'farewell', 'said-' + engine.getPlayer(playerId).username);",
+      ),
+    });
+
+    const first = await runDeparture(fixture, source);
+    const ada = await first.join('Ada');
+    ada.close();
+    await waitUntil(() => !isOnlineIn(first.engine, 'Ada'), 'Ada to leave');
+    await first.stop();
+
+    const second = await runDeparture(fixture, source);
+    const back = await second.join('Ada');
+    expect(contents(back)).toContain('enter:said-Ada');
+  });
+
+  it('contains a hook that throws: logged with its detail, teardown completes, the name is free again', async () => {
+    const fixture = await makeFixture();
+    const rig = await runDeparture(fixture, (tracePath) => ({
+      worldSource: `${tracePrelude(tracePath)}
+export default {
+  onPlayerLeave(playerId, engine) { trace('world:leave:' + snapshot(playerId, engine)); throw new Error('leave exploded'); },
+};`,
+    }));
+
+    const observer = await rig.join('Bea');
+    const ada = await rig.join('Ada');
+    const adaId = welcomeId(ada);
+    ada.close();
+    await waitUntil(() => !isOnlineIn(rig.engine, 'Ada'), 'Ada to leave');
+
+    expect(rig.logger.errors).toHaveLength(1);
+    expect(rig.logger.errors[0]?.message).toBe('Hook failed');
+    expect(contextOf(rig.logger.errors[0])).toMatchObject({
+      entity: 'World',
+      hook: 'onPlayerLeave',
+      id: rig.worldFile,
+      player: adaId,
+      error: 'leave exploded',
+    });
+    expect(rig.engine.getRoom('hub')?.players.map((player) => player.username)).toEqual(['Bea']);
+    expect(playerLeftCount(observer)).toBe(1);
+
+    const again = await rig.join('Ada');
+    expect(welcomeId(again)).toBe(adaId);
+  });
+
+  it('contains an async hook that rejects, with no unhandled rejection', async () => {
+    const fixture = await makeFixture();
+    const rig = await runDeparture(fixture, () => ({
+      worldSource: "export default { async onPlayerLeave() { throw new Error('async leave exploded'); } };",
+    }));
+
+    const ada = await rig.join('Ada');
+    ada.close();
+    await waitUntil(() => rig.logger.errors.length > 0, 'the rejection to be logged');
+    await settle();
+
+    expect(contextOf(rig.logger.errors[0])).toMatchObject({ entity: 'World', hook: 'onPlayerLeave' });
+    expect(unhandled).toEqual([]);
+    expect(isOnlineIn(rig.engine, 'Ada')).toBe(false);
+  });
+
+  it('still runs once when the onPlayerJoin hook threw', async () => {
+    const fixture = await makeFixture();
+    const rig = await runDeparture(fixture, (tracePath) => ({
+      worldSource: `${tracePrelude(tracePath)}
+export default {
+  onPlayerJoin(playerId, engine) { trace('world:join:' + snapshot(playerId, engine)); throw new Error('join exploded'); },
+  onPlayerLeave(playerId, engine) { trace('world:leave:' + snapshot(playerId, engine)); },
+};`,
+    }));
+
+    const ada = await rig.join('Ada');
+    ada.close();
+    await waitUntil(() => !isOnlineIn(rig.engine, 'Ada'), 'Ada to leave');
+
+    expect(await rig.traced('world:join:')).toHaveLength(1);
+    expect(await leaves(rig, 'Ada')).toHaveLength(1);
+    expect(rig.logger.errors.map((entry) => contextOf(entry).hook)).toEqual(['onPlayerJoin']);
+  });
+
+  it('produces one onLeave, one onPlayerLeave and one room:playerLeft when the hook calls quit', async () => {
+    const fixture = await makeFixture();
+    const rig = await runDeparture(fixture, (tracePath) => ({
+      worldSource: tracingWorld(
+        tracePath,
+        `const quit = engine.getCommands().find((command) => command.name === 'quit');
+         quit.execute(playerId, [], engine);`,
+      ),
+    }));
+
+    const observer = await rig.join('Bea');
+    const ada = await rig.join('Ada');
+    ada.send({ type: 'player:command', input: 'quit' });
+    await waitUntil(() => !isOnlineIn(rig.engine, 'Ada'), 'Ada to leave');
+    await settle();
+    await settle();
+
+    expect(await rig.traced('room:onLeave:Ada')).toHaveLength(1);
+    expect(await leaves(rig, 'Ada')).toHaveLength(1);
+    expect(playerLeftCount(observer)).toBe(1);
+    expect(rig.logger.errors).toEqual([]);
+  });
+});
+
+describe('world onPlayerLeave: a join that did not complete', () => {
+  it('does not run for a session whose welcome could not be delivered', async () => {
+    const fixture = await makeFixture();
+    const tracePath = join(fixture.dir, 'trace.log');
+    await writeFile(tracePath, '', 'utf8');
+    await writeFile(join(fixture.dir, 'rooms', 'hub.ts'), departureHubSource(tracePath), 'utf8');
+    await fixture.writeWorld('world.ts', tracingWorld(tracePath));
+
+    const transport = new ThrowingTransport();
+    const logger = makeLogger();
+    const engine = new GameEngine({
+      name: 'World Hooks Test World',
+      gamePath: fixture.dir,
+      logger,
+      stores: makeSqliteStores({ dbPath: ':memory:', logger }),
+      transports: [transport],
+      pulseMs: FAST_PULSE_MS,
+    });
+    stoppers.push(() => engine.stop());
+    await engine.loadWorld();
+    await engine.start();
+
+    const broken = transport.connect();
+    transport.deliver(broken, { type: 'player:join', username: 'Ada' });
+    await waitUntil(() => broken.closes > 0, 'the broken connection to be closed');
+    await settle();
+
+    expect(engine.getPlayers()).toEqual([]);
+    const lines = (await readFile(tracePath, 'utf8')).split('\n').filter((line) => line !== '');
+    expect(lines.filter((line) => line.startsWith('world:join:'))).toEqual([]);
+    expect(lines.filter((line) => line.startsWith('world:leave:'))).toEqual([]);
+
+    // The control: the same world and the same transport, with a connection that
+    // can be welcomed, does produce both.
+    const working = transport.connect();
+    working.mute = true;
+    transport.deliver(working, { type: 'player:join', username: 'Ada' });
+    await settle();
+    working.close();
+    await waitUntil(() => engine.getPlayers().length === 0, 'the working session to end');
+    const after = (await readFile(tracePath, 'utf8')).split('\n').filter((line) => line !== '');
+    expect(after.filter((line) => line.startsWith('world:join:'))).toHaveLength(1);
+    expect(after.filter((line) => line.startsWith('world:leave:'))).toHaveLength(1);
+  });
+});
+
+describe('world onPlayerLeave: held sessions', () => {
+  const GRACE = 25;
+
+  it('waits for the hold to expire and then runs exactly once', async () => {
+    const fixture = await makeFixture();
+    const rig = await runDeparture(fixture, (tracePath) => ({
+      grace: GRACE,
+      worldSource: tracingWorld(tracePath),
+    }));
+
+    const ada = await rig.join('Ada');
+    ada.close();
+    const dropped = rig.engine.getPulseCount();
+    await waitUntil(() => rig.engine.getPulseCount() >= dropped + 3, 'a few pulses into the hold');
+    expect(await leaves(rig, 'Ada')).toEqual([]);
+    expect(isOnlineIn(rig.engine, 'Ada')).toBe(true);
+
+    await waitUntil(() => !isOnlineIn(rig.engine, 'Ada'), 'the hold to expire');
+    expect(await leaves(rig, 'Ada')).toHaveLength(1);
+
+    const expired = rig.engine.getPulseCount();
+    await waitUntil(() => rig.engine.getPulseCount() >= expired + 3, 'pulses after the expiry');
+    expect(await leaves(rig, 'Ada')).toHaveLength(1);
+  });
+
+  it('does not run when the player reconnects within the hold, and runs once at the real departure', async () => {
+    const fixture = await makeFixture();
+    const rig = await runDeparture(fixture, (tracePath) => ({
+      grace: GRACE,
+      worldSource: tracingWorld(tracePath),
+    }));
+
+    const first = await rig.join('Ada');
+    const adaId = welcomeId(first);
+    first.close();
+    const second = await rig.join('Ada', adaId);
+    expect(welcomeId(second)).toBe(adaId);
+    expect(await rig.traced('world:join:')).toHaveLength(1);
+    expect(await leaves(rig, 'Ada')).toEqual([]);
+
+    const held = rig.engine.getPulseCount();
+    await waitUntil(() => rig.engine.getPulseCount() >= held + 3, 'pulses after the reconnection');
+    expect(await leaves(rig, 'Ada')).toEqual([]);
+
+    second.send({ type: 'player:command', input: 'quit' });
+    await waitUntil(() => !isOnlineIn(rig.engine, 'Ada'), 'Ada to quit');
+    await settle();
+    expect(await leaves(rig, 'Ada')).toHaveLength(1);
+  });
+
+  it('does not run when a new connection takes over a live session by resumeId, and runs once at the real departure', async () => {
+    const fixture = await makeFixture();
+    const rig = await runDeparture(fixture, (tracePath) => ({
+      grace: GRACE,
+      worldSource: tracingWorld(tracePath),
+    }));
+
+    const original = await rig.join('Ada');
+    const adaId = welcomeId(original);
+    const taker = await rig.join('Ada', adaId);
+    expect(welcomeId(taker)).toBe(adaId);
+    await settle();
+    expect(await leaves(rig, 'Ada')).toEqual([]);
+    expect(isOnlineIn(rig.engine, 'Ada')).toBe(true);
+
+    taker.send({ type: 'player:command', input: 'quit' });
+    await waitUntil(() => !isOnlineIn(rig.engine, 'Ada'), 'Ada to quit');
+    await settle();
+    expect(await leaves(rig, 'Ada')).toHaveLength(1);
+    expect(await rig.traced('room:onLeave:Ada')).toHaveLength(1);
+  });
+});
+
+describe('world onPlayerLeave: engine stop', () => {
+  it('runs once for a live session and once for a held one', async () => {
+    const fixture = await makeFixture();
+    const rig = await runDeparture(fixture, (tracePath) => ({
+      grace: 500,
+      worldSource: tracingWorld(tracePath),
+    }));
+
+    await rig.join('Ada');
+    const bea = await rig.join('Bea');
+    bea.close();
+    expect(isOnlineIn(rig.engine, 'Bea')).toBe(true);
+    expect(await rig.traced('world:leave:')).toEqual([]);
+
+    await rig.stop();
+
+    expect(await leaves(rig, 'Ada')).toHaveLength(1);
+    expect(await leaves(rig, 'Bea')).toHaveLength(1);
+    expect(await rig.traced('world:leave:')).toHaveLength(2);
+  });
+});
+
+interface FakeConnection extends IPlayerConnection {
+  closes: number;
+  mute: boolean;
+  readonly sent: ServerMessage[];
+}
+
+// MemoryTransport cannot throw from send(), and a failed welcome is exactly a
+// send() that does. Connections made here throw on every message until muted,
+// and report their death to the host once, as the transport contract requires.
+class ThrowingTransport implements ITransport {
+  private host: ITransportHost | undefined = undefined;
+  private nextId = 1;
+
+  async start(host: ITransportHost): Promise<void> {
+    this.host = host;
+  }
+
+  async stop(): Promise<void> {
+    this.host = undefined;
+  }
+
+  connect(): FakeConnection {
+    const host = this.host;
+    if (host === undefined) {
+      throw new Error('connect() before start().');
+    }
+    const sent: ServerMessage[] = [];
+    const connection: FakeConnection = {
+      id: `fake-${this.nextId}`,
+      closes: 0,
+      mute: false,
+      sent,
+      send(message) {
+        if (!connection.mute) {
+          throw new Error('the wire is broken');
+        }
+        sent.push(message);
+      },
+      close() {
+        if (connection.closes > 0) {
+          return;
+        }
+        connection.closes += 1;
+        host.disconnected(connection);
+      },
+    };
+    this.nextId += 1;
+    return connection;
+  }
+
+  deliver(connection: FakeConnection, message: Parameters<ITransportHost['received']>[1]): void {
+    this.host?.received(connection, message);
+  }
+}

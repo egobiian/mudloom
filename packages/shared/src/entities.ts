@@ -143,6 +143,15 @@ export interface IWorldDef {
   // not run when a player reconnects and takes over their own live session,
   // because that player never left.
   onPlayerJoin?: (playerId: string, engine: IEngineAPI) => void;
+  // Runs once when a player's session ends, after the onLeave of the room they
+  // stood in and before they are removed from it, so the engine still answers
+  // about them. It runs only for a session whose onPlayerJoin ran, so a world
+  // never cleans up after a player it did not set up: a join that failed
+  // before reaching that hook does not produce it. A dropped connection being
+  // held for reconnection does not run it until the hold expires, and a player
+  // reconnecting to their own session does not run it at all, because that
+  // player never left.
+  onPlayerLeave?: (playerId: string, engine: IEngineAPI) => void;
   // Runs once per engine pulse for the world as a whole, with no player
   // attached, whether or not anyone is connected. Within a pulse, moves
   // scheduled by earlier hooks are carried out first, then this hook, then
