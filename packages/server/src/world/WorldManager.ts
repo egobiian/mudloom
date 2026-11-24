@@ -52,10 +52,11 @@ const NPC_KIND: ICharacterKind = { label: 'NPC', defName: 'INPCDef' };
 const ENEMY_KIND: ICharacterKind = { label: 'enemy', defName: 'IEnemyDef' };
 
 // The loaded world: every room the creator authored, held by id, and the one
-// room a new player begins in. The characters are loaded here too but not held
-// here — each is attached to the room its own definition names, because
-// placement is declared by the thing being placed (§6.1) and a room is what
-// a client asks for when it wants to know who is standing in it.
+// room a new player begins in. Each character is attached to the room its own
+// definition names, because placement is declared by the thing being placed
+// (§6.1) and a room is what a client asks for when it wants to know who is
+// standing in it. They are indexed here by id as well, for whatever addresses
+// one character without knowing where it stands.
 //
 // What it refuses to decide is the point. A world that contradicts itself
 // throws at load naming the files that disagree, because the alternatives are
@@ -82,19 +83,24 @@ export class WorldManager {
   // path here would have getStartRoom blame game/npcs/ for a missing start flag.
   private readonly loadedFrom: string[] = [];
   // How many characters were placed, counted as they load rather than found
-  // again afterwards: a room answers getNPCs() with a fresh array, so measuring
-  // the world would mean allocating two copies of it to read two lengths. Two
-  // counters and not one, because what a creator reads back at startup has to
-  // be what they wrote — thirty NPCs and no enemies is a different world from
-  // fifteen of each, and one number cannot tell them apart.
+  // again afterwards: the index below holds both kinds together, so measuring
+  // either would mean classifying every character a second time. Two counters
+  // and not one, because what a creator reads back at startup has to be what
+  // they wrote — thirty NPCs and no enemies is a different world from fifteen of
+  // each, and one number cannot tell them apart.
   private npcCount = 0;
   private enemyCount = 0;
-  // The item definitions, held here by id unlike the characters, which are
-  // attached to their rooms: a prototype declares no single place — spawn may
-  // name several rooms or none — and what reads one is the engine at load,
-  // pairing each stored instance with the definition it was made from. The
-  // instances themselves never live here; they are recorded by a store and
-  // dealt to the rooms and inventories that hold them.
+  // Every character by id, both kinds in one index because the id is what a
+  // world addresses one by and it does not say which kind it means. Each sits
+  // beside the file that declared it, so a duplicate can name both. A namespace
+  // of its own: a room and a character may both be called 'well'.
+  private readonly characters = new Map<string, { character: NPC; file: string }>();
+  // The item definitions, held here by id and in no room, unlike the characters:
+  // a prototype declares no single place — spawn may name several rooms or none
+  // — and what reads one is the engine at load, pairing each stored instance
+  // with the definition it was made from. The instances themselves never live
+  // here; they are recorded by a store and dealt to the rooms and inventories
+  // that hold them.
   private readonly itemPrototypes = new Map<string, IItemDef>();
   // itemId -> the file that declared it, kept apart from `sources` above
   // because items and rooms are different namespaces: a world naming both a
@@ -227,6 +233,17 @@ export class WorldManager {
       const def = await importCharacterDef(file, kind);
       const character = build(def, file);
 
+      // Against both kinds, since an NPC and an enemy sharing an id would leave
+      // a world's call addressing whichever happened to load last.
+      const declaredIn = this.characters.get(character.id)?.file;
+      if (declaredIn !== undefined) {
+        throw new Error(
+          `Duplicate character id '${character.id}', declared in ${declaredIn} and in ` +
+            `${file}. An id names exactly one character across game/npcs/ and ` +
+            'game/enemies/; rename one of them.',
+        );
+      }
+
       const room = this.rooms.get(character.roomId);
 
       // The other failure rule, and deliberately not the one above: not
@@ -246,6 +263,7 @@ export class WorldManager {
       }
 
       room.addCharacter(character);
+      this.characters.set(character.id, { character, file });
       placed += 1;
     }
 
@@ -463,16 +481,24 @@ export class WorldManager {
   }
 
   // The two the loaders counted, for the line loadWorld() writes at startup.
-  // They are read off a field rather than off the world because the world does
-  // not hold them: the characters are in the rooms, each of which answers with
-  // a fresh array, so adding the lengths up would mean copying every character
-  // in the world to measure it and throwing the copies away.
   getNPCCount(): number {
     return this.npcCount;
   }
 
   getEnemyCount(): number {
     return this.enemyCount;
+  }
+
+  getCharacter(id: string): NPC | undefined {
+    return this.characters.get(id)?.character;
+  }
+
+  // The characters outlive a run, being the loaded world, and their values do
+  // not. The engine calls this as a run begins.
+  clearCharacterValues(): void {
+    for (const { character } of this.characters.values()) {
+      character.clearValues();
+    }
   }
 
   getItemPrototype(id: string): IItemDef | undefined {

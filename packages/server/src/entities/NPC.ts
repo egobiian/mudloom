@@ -1,14 +1,15 @@
-import type { IEnemyPublic, IEngineAPI, INPCDef, INPCPublic } from '@mudloom/shared';
+import type { IEnemyPublic, IEngineAPI, INPCDef, INPCPublic, JsonValue } from '@mudloom/shared';
 
 import type { ILogger } from '../logging/logger.js';
 import type { EntityHook } from './entity-hooks.js';
 import { runHook } from './entity-hooks.js';
 
-// A character as the engine holds it: what the creator authored, and nothing
-// more. Unlike a room, none of it changes while the game runs — where a
-// character stands is declared by the definition and the definition is the
-// source of truth, so there is no in-memory state here for anything to drift
-// from (§9.1).
+// A character as the engine holds it: what the creator authored, plus the
+// values the world keeps on it. The authored fields never change while the game
+// runs — where a character stands is declared by the definition and the
+// definition is the source of truth, so nothing stored can drift from it
+// (§9.1). The values are runtime state: held in memory only, and empty again on
+// every run of the engine.
 //
 // Internal to the server, and not exported from the package: the client only
 // ever sees the INPCPublic that toPublic() builds.
@@ -36,6 +37,11 @@ export class NPC {
   // rather than data. Private like Room's, so it is never called bare: the
   // containment sits behind interact() instead of beside it (§8.1).
   private readonly onInteract?: EntityHook;
+  // The world's own state for this character, under the world's own keys. Often
+  // what a client must not read, such as a creature's current hit points, so
+  // toPublic() never touches it. Every value is frozen before it arrives, which
+  // is what lets getValue hand it out without a copy.
+  private readonly values = new Map<string, JsonValue>();
 
   constructor(def: INPCDef) {
     this.id = def.id;
@@ -121,6 +127,20 @@ export class NPC {
       type: 'narrative',
       content: `${this.name} does not respond.`,
     });
+  }
+
+  getValue(key: string): JsonValue | undefined {
+    return this.values.get(key);
+  }
+
+  // Takes a value already validated and frozen: deciding what a world may store
+  // is the engine's, at the one boundary world-authored code calls through.
+  setValue(key: string, value: JsonValue): void {
+    this.values.set(key, value);
+  }
+
+  clearValues(): void {
+    this.values.clear();
   }
 
   // What a failed onInteract is blamed on. A method rather than a literal at

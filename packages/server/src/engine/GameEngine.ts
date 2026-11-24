@@ -741,6 +741,11 @@ export class GameEngine implements IEngineAPI {
     // start() is what discards it.
     this.pulseCount = 0;
 
+    // Here rather than in stop(), because the leave hooks stop() runs may still
+    // set a value, and those belong to the run that is ending. Before the timer
+    // below, so no hook of this run can read one of them.
+    this.world.clearCharacterValues();
+
     // Started on the same synchronous stretch as the flag above and cleared by
     // the same stop(), which is the whole of why there can never be two. The
     // only way past the throw at the top of this method is with that flag
@@ -1870,6 +1875,37 @@ export class GameEngine implements IEngineAPI {
     if (pendingKeys?.size === 0) {
       this.pendingValueWrites.delete(playerId);
     }
+  }
+
+  // Asks nothing of the connections, because a character stands in the world
+  // whether or not anyone is there to see it. The frozen value itself, as
+  // getPlayerValue hands one out.
+  getCharacterValue(characterId: string, key: string): JsonValue | undefined {
+    return this.world.getCharacter(characterId)?.getValue(key);
+  }
+
+  // setPlayerValue's checks, and for its reason: world files are type-stripped.
+  // Unlike there, nothing is marked for a flush, because characters are authored
+  // and their values are never stored, and no client is told about a change to
+  // state it is not shown.
+  setCharacterValue(characterId: string, key: string, value: JsonValue): SetValueResult {
+    const character = this.world.getCharacter(characterId);
+    if (character === undefined) {
+      return { status: 'no-target' };
+    }
+
+    if (typeof key !== 'string' || key.trim() === '') {
+      return { status: 'invalid-key' };
+    }
+
+    const frozen = toFrozenJson(value);
+    if (frozen === undefined) {
+      return { status: 'invalid-value' };
+    }
+
+    character.setValue(key, frozen);
+
+    return { status: 'set' };
   }
 
   // Validated whole before anything changes, so a refused list leaves the

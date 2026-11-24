@@ -193,6 +193,21 @@ export interface IEngineAPI {
   // crash can lose the changes of the last interval.
   setPlayerValue(playerId: string, key: string, value: JsonValue): SetValueResult;
 
+  // A character is an NPC or an enemy, addressed by its id. Values are
+  // opaque to the engine, the same as a player's: the world keys and shapes
+  // them, and this is where it keeps something like a creature's current
+  // hit points. Undefined for an unknown character and for a key that was
+  // never set. What comes back is frozen.
+  getCharacterValue(characterId: string, key: string): JsonValue | undefined;
+
+  // no-target for an unknown character, invalid-key for a blank key,
+  // invalid-value for something that is not JSON or whose expanded JSON
+  // exceeds 64 KiB. The check runs at runtime because world files run
+  // type-stripped. Unlike player values these are never stored: characters
+  // are authored, so their values live in memory and start empty on every
+  // run of the engine.
+  setCharacterValue(characterId: string, key: string, value: JsonValue): SetValueResult;
+
   // The list replaces the whole of what that player's client holds, and an
   // empty list is valid: it clears it. no-target for a player who is not
   // connected; invalid-stats for a blank or duplicate id, a blank label, a
