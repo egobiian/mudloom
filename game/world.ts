@@ -5,7 +5,7 @@ import type {
   SetValueResult,
 } from '@mudloom/shared';
 
-import { endFight, runCombatRound } from './behaviour/combat.ts';
+import { endFight, runCombatRound, runDueReturns } from './behaviour/combat.ts';
 import { completesPeriod, ROUND_PULSES, TICK_PULSES } from './behaviour/rhythm.ts';
 import {
   HEALTH_PER_TICK,
@@ -213,8 +213,15 @@ const world: IWorldDef = {
   onPulse(pulse, engine) {
     const failures: string[] = [];
 
-    // Healing before blows, so that somebody knocked to zero on a beat both
-    // periods share is still at zero when that beat ends.
+    // Every pulse, since a creature's return falls on no period of its own.
+    const returnFailure = attempt(() => runDueReturns(pulse, engine));
+
+    if (returnFailure !== undefined) {
+      failures.push(returnFailure);
+    }
+
+    // Healing before blows, so that somebody defeated on a beat both periods
+    // share comes back with exactly what a defeat restores and no tick on top.
     if (completesPeriod(pulse, TICK_PULSES)) {
       const failure = attempt(() => regenerateEveryone(engine));
 
@@ -224,15 +231,15 @@ const world: IWorldDef = {
     }
 
     if (completesPeriod(pulse, ROUND_PULSES)) {
-      const failure = attempt(() => runCombatRound(engine));
+      const failure = attempt(() => runCombatRound(pulse, engine));
 
       if (failure !== undefined) {
         failures.push(failure);
       }
     }
 
-    // Raised after both have had their beat, so the engine's hook containment
-    // still logs it.
+    // Raised after each has had its beat, so the engine's hook containment still
+    // logs it.
     if (failures.length > 0) {
       throw new Error(failures.join('; '));
     }

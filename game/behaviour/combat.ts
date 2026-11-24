@@ -1,11 +1,16 @@
 import type {
   IEnemyDef,
   IEngineAPI,
+  IPlayerPublic,
+  PlaceCharacterResult,
+  RemoveCharacterResult,
   SetStatsResult,
   SetValueResult,
+  TeleportResult,
 } from '@mudloom/shared';
 
 import goblin from '../enemies/goblin.ts';
+import { queueReturn, takeDueReturns } from './respawn.ts';
 import { publishVitals, readVitals, writeVitals } from './vitals.ts';
 import type { Vitals } from './vitals.ts';
 
@@ -22,6 +27,9 @@ import type { Vitals } from './vitals.ts';
 const PLAYER_MIN_DAMAGE = 4;
 const PLAYER_MAX_DAMAGE = 8;
 
+// Where a defeated player comes to.
+const RECOVERY_ROOM = 'town-square';
+
 // Under one key because a creature's hit points are one number. Character values
 // start empty on every run, so an absent one means untouched rather than dead.
 const HEALTH_KEY = 'health';
@@ -33,6 +41,8 @@ const enemies: readonly IEnemyDef[] = [goblin];
 interface IFoe {
   readonly id: string;
   readonly name: string;
+  // Where its definition puts it, which is where it returns to.
+  readonly home: string;
   readonly maxHealth: number;
   // Zero for a creature that does not hit back.
   readonly damage: number;
@@ -43,7 +53,7 @@ interface IFoe {
 // none, and a damage that is not a whole number cannot produce a whole hit.
 const foes = new Map<string, IFoe>(
   enemies.flatMap((enemy): Array<[string, IFoe]> => {
-    const { id, name, health, damage } = enemy;
+    const { id, name, room, health, damage } = enemy;
 
     if (health === undefined || !Number.isFinite(health) || health <= 0) {
       return [];
@@ -51,7 +61,7 @@ const foes = new Map<string, IFoe>(
 
     const blow = damage !== undefined && Number.isInteger(damage) && damage > 0 ? damage : 0;
 
-    return [[id, { id, name, maxHealth: health, damage: blow }]];
+    return [[id, { id, name, home: room, maxHealth: health, damage: blow }]];
   }),
 );
 
@@ -130,6 +140,78 @@ function stepAfterPublish(subject: string, result: SetStatsResult): Step {
       return {
         status: 'faulty',
         message: `Unhandled stats result: ${JSON.stringify(unreported)}`,
+      };
+    }
+  }
+}
+
+function stepAfterRemoval(subject: string, result: RemoveCharacterResult): Step {
+  switch (result.status) {
+    case 'removed':
+    // Already out of the world, which is where a defeat was putting it.
+    case 'not-placed':
+      return { status: 'settled' };
+
+    case 'not-found':
+      return {
+        status: 'faulty',
+        message: `Could not remove ${subject}: ${result.status}`,
+      };
+
+    default: {
+      const unreported: never = result;
+      return {
+        status: 'faulty',
+        message: `Unhandled removal result: ${JSON.stringify(unreported)}`,
+      };
+    }
+  }
+}
+
+function stepAfterPlacing(foe: IFoe, result: PlaceCharacterResult): Step {
+  switch (result.status) {
+    case 'placed':
+      return { status: 'settled' };
+
+    case 'not-found':
+    case 'no-room':
+      return {
+        status: 'faulty',
+        message: `Could not return ${foe.id} to ${foe.home}: ${result.status}`,
+      };
+
+    default: {
+      const unreported: never = result;
+      return {
+        status: 'faulty',
+        message: `Unhandled placement result: ${JSON.stringify(unreported)}`,
+      };
+    }
+  }
+}
+
+function stepAfterTeleport(subject: string, result: TeleportResult): Step {
+  switch (result.status) {
+    case 'moved':
+    // The answer inside a pulse hook: the move lands at the start of the next.
+    case 'scheduled':
+      return { status: 'settled' };
+
+    case 'no-player':
+      return { status: 'gone' };
+
+    case 'no-room':
+    case 'broken-world':
+      return {
+        status: 'faulty',
+        message: `Could not move ${subject} to ${RECOVERY_ROOM}: ${result.status}`,
+      };
+
+    default: {
+      const unreported: never = result;
+      return {
+        status: 'faulty',
+        message: `Unhandled teleport result: ${JSON.stringify(unreported)}`,
       };
     }
   }
@@ -268,6 +350,8 @@ export function startFight(
 
   const health = readHealth(foe, engine);
 
+  // A creature felled in a fight has left the room, so this is a value a world
+  // set by hand.
   if (health <= 0) {
     return { status: 'target-down' };
   }
@@ -278,8 +362,8 @@ export function startFight(
     return { status: 'no-vitals' };
   }
 
-  // Refused here because a body at zero that could still swing would land a free
-  // blow every round, being out of the fight again before anything hit back.
+  // A defeat restores health, so only a value a world set by hand is zero here.
+  // Such a body could otherwise land a free blow each time it re-entered a fight.
   if (vitals.health <= 0) {
     return { status: 'player-down' };
   }
@@ -311,11 +395,81 @@ export function isFighting(playerId: string, engine: IEngineAPI): boolean {
   return currentTarget(playerId, engine) !== undefined;
 }
 
+// All in one step, so no later blow this round can find the creature half gone.
+// Queued only once it is really out, since a return is what follows a removal.
+function defeatFoe(
+  foe: IFoe,
+  pulse: number,
+  fights: Map<string, string>,
+  engine: IEngineAPI,
+): Step {
+  endFightsAgainst(foe.id, fights);
+
+  const removed = stepAfterRemoval(foe.id, engine.removeCharacter(foe.id));
+
+  if (removed.status === 'settled') {
+    queueReturn(foe.id, pulse, engine);
+  }
+
+  return removed;
+}
+
+// Half the ceiling, and at least 1 so a tiny maximum cannot bring them back dead.
+// Capped at the ceiling because isVitals accepts a maximum below 1 and would
+// refuse a health above it, leaving the player with no readable vitals.
+function healthAfterDefeat(maxHealth: number): number {
+  return Math.min(maxHealth, Math.max(1, Math.floor(maxHealth / 2)));
+}
+
+// The order is the rule. The fight ends first because a move asked for inside a
+// pulse hook lands on the next pulse, and until then they are still in the room.
+// Zero is never written: the one write goes straight to the restored health, so
+// neither a save nor a client can catch them at nothing.
+//
+// A health that could not be stored is no reason to leave them where they fell,
+// so a fault there is carried past the move and reported with whatever it found.
+function defeatPlayer(
+  player: IPlayerPublic,
+  foe: IFoe,
+  maxHealth: number,
+  fights: Map<string, string>,
+  engine: IEngineAPI,
+): Step {
+  fights.delete(player.id);
+
+  const restored: Vitals = { health: healthAfterDefeat(maxHealth), maxHealth };
+  const written = stepAfterWrite(player.id, writeVitals(player.id, restored, engine));
+  const published =
+    written.status === 'settled'
+      ? stepAfterPublish(player.id, publishVitals(player.id, restored, engine))
+      : written;
+
+  narrate(
+    player.id,
+    `The ${foe.name} knocks you down. You come to, hurt but alive.`,
+    `The ${foe.name} knocks ${player.username} down.`,
+    engine,
+  );
+
+  const moved = stepAfterTeleport(
+    player.id,
+    engine.movePlayerTo(player.id, RECOVERY_ROOM, { announce: true }),
+  );
+  const faults = [published, moved].flatMap((step) =>
+    step.status === 'faulty' ? [step.message] : [],
+  );
+
+  return faults.length > 0
+    ? { status: 'faulty', message: faults.join('; ') }
+    : { status: 'settled' };
+}
+
 // One player's blow. Every check a fight has to pass is made here, on the beat
 // it matters, because anything could have moved either of them since the last.
 function playerStrikes(
   playerId: string,
   targetId: string,
+  pulse: number,
   fights: Map<string, string>,
   engine: IEngineAPI,
 ): Step {
@@ -336,6 +490,7 @@ function playerStrikes(
 
   const before = readHealth(foe, engine);
 
+  // Set by hand mid-fight, since a creature felled here has already left.
   if (before <= 0) {
     endFightsAgainst(foe.id, fights);
     return { status: 'settled' };
@@ -356,8 +511,7 @@ function playerStrikes(
       `${player.username} brings the ${foe.name} down.`,
       engine,
     );
-    endFightsAgainst(foe.id, fights);
-    return { status: 'settled' };
+    return defeatFoe(foe, pulse, fights, engine);
   }
 
   narrate(
@@ -385,10 +539,13 @@ function foeStrikes(
   }
 
   const blow = rollBetween(Math.ceil(foe.damage / 2), foe.damage);
-  const hurt: Vitals = {
-    health: Math.max(0, vitals.health - blow),
-    maxHealth: vitals.maxHealth,
-  };
+  const health = Math.max(0, vitals.health - blow);
+
+  if (health === 0) {
+    return defeatPlayer(player, foe, vitals.maxHealth, fights, engine);
+  }
+
+  const hurt: Vitals = { health, maxHealth: vitals.maxHealth };
 
   const written = stepAfterWrite(playerId, writeVitals(playerId, hurt, engine));
 
@@ -404,17 +561,6 @@ function foeStrikes(
     return published;
   }
 
-  if (hurt.health === 0) {
-    fights.delete(playerId);
-    narrate(
-      playerId,
-      `The ${foe.name} knocks you down. You are in no state to fight.`,
-      `The ${foe.name} knocks ${player.username} down.`,
-      engine,
-    );
-    return { status: 'settled' };
-  }
-
   narrate(
     playerId,
     `The ${foe.name} lands a blow on you.`,
@@ -428,9 +574,12 @@ function foeStrikes(
 // standing. Held players are in here like anybody else: closing the tab is not a
 // way out of a fight.
 //
+// A player has one target, so one creature at most swings at them in a round, and
+// a defeat ends their fight before the pulse is over.
+//
 // A fault is held until the round is over and raised once, so the engine's hook
 // containment logs it and nobody else's blow was lost to it.
-export function runCombatRound(engine: IEngineAPI): void {
+export function runCombatRound(pulse: number, engine: IEngineAPI): void {
   const state = states.get(engine);
 
   if (state === undefined || state.fights.size === 0) {
@@ -447,7 +596,7 @@ export function runCombatRound(engine: IEngineAPI): void {
       continue;
     }
 
-    const step = playerStrikes(playerId, targetId, fights, engine);
+    const step = playerStrikes(playerId, targetId, pulse, fights, engine);
 
     if (step.status === 'faulty') {
       faults.push(step.message);
@@ -483,5 +632,59 @@ export function runCombatRound(engine: IEngineAPI): void {
 
   if (faults.length > 0) {
     throw new Error(`Combat round failed: ${faults.join('; ')}`);
+  }
+}
+
+// One creature coming back. Found already standing, it is left exactly as it is:
+// a restarted engine puts everyone back, and an entry from the run before must
+// not reset a creature mid-fight.
+//
+// Stats before placing, because a list set out of the world is held and arrives
+// inside the one room:update that placing sends.
+function returnFoe(foe: IFoe, engine: IEngineAPI): Step {
+  if (engine.getCharacterRoomId(foe.id) !== undefined) {
+    return { status: 'settled' };
+  }
+
+  const recorded = recordHealth(foe, foe.maxHealth, engine);
+
+  if (recorded.status !== 'settled') {
+    return recorded;
+  }
+
+  const placed = stepAfterPlacing(foe, engine.placeCharacter(foe.id, foe.home));
+
+  if (placed.status === 'settled') {
+    engine.broadcastToRoom(foe.home, {
+      type: 'narrative',
+      content: `The ${foe.name} is back.`,
+    });
+  }
+
+  return placed;
+}
+
+// Every creature due on this pulse, with a fault held to the end as a round holds
+// one, so a return that fails costs no other creature theirs.
+export function runDueReturns(pulse: number, engine: IEngineAPI): void {
+  const faults: string[] = [];
+
+  for (const characterId of takeDueReturns(pulse, engine)) {
+    const foe = foes.get(characterId);
+
+    // Only a foe is ever queued, so this is the compiler's case and not a state.
+    if (foe === undefined) {
+      continue;
+    }
+
+    const step = returnFoe(foe, engine);
+
+    if (step.status === 'faulty') {
+      faults.push(step.message);
+    }
+  }
+
+  if (faults.length > 0) {
+    throw new Error(`Enemy return failed: ${faults.join('; ')}`);
   }
 }

@@ -5,7 +5,7 @@ import { setImmediate, setTimeout } from 'node:timers';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import type { IStat } from '@mudloom/shared';
+import type { IRoomState, IStat } from '@mudloom/shared';
 
 // Straight from source by relative .ts path, the same reasoning every other
 // suite gives for its own imports: nothing here depends on a build.
@@ -94,6 +94,7 @@ interface IStartOptions {
   readonly pulseMs?: number;
   readonly reconnectGracePulses?: number;
   readonly stores?: IStores;
+  readonly valueFlushMs?: number;
 }
 
 async function start(options: IStartOptions = {}): Promise<IRunning> {
@@ -108,6 +109,7 @@ async function start(options: IStartOptions = {}): Promise<IRunning> {
     ...(options.reconnectGracePulses === undefined
       ? {}
       : { reconnectGracePulses: options.reconnectGracePulses }),
+    ...(options.valueFlushMs === undefined ? {} : { valueFlushMs: options.valueFlushMs }),
   });
   engines.push(engine);
   await engine.loadWorld();
@@ -472,8 +474,50 @@ describe('two attackers', () => {
   );
 });
 
-describe('zero', () => {
-  it('ends every fight against a goblin that is down, leaves it in the room and refuses a new attack', async () => {
+// A creature defeated on the round at pulse ROUND_PULSES is due 240 pulses later,
+// so these are the last pulse it is still out and the first it is back.
+const GOBLIN_STILL_OUT_AT = 247;
+const GOBLIN_BACK_AT = 248;
+
+// Where a defeated player comes to, and what they come to with out of 100.
+const RECOVERY_ROOM = 'town-square';
+const RESTORED_HEALTH = 50;
+
+const GOBLIN_FULL_STATS = [{ id: 'health', label: 'Health', value: 20, max: 20 }];
+
+function setVitals(engine: GameEngine, playerId: string, health: number, maxHealth: number): void {
+  expect(engine.setPlayerValue(playerId, 'vitals', { health, maxHealth })).toEqual({
+    status: 'set',
+  });
+}
+
+// Everything a client was sent after the point it had reached.
+function since(client: IMemoryClient, mark: number): ServerMessage[] {
+  return client.received.slice(mark);
+}
+
+function roomUpdates(messages: readonly ServerMessage[]): IRoomState[] {
+  return messages.flatMap((message) => (message.type === 'room:update' ? [message.data] : []));
+}
+
+function goblinsIn(engine: GameEngine, roomId: string): string[] {
+  return (engine.getRoom(roomId)?.enemies ?? []).map((enemy) => enemy.id);
+}
+
+// The goblin one blow from zero, fought and felled on the round at pulse
+// ROUND_PULSES by a player already standing in the cave.
+function fellGoblin(running: IRunning, entered: { client: IMemoryClient; id: string }): void {
+  expect(running.engine.setCharacterValue('goblin', 'health', 4)).toEqual({ status: 'set' });
+  say(entered.client, 'attack goblin');
+  expect(lastOutput(entered.client).content).toBe('You attack the Goblin.');
+  const spy = stubRandom(LOW);
+  round(running.engine);
+  expect(spy.calls()).toBe(1);
+  vi.restoreAllMocks();
+}
+
+describe('a goblin brought to zero', () => {
+  it('leaves the room and ends every fight against it, so nobody strikes or is struck again', async () => {
     const running = await start();
     const first = await enterCave(running, 'Sol');
     const second = await enterCave(running, 'Tess');
@@ -486,52 +530,415 @@ describe('zero', () => {
 
     // The first blow felled it, so the second attacker never struck.
     expect(spy.calls()).toBe(1);
-    expect(goblinHealth(running.engine)).toBe(0);
+    expect(running.engine.getCharacterRoomId('goblin')).toBeUndefined();
+    expect(goblinsIn(running.engine, 'dark-cave')).toEqual([]);
 
     round(running.engine);
 
     expect(spy.calls()).toBe(1);
     expect(playerHealth(running.engine, first.id)).toBe(FULL_HEALTH);
     expect(playerHealth(running.engine, second.id)).toBe(FULL_HEALTH);
-    expect(running.engine.getCharacterRoomId('goblin')).toBe('dark-cave');
-    expect(running.engine.getRoom('dark-cave')?.enemies.map((enemy) => enemy.id)).toEqual([
-      'goblin',
-    ]);
-    say(first.client, 'attack goblin');
-    expect(lastOutput(first.client)).toEqual({
-      type: 'error',
-      content: 'The Goblin is already down.',
-    });
+    say(first.client, 'flee');
+    expect(lastOutput(first.client).content).toMatch(/not fighting/i);
     say(second.client, 'flee');
-    expect(lastOutput(second.client).type).toBe('error');
+    expect(lastOutput(second.client).content).toMatch(/not fighting/i);
   });
 
-  it('takes a player at zero out of the fight, keeps them at 0, and refuses their next attack', async () => {
+  it('sends the room a room:update without it', async () => {
+    const running = await start();
+    const felling = await enterCave(running, 'Una');
+    const watching = await enterCave(running, 'Vik');
+    const marks = [felling.client.received.length, watching.client.received.length];
+
+    fellGoblin(running, felling);
+
+    for (const [index, client] of [felling.client, watching.client].entries()) {
+      const updates = roomUpdates(since(client, marks[index] ?? 0));
+      expect(updates.length).toBeGreaterThan(0);
+      expect(updates.at(-1)?.enemies).toEqual([]);
+    }
+  });
+
+  it('is found by nothing to attack, and no longer answers a look', async () => {
+    const running = await start();
+    const entered = await enterCave(running, 'Wil');
+    fellGoblin(running, entered);
+    const mark = entered.client.received.length;
+
+    say(entered.client, 'attack goblin');
+    expect(lastOutput(entered.client).type).toBe('error');
+    expect(lastOutput(entered.client).content).toMatch(/nothing here to fight/i);
+
+    // The roll that would have had it answer, were it standing there.
+    const spy = stubRandom(LOW);
+    say(entered.client, 'look');
+
+    expect(spy.calls()).toBe(0);
+    const lines = since(entered.client, mark).flatMap((message) =>
+      message.type === 'game:output' && message.data.type === 'combat' ? [message.data] : [],
+    );
+    expect(lines).toEqual([]);
+  });
+
+  it('stays out through pulse 247 and is back on pulse 248, in the cave at full health', async () => {
+    const running = await start();
+    const entered = await enterCave(running, 'Xia');
+    fellGoblin(running, entered);
+
+    world.onPulse?.(ROUND_PULSES + 1, running.engine);
+    world.onPulse?.(GOBLIN_STILL_OUT_AT, running.engine);
+
+    expect(running.engine.getCharacterRoomId('goblin')).toBeUndefined();
+    expect(goblinsIn(running.engine, 'dark-cave')).toEqual([]);
+
+    world.onPulse?.(GOBLIN_BACK_AT, running.engine);
+
+    expect(running.engine.getCharacterRoomId('goblin')).toBe('dark-cave');
+    expect(goblinsIn(running.engine, 'dark-cave')).toEqual(['goblin']);
+    expect(goblinHealth(running.engine)).toBe(GOBLIN_HEALTH);
+  });
+
+  it('returns in one room:update carrying its full stats, with no character:stats and a line to the room', async () => {
+    const running = await start();
+    const entered = await enterCave(running, 'Yui');
+    fellGoblin(running, entered);
+    const mark = entered.client.received.length;
+
+    world.onPulse?.(GOBLIN_BACK_AT, running.engine);
+
+    const arrived = since(entered.client, mark);
+    const updates = roomUpdates(arrived);
+    expect(updates).toHaveLength(1);
+    expect(updates[0]?.enemies.find((enemy) => enemy.id === 'goblin')?.stats).toEqual(
+      GOBLIN_FULL_STATS,
+    );
+    expect(arrived.some((message) => message.type === 'character:stats')).toBe(false);
+    expect(
+      arrived.flatMap((message) => (message.type === 'game:output' ? [message.data] : [])),
+    ).toContainEqual({ type: 'narrative', content: 'The Goblin is back.' });
+    expect(running.engine.getRoom('dark-cave')?.enemies[0]?.stats).toEqual(GOBLIN_FULL_STATS);
+  });
+
+  it('can be fought and defeated again, and that second defeat schedules a new return', async () => {
+    const running = await start();
+    const entered = await enterCave(running, 'Zane');
+    fellGoblin(running, entered);
+    world.onPulse?.(GOBLIN_BACK_AT, running.engine);
+    expect(goblinsIn(running.engine, 'dark-cave')).toEqual(['goblin']);
+
+    expect(running.engine.setCharacterValue('goblin', 'health', 4)).toEqual({ status: 'set' });
+    say(entered.client, 'attack goblin');
+    expect(lastOutput(entered.client).content).toBe('You attack the Goblin.');
+    const spy = stubRandom(LOW);
+    // The next round after the first return, a pulse of its own.
+    world.onPulse?.(ROUND_PULSES * 32, running.engine);
+    expect(spy.calls()).toBe(1);
+    vi.restoreAllMocks();
+
+    expect(goblinsIn(running.engine, 'dark-cave')).toEqual([]);
+    const secondDue = ROUND_PULSES * 32 + 240;
+    world.onPulse?.(secondDue - 1, running.engine);
+    expect(running.engine.getCharacterRoomId('goblin')).toBeUndefined();
+
+    world.onPulse?.(secondDue, running.engine);
+    expect(running.engine.getCharacterRoomId('goblin')).toBe('dark-cave');
+    expect(goblinHealth(running.engine)).toBe(GOBLIN_HEALTH);
+  });
+
+  it('is not reset by a return left over from the run before, when a player is already fighting it', async () => {
+    // A file and not :memory:, which dies with the connection a stop() closes.
+    const dir = await mkdtemp(join(tmpdir(), 'mudloom-demo-combat-'));
+    directories.push(dir);
+    const running = await start({
+      stores: makeSqliteStores({ dbPath: join(dir, 'world.db'), logger: silentLogger }),
+    });
+    const first = await enterCave(running, 'Mo');
+    fellGoblin(running, first);
+
+    first.client.close();
+    await settle();
+    await running.engine.stop();
+    await running.engine.start();
+
+    const back = await running.join('Mo');
+    expect(welcomeId(back)).toBe(first.id);
+    expect(running.engine.getCharacterRoomId('goblin')).toBe('dark-cave');
+    say(back, 'attack goblin');
+    expect(lastOutput(back).content).toBe('You attack the Goblin.');
+    const spy = stubRandom(LOW, 0, LOW);
+    round(running.engine);
+    expect(spy.calls()).toBe(3);
+    expect(goblinHealth(running.engine)).toBe(GOBLIN_HEALTH - 4);
+    const mark = back.received.length;
+    const statsBefore = goblinStatLists(back).length;
+
+    // Past the stale entry's due pulse, and not on a round, so only the return
+    // has anything to do.
+    world.onPulse?.(GOBLIN_BACK_AT + 1, running.engine);
+
+    expect(goblinHealth(running.engine)).toBe(GOBLIN_HEALTH - 4);
+    expect(goblinStatLists(back)).toHaveLength(statsBefore);
+    expect(roomUpdates(since(back, mark))).toEqual([]);
+    expect(
+      outputs(back).filter((line) => line.content === 'The Goblin is back.'),
+    ).toEqual([]);
+
+    // Still in the fight it was in.
+    world.onPulse?.(ROUND_PULSES * 2, running.engine);
+    expect(spy.calls()).toBe(6);
+    expect(goblinHealth(running.engine)).toBe(GOBLIN_HEALTH - 8);
+  });
+});
+
+describe('a player brought to zero', () => {
+  it('is out of the fight, restored to half their health and in the town square, with zero never published or stored', async () => {
     const running = await start();
     const { client, id } = await enterCave(running, 'Ulla');
-    expect(running.engine.setPlayerValue(id, 'vitals', { health: 3, maxHealth: 100 })).toEqual({
-      status: 'set',
-    });
+    setVitals(running.engine, id, 3, 100);
     say(client, 'attack goblin');
+    const stored = vi.spyOn(running.engine, 'setPlayerValue');
     const spy = stubRandom(LOW, 0, LOW);
 
     round(running.engine);
 
     expect(spy.calls()).toBe(3);
-    expect(playerHealth(running.engine, id)).toBe(0);
+    expect(running.engine.getPlayerValue(id, 'vitals')).toEqual({
+      health: RESTORED_HEALTH,
+      maxHealth: FULL_HEALTH,
+    });
+    expect(running.engine.getPlayerRoomId(id)).toBe(RECOVERY_ROOM);
     expect(playerStatLists(client).at(-1)).toEqual([
-      { id: 'health', label: 'Health', value: 0, max: 100 },
+      { id: 'health', label: 'Health', value: RESTORED_HEALTH, max: FULL_HEALTH },
     ]);
+    expect(playerStatLists(client).flat().map((stat) => stat.value)).not.toContain(0);
+    expect(stored.mock.calls.map((call) => call[2])).not.toContainEqual({
+      health: 0,
+      maxHealth: FULL_HEALTH,
+    });
+
+    // Out of the fight: nothing is rolled, and the goblin has not been touched
+    // since it was struck.
+    round(running.engine);
+    expect(spy.calls()).toBe(3);
+    expect(goblinHealth(running.engine)).toBe(GOBLIN_HEALTH - 4);
+    expect(running.engine.getCharacterRoomId('goblin')).toBe('dark-cave');
+    say(client, 'attack goblin');
+    expect(lastOutput(client).type).toBe('error');
+  });
+
+  it('takes no further damage between the defeat and the move landing, with the goblin still standing', async () => {
+    const running = await start();
+    const { client, id } = await enterCave(running, 'Vale');
+    setVitals(running.engine, id, 3, 100);
+    say(client, 'attack goblin');
+    // The answer a hook gets: the player stays where they are until the next pulse.
+    const moving = vi
+      .spyOn(running.engine, 'movePlayerTo')
+      .mockReturnValue({ status: 'scheduled' });
+    const spy = stubRandom(LOW, 0, LOW);
 
     round(running.engine);
 
-    // Out of the fight: nothing was rolled, and nothing moved.
+    expect(moving).toHaveBeenCalledWith(id, RECOVERY_ROOM, { announce: true });
+    expect(running.engine.getPlayerRoomId(id)).toBe('dark-cave');
     expect(spy.calls()).toBe(3);
-    expect(playerHealth(running.engine, id)).toBe(0);
-    expect(goblinHealth(running.engine)).toBe(GOBLIN_HEALTH - 4);
 
+    // Pulses and whole rounds go by with both of them in the room.
+    world.onPulse?.(ROUND_PULSES + 1, running.engine);
+    round(running.engine);
+    world.onPulse?.(ROUND_PULSES * 3, running.engine);
+
+    expect(spy.calls()).toBe(3);
+    expect(running.engine.getPlayerRoomId(id)).toBe('dark-cave');
+    expect(goblinsIn(running.engine, 'dark-cave')).toEqual(['goblin']);
+    expect(goblinHealth(running.engine)).toBe(GOBLIN_HEALTH - 4);
+    expect(running.engine.getPlayerValue(id, 'vitals')).toEqual({
+      health: RESTORED_HEALTH,
+      maxHealth: FULL_HEALTH,
+    });
+  });
+
+  it('is moved through the deferred path on the engine own pulse, and lands in the town square on a later pulse', async () => {
+    const running = await start({ pulseMs: 1 });
+    const { client, id } = await enterCave(running, 'Wyn');
+    setVitals(running.engine, id, 3, 100);
     say(client, 'attack goblin');
-    expect(lastOutput(client)).toEqual({ type: 'error', content: 'You are in no state to fight.' });
+    const moving = vi.spyOn(running.engine, 'movePlayerTo');
+    vi.spyOn(Math, 'random').mockImplementation(() => LOW);
+
+    await until(
+      () => running.engine.getPlayerRoomId(id) === RECOVERY_ROOM,
+      'the defeated player to land in the town square',
+    );
+
+    expect(moving.mock.calls.map((call) => call.slice(0, 2))).toContainEqual([id, RECOVERY_ROOM]);
+    expect(moving.mock.results.map((result) => result.value)).toContainEqual({
+      status: 'scheduled',
+    });
+    expect(running.engine.getPulseCount()).toBeGreaterThan(ROUND_PULSES);
+    // Straight from 100 to the restored 50, with nothing taken in between.
+    expect(
+      playerStatLists(client)
+        .flat()
+        .map((stat) => stat.value)
+        .slice(0, 2),
+    ).toEqual([FULL_HEALTH, RESTORED_HEALTH]);
+    expect(playerStatLists(client).flat().map((stat) => stat.value)).not.toContain(0);
+  });
+
+  it('is heard by the room as the shorter line, and read by the player as their own', async () => {
+    const running = await start();
+    const { client, id } = await enterCave(running, 'Ulla');
+    const watcher = await enterCave(running, 'Orla');
+    setVitals(running.engine, id, 3, 100);
+    say(client, 'attack goblin');
+    stubRandom(LOW, 0, LOW);
+
+    round(running.engine);
+
+    const own = outputs(client).filter((line) => line.type === 'combat');
+    expect(own.map((line) => line.content)).toEqual([
+      'You attack the Goblin.',
+      'You land a blow on the Goblin.',
+      'The Goblin knocks you down. You come to, hurt but alive.',
+    ]);
+    const seen = outputs(watcher.client).filter((line) => line.type === 'combat');
+    expect(seen.map((line) => line.content)).toEqual([
+      'Ulla attacks the Goblin.',
+      'Ulla hits the Goblin.',
+      'The Goblin knocks Ulla down.',
+    ]);
+  });
+
+  it('leaves another player fighting the same goblin in the fight', async () => {
+    const running = await start();
+    const down = await enterCave(running, 'Xeno');
+    const other = await enterCave(running, 'Yara');
+    setVitals(running.engine, down.id, 3, 100);
+    say(down.client, 'attack goblin');
+    say(other.client, 'attack goblin');
+    // Two player rolls, the pick of the first, the goblin roll.
+    const spy = stubRandom(LOW, LOW, 0, LOW);
+
+    round(running.engine);
+
+    expect(spy.calls()).toBe(4);
+    expect(running.engine.getPlayerRoomId(down.id)).toBe(RECOVERY_ROOM);
+    expect(running.engine.getPlayerRoomId(other.id)).toBe('dark-cave');
+    expect(playerHealth(running.engine, other.id)).toBe(FULL_HEALTH);
+
+    // One player roll, the pick and the goblin roll: only the one still here.
+    round(running.engine);
+
+    expect(spy.calls()).toBe(7);
+    expect(goblinHealth(running.engine)).toBe(GOBLIN_HEALTH - 12);
+    expect(playerHealth(running.engine, other.id)).toBe(FULL_HEALTH - 3);
+    expect(playerHealth(running.engine, down.id)).toBe(RESTORED_HEALTH);
+  });
+
+  it('is defeated and moved the same way while held, and reconnects in the town square at half health', async () => {
+    const running = await start({ reconnectGracePulses: 1000 });
+    const { client, id } = await enterCave(running, 'Zora');
+    setVitals(running.engine, id, 3, 100);
+    say(client, 'attack goblin');
+    client.close();
+    await settle();
+    const spy = stubRandom(LOW, 0, LOW);
+
+    round(running.engine);
+
+    expect(spy.calls()).toBe(3);
+    expect(running.engine.getPlayerRoomId(id)).toBe(RECOVERY_ROOM);
+    expect(playerHealth(running.engine, id)).toBe(RESTORED_HEALTH);
+
+    const returned = await running.join('Zora', id);
+
+    expect(welcomeId(returned)).toBe(id);
+    expect(running.engine.getPlayerRoomId(id)).toBe(RECOVERY_ROOM);
+    expect(playerStatLists(returned).at(-1)).toEqual([
+      { id: 'health', label: 'Health', value: RESTORED_HEALTH, max: FULL_HEALTH },
+    ]);
+    expect(playerHealth(running.engine, id)).toBe(RESTORED_HEALTH);
+  });
+
+  it('is restored to 1 when their maximum is 1', async () => {
+    const running = await start();
+    const { client, id } = await enterCave(running, 'Abe');
+    setVitals(running.engine, id, 1, 1);
+    say(client, 'attack goblin');
+    stubRandom(LOW, 0, LOW);
+
+    round(running.engine);
+
+    expect(running.engine.getPlayerValue(id, 'vitals')).toEqual({ health: 1, maxHealth: 1 });
+    expect(running.engine.getPlayerRoomId(id)).toBe(RECOVERY_ROOM);
+    expect(playerStatLists(client).at(-1)).toEqual([
+      { id: 'health', label: 'Health', value: 1, max: 1 },
+    ]);
+    expect(playerStatLists(client).flat().map((stat) => stat.value)).not.toContain(0);
+  });
+
+  it('keeps the restored health and the town square across the autosave and a rejoin', async () => {
+    // A file in a temporary directory, never the project's own data/.
+    const dir = await mkdtemp(join(tmpdir(), 'mudloom-demo-combat-'));
+    directories.push(dir);
+    const dbPath = join(dir, 'world.db');
+    const running = await start({
+      stores: makeSqliteStores({ dbPath, logger: silentLogger }),
+      valueFlushMs: 1,
+    });
+    const { client, id } = await enterCave(running, 'Bram');
+    setVitals(running.engine, id, 3, 100);
+    say(client, 'attack goblin');
+    stubRandom(LOW, 0, LOW);
+    round(running.engine);
+    vi.restoreAllMocks();
+
+    // Read through a second handle on the file, so that what is waited on is the
+    // autosave having written and not the write stop() makes on the way out.
+    const reader = makeSqliteStores({ dbPath, logger: silentLogger });
+    try {
+      const wanted = JSON.stringify({ health: RESTORED_HEALTH, maxHealth: FULL_HEALTH });
+      const deadline = Date.now() + 10_000;
+      for (;;) {
+        const values = await reader.players.listValues();
+        if (
+          values.some(
+            (stored) =>
+              stored.playerId === id &&
+              stored.key === 'vitals' &&
+              JSON.stringify(stored.value) === wanted,
+          )
+        ) {
+          break;
+        }
+        if (Date.now() > deadline) {
+          throw new Error('Timed out waiting for the autosave to store the restored vitals.');
+        }
+        await new Promise<void>((resolve) => {
+          setTimeout(resolve, 2);
+        });
+      }
+    } finally {
+      await reader.close();
+    }
+
+    client.close();
+    await settle();
+    await running.engine.stop();
+
+    const again = await start({ stores: makeSqliteStores({ dbPath, logger: silentLogger }) });
+    const back = await again.join('Bram');
+
+    expect(welcomeId(back)).toBe(id);
+    expect(again.engine.getPlayerRoomId(id)).toBe(RECOVERY_ROOM);
+    expect(again.engine.getPlayerValue(id, 'vitals')).toEqual({
+      health: RESTORED_HEALTH,
+      maxHealth: FULL_HEALTH,
+    });
+    expect(playerStatLists(back).at(-1)).toEqual([
+      { id: 'health', label: 'Health', value: RESTORED_HEALTH, max: FULL_HEALTH },
+    ]);
   });
 });
 
