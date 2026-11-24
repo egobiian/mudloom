@@ -4,12 +4,13 @@ import type { ILogger } from '../logging/logger.js';
 import type { EntityHook } from './entity-hooks.js';
 import { runHook } from './entity-hooks.js';
 
-// A character as the engine holds it: what the creator authored, plus the
-// values the world keeps on it. The authored fields never change while the game
-// runs — where a character stands is declared by the definition and the
-// definition is the source of truth, so nothing stored can drift from it
-// (§9.1). The values are runtime state: held in memory only, and empty again on
-// every run of the engine.
+// A character as the engine holds it: what the creator authored, plus what a
+// run changes. The authored fields never change while the game runs, and that
+// includes the room the definition starts it in: the definition is the source
+// of truth, so nothing stored can drift from it (§9.1). Where the character
+// stands now and the values the world keeps on it are runtime state, held in
+// memory only: every run of the engine puts it back in its authored room with
+// no values.
 //
 // Internal to the server, and not exported from the package: the client only
 // ever sees the INPCPublic that toPublic() builds.
@@ -18,11 +19,16 @@ export class NPC {
   readonly name: string;
   readonly description?: string;
   readonly image?: string;
-  // The definition calls this `room`; on this side of the loader that name
-  // would read as the Room itself, and what a character holds is an id. A
-  // character never holds the room it stands in — placement is declared once,
-  // by the thing being placed, and the room carries no occupant list.
-  readonly roomId: string;
+  // Where the definition starts this character, kept apart from where it stands
+  // now so that a run can put it back. The definition calls this `room`; on this
+  // side of the loader that name would read as the Room itself, and what a
+  // character holds is an id. A starting place is declared once, by the thing
+  // being placed: a room definition lists no occupants.
+  readonly authoredRoomId: string;
+  // Undefined while the character is out of the world. Private behind the roomId
+  // getter, because this and the room's own list have to agree, and a field
+  // anything could assign is a way to change one without the other.
+  private currentRoomId: string | undefined;
   // Private, for the reason Room keeps its hooks private: this class is what
   // decides how the lines are used — which key is conventional, and whether it
   // is reached at all — and a field a caller could read is an invitation to
@@ -54,13 +60,24 @@ export class NPC {
     if (def.image !== undefined) {
       this.image = def.image;
     }
-    this.roomId = def.room;
+    this.authoredRoomId = def.room;
+    this.currentRoomId = def.room;
     if (def.dialogue !== undefined) {
       this.dialogue = Object.freeze({ ...def.dialogue });
     }
     if (def.onInteract !== undefined) {
       this.onInteract = def.onInteract;
     }
+  }
+
+  get roomId(): string | undefined {
+    return this.currentRoomId;
+  }
+
+  // Records where the character stands and touches no room. Called only from
+  // WorldManager.moveCharacter, which changes the rooms' lists in the same step.
+  setRoomId(roomId: string | undefined): void {
+    this.currentRoomId = roomId;
   }
 
   // Three answers, tried in a fixed order, and the order is the whole design

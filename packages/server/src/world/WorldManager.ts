@@ -244,7 +244,7 @@ export class WorldManager {
         );
       }
 
-      const room = this.rooms.get(character.roomId);
+      const room = this.rooms.get(character.authoredRoomId);
 
       // The other failure rule, and deliberately not the one above: not
       // declaring a character is a decision, while declaring one into a room
@@ -257,7 +257,7 @@ export class WorldManager {
       if (room === undefined) {
         throw new Error(
           `${file}: ${kind.label} '${character.id}' is placed in room ` +
-            `'${character.roomId}', which no room in this world declares. A character's ` +
+            `'${character.authoredRoomId}', which no room in this world declares. A character's ` +
             'room names one of the rooms loaded from game/rooms/.',
         );
       }
@@ -498,6 +498,37 @@ export class WorldManager {
   clearCharacterValues(): void {
     for (const { character } of this.characters.values()) {
       character.clearValues();
+    }
+  }
+
+  // The one route a character takes between rooms, so that its roomId and the
+  // rooms' lists change together and it is never in two at once. An undefined
+  // destination takes it out of the world. Answers with the room it left, which
+  // is what a caller has to notify.
+  moveCharacter(character: NPC, destination: Room | undefined): Room | undefined {
+    const roomId = character.roomId;
+    const origin = roomId === undefined ? undefined : this.rooms.get(roomId);
+
+    origin?.removeCharacter(character.id);
+    destination?.addCharacter(character);
+    character.setRoomId(destination?.id);
+
+    return origin;
+  }
+
+  // Every character back in its authored room, for the start of a run. Two
+  // passes, because a room's list is ordered by arrival: emptying them all first
+  // and refilling in load order is what makes each read as it did at load, even
+  // for a character that left and came back to the same room. Sends nothing,
+  // since this holds no connections, and with no world loaded there is nothing
+  // to walk.
+  restoreCharacterPlacement(): void {
+    for (const { character } of this.characters.values()) {
+      this.moveCharacter(character, undefined);
+    }
+
+    for (const { character } of this.characters.values()) {
+      this.moveCharacter(character, this.rooms.get(character.authoredRoomId));
     }
   }
 

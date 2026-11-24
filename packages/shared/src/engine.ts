@@ -105,6 +105,22 @@ export type SetStatsResult =
   | { status: 'no-target' }
   | { status: 'invalid-stats' };
 
+// What became of an attempted removeCharacter. Two failures, so a world can
+// tell a typo from a creature that is already gone: not-found is an id no
+// character in this world has; not-placed is a character that exists and is
+// already out of the world.
+export type RemoveCharacterResult =
+  | { status: 'removed' }
+  | { status: 'not-found' }
+  | { status: 'not-placed' };
+
+// What became of an attempted placeCharacter. not-found is an id no character
+// in this world has; no-room is a room id this world does not declare.
+export type PlaceCharacterResult =
+  | { status: 'placed' }
+  | { status: 'not-found' }
+  | { status: 'no-room' };
+
 // IEngineAPI is a surface of capabilities, not one method per shipped
 // command. It grows a method at a time, as the engine gains more to offer
 // the world — never ahead of the first world-authored command with a
@@ -207,6 +223,26 @@ export interface IEngineAPI {
   // are authored, so their values live in memory and start empty on every
   // run of the engine.
   setCharacterValue(characterId: string, key: string, value: JsonValue): SetValueResult;
+
+  // The room a character currently stands in, by id. Undefined for an unknown
+  // character and for one currently out of the world.
+  getCharacterRoomId(characterId: string): string | undefined;
+
+  // Takes a character out of the world. It stops appearing in getRoom and
+  // cannot be interacted with, but its values are kept, so a world can read
+  // them or bring it back. Clients in its room receive the updated room.
+  // Takes effect immediately, including from inside a hook: unlike a player's
+  // move there is no step in progress for it to wait on. It lasts for the
+  // current run only, since every run of the engine starts with each
+  // character back where its definition put it.
+  removeCharacter(characterId: string): RemoveCharacterResult;
+
+  // Puts a character in a room, including one that was removed. A character
+  // already in another room moves there, and each room that changed is sent
+  // its updated state. Placing it in the room it already stands in changes
+  // nothing and notifies nobody. Immediate and per-run, the same as
+  // removeCharacter.
+  placeCharacter(characterId: string, roomId: string): PlaceCharacterResult;
 
   // The list replaces the whole of what that player's client holds, and an
   // empty list is valid: it clears it. no-target for a player who is not

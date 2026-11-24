@@ -5,7 +5,7 @@ import { setImmediate } from 'node:timers';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
-import type { JsonValue } from '@mudloom/shared';
+import type { IRoomState, JsonValue } from '@mudloom/shared';
 
 // Not exported from @mudloom/server's public entry point on purpose, the same
 // reasoning every other suite in this repository gives for its own imports:
@@ -399,6 +399,363 @@ describe('character values: each run starts empty', () => {
     await expect(engine.start()).rejects.toThrow(/already started/);
 
     expect(engine.getCharacterValue('rat', 'hp')).toBe(3);
+  });
+});
+
+// ── Placement ────────────────────────────────────────
+
+// Three rooms so that a notification can be told apart from its absence: hub
+// and vault each hold characters, and cellar holds none and is where a bystander
+// stands. Vault may carry an onEnter hook, given as source.
+function placementWorld(vaultHook = ''): Promise<string> {
+  const vault = `export default { id: 'vault', name: 'vault', exits: { south: 'hub' }${vaultHook} };`;
+  return writeWorld({
+    rooms: {
+      hub: roomSource('hub', true, { north: 'vault' }),
+      vault,
+      cellar: roomSource('cellar', false),
+    },
+    npcs: {
+      innkeeper: characterSource('innkeeper', 'hub', ", dialogue: { greeting: 'secret dialogue' }"),
+      smith: characterSource('smith', 'hub'),
+      guard: characterSource('guard', 'vault'),
+    },
+    enemies: {
+      rat: characterSource('rat', 'hub', ', health: 7, damage: 2'),
+      wolf: characterSource('wolf', 'hub', ', health: 9, damage: 3'),
+      bat: characterSource('bat', 'vault', ', health: 3, damage: 1'),
+    },
+  });
+}
+
+function npcIds(engine: GameEngine, roomId: string): string[] | undefined {
+  return engine.getRoom(roomId)?.npcs?.map((npc) => npc.id);
+}
+
+function enemyIds(engine: GameEngine, roomId: string): string[] | undefined {
+  return engine.getRoom(roomId)?.enemies?.map((enemy) => enemy.id);
+}
+
+function roomUpdates(client: IMemoryClient, mark: number): IRoomState[] {
+  return client.received.slice(mark).flatMap((message) => (message.type === 'room:update' ? [message.data] : []));
+}
+
+interface IPopulated extends IRunning {
+  readonly ada: { id: string; client: IMemoryClient };
+  readonly bob: { id: string; client: IMemoryClient };
+  readonly cy: { id: string; client: IMemoryClient };
+}
+
+// Ada stands in hub, Bob in vault and Cy in cellar. Nothing a test asserts on
+// has been received yet when this answers: the marks are taken after the moves.
+async function populate(gamePath: string): Promise<IPopulated> {
+  const running = await startEngine(gamePath);
+  const ada = await running.join('Ada');
+  const bob = await running.join('Bob');
+  const cy = await running.join('Cy');
+  running.engine.movePlayerTo(bob.id, 'vault');
+  running.engine.movePlayerTo(cy.id, 'cellar');
+  await settle();
+  return { ...running, ada, bob, cy };
+}
+
+describe('removing a character', () => {
+  it('answers removed and takes an NPC out of getRoom and getCharacterRoomId', async () => {
+    const { engine } = await startEngine(await placementWorld());
+
+    expect(engine.getCharacterRoomId('smith')).toBe('hub');
+    expect(engine.removeCharacter('smith')).toEqual({ status: 'removed' });
+
+    expect(npcIds(engine, 'hub')).toEqual(['innkeeper']);
+    expect(enemyIds(engine, 'hub')).toEqual(['rat', 'wolf']);
+    expect(engine.getCharacterRoomId('smith')).toBeUndefined();
+  });
+
+  it('answers removed and takes an enemy out of getRoom and getCharacterRoomId', async () => {
+    const { engine } = await startEngine(await placementWorld());
+
+    expect(engine.getCharacterRoomId('rat')).toBe('hub');
+    expect(engine.removeCharacter('rat')).toEqual({ status: 'removed' });
+
+    expect(enemyIds(engine, 'hub')).toEqual(['wolf']);
+    expect(npcIds(engine, 'hub')).toEqual(['innkeeper', 'smith']);
+    expect(engine.getCharacterRoomId('rat')).toBeUndefined();
+  });
+
+  it('can no longer be interacted with, and present leaves it out', async () => {
+    const { engine, ada } = await populate(await placementWorld());
+    expect(engine.interactWith(ada.id, 'rat').status).toBe('interacted');
+
+    engine.removeCharacter('rat');
+    const result = engine.interactWith(ada.id, 'rat');
+
+    expect(result.status).toBe('not-found');
+    if (result.status !== 'not-found') {
+      throw new Error('Expected not-found.');
+    }
+    expect(result.present).not.toContain('rat');
+    expect(result.present).toContain('wolf');
+    expect(result.present).toContain('innkeeper');
+  });
+
+  it('sends one room:update without it to the room it left, and nothing elsewhere', async () => {
+    const { engine, ada, bob, cy } = await populate(await placementWorld());
+    const marks = [ada, bob, cy].map((who) => who.client.received.length);
+
+    engine.removeCharacter('rat');
+    await settle();
+
+    const inHub = roomUpdates(ada.client, marks[0] ?? 0);
+    expect(inHub.length).toBe(1);
+    expect(inHub[0]?.id).toBe('hub');
+    expect(inHub[0]?.enemies.map((enemy) => enemy.id)).toEqual(['wolf']);
+    expect(ada.client.received.length).toBe((marks[0] ?? 0) + 1);
+    expect(bob.client.received.length).toBe(marks[1]);
+    expect(cy.client.received.length).toBe(marks[2]);
+  });
+
+  it('keeps its values while it is out of the world', async () => {
+    const { engine } = await startEngine(await placementWorld());
+    engine.setCharacterValue('rat', 'hp', 4);
+
+    engine.removeCharacter('rat');
+
+    expect(engine.getCharacterValue('rat', 'hp')).toBe(4);
+    expect(engine.setCharacterValue('rat', 'hp', 2)).toEqual({ status: 'set' });
+    expect(engine.getCharacterValue('rat', 'hp')).toBe(2);
+  });
+
+  it('answers not-found for an unknown id, changing and sending nothing', async () => {
+    const { engine, ada } = await populate(await placementWorld());
+    const mark = ada.client.received.length;
+
+    expect(engine.removeCharacter('ghost')).toEqual({ status: 'not-found' });
+    // A room id is not a character id.
+    expect(engine.removeCharacter('hub')).toEqual({ status: 'not-found' });
+    await settle();
+
+    expect(enemyIds(engine, 'hub')).toEqual(['rat', 'wolf']);
+    expect(ada.client.received.length).toBe(mark);
+  });
+
+  it('answers not-placed for one already removed, sending nothing', async () => {
+    const { engine, ada } = await populate(await placementWorld());
+    engine.removeCharacter('rat');
+    await settle();
+    const mark = ada.client.received.length;
+
+    expect(engine.removeCharacter('rat')).toEqual({ status: 'not-placed' });
+    await settle();
+
+    expect(ada.client.received.length).toBe(mark);
+    expect(enemyIds(engine, 'hub')).toEqual(['wolf']);
+  });
+});
+
+describe('placing a character', () => {
+  it('restores a removed character to getRoom, getCharacterRoomId and interactWith', async () => {
+    const { engine, ada } = await populate(await placementWorld());
+    engine.removeCharacter('rat');
+    await settle();
+    const mark = ada.client.received.length;
+
+    expect(engine.placeCharacter('rat', 'hub')).toEqual({ status: 'placed' });
+    await settle();
+
+    expect(enemyIds(engine, 'hub')).toEqual(['wolf', 'rat']);
+    expect(engine.getCharacterRoomId('rat')).toBe('hub');
+    expect(engine.interactWith(ada.id, 'rat').status).toBe('interacted');
+    const updates = roomUpdates(ada.client, mark);
+    expect(updates.length).toBe(1);
+    expect(updates[0]?.enemies.map((enemy) => enemy.id)).toEqual(['wolf', 'rat']);
+  });
+
+  it('places a removed character in a room other than its authored one', async () => {
+    const { engine, bob, ada } = await populate(await placementWorld());
+    engine.removeCharacter('smith');
+    await settle();
+    const adaMark = ada.client.received.length;
+    const bobMark = bob.client.received.length;
+
+    expect(engine.placeCharacter('smith', 'vault')).toEqual({ status: 'placed' });
+    await settle();
+
+    expect(npcIds(engine, 'vault')).toEqual(['guard', 'smith']);
+    expect(engine.getCharacterRoomId('smith')).toBe('vault');
+    expect(roomUpdates(bob.client, bobMark).length).toBe(1);
+    expect(ada.client.received.length).toBe(adaMark);
+  });
+
+  it('moves a character standing elsewhere, notifying each room once with its own state', async () => {
+    const { engine, ada, bob, cy } = await populate(await placementWorld());
+    const marks = [ada, bob, cy].map((who) => who.client.received.length);
+
+    expect(engine.placeCharacter('wolf', 'vault')).toEqual({ status: 'placed' });
+    await settle();
+
+    expect(enemyIds(engine, 'hub')).toEqual(['rat']);
+    expect(enemyIds(engine, 'vault')).toEqual(['bat', 'wolf']);
+    expect(engine.getCharacterRoomId('wolf')).toBe('vault');
+
+    const inHub = roomUpdates(ada.client, marks[0] ?? 0);
+    expect(inHub.length).toBe(1);
+    expect(inHub[0]?.id).toBe('hub');
+    expect(inHub[0]?.enemies.map((enemy) => enemy.id)).toEqual(['rat']);
+
+    const inVault = roomUpdates(bob.client, marks[1] ?? 0);
+    expect(inVault.length).toBe(1);
+    expect(inVault[0]?.id).toBe('vault');
+    expect(inVault[0]?.enemies.map((enemy) => enemy.id)).toEqual(['bat', 'wolf']);
+
+    expect(cy.client.received.length).toBe(marks[2]);
+  });
+
+  it('is never listed in two rooms, and an enemy stays an enemy and an NPC an NPC', async () => {
+    const { engine } = await startEngine(await placementWorld());
+
+    engine.placeCharacter('wolf', 'vault');
+    engine.placeCharacter('smith', 'cellar');
+
+    for (const roomId of ['hub', 'vault', 'cellar']) {
+      const room = engine.getRoom(roomId);
+      const ids = [...(room?.npcs ?? []), ...(room?.enemies ?? [])].map((character) => character.id);
+      expect(ids.filter((id) => id === 'wolf' || id === 'smith').length).toBe(roomId === 'hub' ? 0 : 1);
+    }
+    expect(enemyIds(engine, 'vault')).toContain('wolf');
+    expect(npcIds(engine, 'vault')).not.toContain('wolf');
+    expect(npcIds(engine, 'cellar')).toEqual(['smith']);
+    expect(enemyIds(engine, 'cellar')).toEqual([]);
+  });
+
+  it('answers placed where it already stands, sending nothing and keeping the order', async () => {
+    const { engine, ada, bob } = await populate(await placementWorld());
+    const marks = [ada, bob].map((who) => who.client.received.length);
+
+    expect(engine.placeCharacter('rat', 'hub')).toEqual({ status: 'placed' });
+    expect(engine.placeCharacter('smith', 'hub')).toEqual({ status: 'placed' });
+    await settle();
+
+    expect(enemyIds(engine, 'hub')).toEqual(['rat', 'wolf']);
+    expect(npcIds(engine, 'hub')).toEqual(['innkeeper', 'smith']);
+    expect(ada.client.received.length).toBe(marks[0]);
+    expect(bob.client.received.length).toBe(marks[1]);
+  });
+
+  it('answers not-found for an unknown character, changing and sending nothing', async () => {
+    const { engine, ada } = await populate(await placementWorld());
+    const mark = ada.client.received.length;
+
+    expect(engine.placeCharacter('ghost', 'hub')).toEqual({ status: 'not-found' });
+    await settle();
+
+    expect(ada.client.received.length).toBe(mark);
+    expect(engine.getCharacterRoomId('ghost')).toBeUndefined();
+  });
+
+  it('answers no-room for an undeclared room, changing and sending nothing', async () => {
+    const { engine, ada, bob } = await populate(await placementWorld());
+    engine.removeCharacter('bat');
+    await settle();
+    const marks = [ada, bob].map((who) => who.client.received.length);
+
+    expect(engine.placeCharacter('rat', 'nowhere')).toEqual({ status: 'no-room' });
+    expect(engine.placeCharacter('bat', 'nowhere')).toEqual({ status: 'no-room' });
+    // A character id is not a room id.
+    expect(engine.placeCharacter('rat', 'wolf')).toEqual({ status: 'no-room' });
+    await settle();
+
+    expect(engine.getCharacterRoomId('rat')).toBe('hub');
+    expect(engine.getCharacterRoomId('bat')).toBeUndefined();
+    expect(enemyIds(engine, 'hub')).toEqual(['rat', 'wolf']);
+    expect(ada.client.received.length).toBe(marks[0]);
+    expect(bob.client.received.length).toBe(marks[1]);
+  });
+});
+
+describe('placement timing and lifecycle', () => {
+  it('takes effect immediately from inside a hook, with no pulse', async () => {
+    const hook = `, onEnter: (_playerId, engine) => {
+      const removed = engine.removeCharacter('rat');
+      const ratAfter = engine.getCharacterRoomId('rat') ?? 'none';
+      const placed = engine.placeCharacter('wolf', 'vault');
+      const wolfAfter = engine.getCharacterRoomId('wolf') ?? 'none';
+      const hubEnemies = engine.getRoom('hub').enemies.map((enemy) => enemy.id).join(',');
+      const vaultEnemies = engine.getRoom('vault').enemies.map((enemy) => enemy.id).join(',');
+      engine.setCharacterValue('smith', 'seen', {
+        removed: removed.status, ratAfter, placed: placed.status, wolfAfter, hubEnemies, vaultEnemies,
+      });
+    }`;
+    const { engine, ada } = await startEngine(await placementWorld(hook)).then(async (running) => ({
+      engine: running.engine,
+      ada: await running.join('Ada'),
+    }));
+
+    engine.movePlayerTo(ada.id, 'vault');
+
+    expect(engine.getCharacterValue('smith', 'seen')).toEqual({
+      removed: 'removed',
+      ratAfter: 'none',
+      placed: 'placed',
+      wolfAfter: 'vault',
+      hubEnemies: '',
+      vaultEnemies: 'bat,wolf',
+    });
+    expect(enemyIds(engine, 'hub')).toEqual([]);
+    expect(enemyIds(engine, 'vault')).toEqual(['bat', 'wolf']);
+  });
+
+  it('works on a loaded engine that has not started', async () => {
+    const { engine } = makeEngine(await placementWorld());
+    await engine.loadWorld();
+
+    expect(engine.getCharacterRoomId('rat')).toBe('hub');
+    expect(engine.removeCharacter('rat')).toEqual({ status: 'removed' });
+    expect(engine.placeCharacter('wolf', 'vault')).toEqual({ status: 'placed' });
+    expect(engine.placeCharacter('rat', 'cellar')).toEqual({ status: 'placed' });
+
+    expect(enemyIds(engine, 'hub')).toEqual([]);
+    expect(enemyIds(engine, 'vault')).toEqual(['bat', 'wolf']);
+    expect(enemyIds(engine, 'cellar')).toEqual(['rat']);
+    expect(engine.getCharacterRoomId('wolf')).toBe('vault');
+  });
+
+  it('restores authored placement and load order on a new run', async () => {
+    const { engine } = await startEngine(await placementWorld());
+    const authored = Object.fromEntries(
+      ['hub', 'vault', 'cellar'].map((id) => [id, { npcs: npcIds(engine, id), enemies: enemyIds(engine, id) }]),
+    );
+    expect(authored['hub']).toEqual({ npcs: ['innkeeper', 'smith'], enemies: ['rat', 'wolf'] });
+
+    engine.removeCharacter('rat');
+    engine.placeCharacter('wolf', 'vault');
+    // Leaves and returns to its own room, so it is no longer where load put it
+    // in the list.
+    engine.placeCharacter('innkeeper', 'cellar');
+    engine.placeCharacter('innkeeper', 'hub');
+    expect(npcIds(engine, 'hub')).toEqual(['smith', 'innkeeper']);
+
+    await engine.stop();
+    await engine.start();
+
+    for (const id of ['hub', 'vault', 'cellar']) {
+      expect({ npcs: npcIds(engine, id), enemies: enemyIds(engine, id) }).toEqual(authored[id]);
+    }
+    expect(engine.getCharacterRoomId('rat')).toBe('hub');
+    expect(engine.getCharacterRoomId('wolf')).toBe('hub');
+    expect(engine.getCharacterRoomId('innkeeper')).toBe('hub');
+  });
+
+  it('does not restore anything when a second start() is refused', async () => {
+    const { engine } = await startEngine(await placementWorld());
+    engine.removeCharacter('rat');
+    engine.placeCharacter('wolf', 'vault');
+
+    await expect(engine.start()).rejects.toThrow(/already started/);
+
+    expect(engine.getCharacterRoomId('rat')).toBeUndefined();
+    expect(engine.getCharacterRoomId('wolf')).toBe('vault');
+    expect(enemyIds(engine, 'hub')).toEqual([]);
+    expect(enemyIds(engine, 'vault')).toEqual(['bat', 'wolf']);
   });
 });
 

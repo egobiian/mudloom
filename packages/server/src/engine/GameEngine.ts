@@ -15,6 +15,8 @@ import type {
   JsonValue,
   MoveOptions,
   MoveResult,
+  PlaceCharacterResult,
+  RemoveCharacterResult,
   SetStatsResult,
   SetValueResult,
   TakeResult,
@@ -742,9 +744,10 @@ export class GameEngine implements IEngineAPI {
     this.pulseCount = 0;
 
     // Here rather than in stop(), because the leave hooks stop() runs may still
-    // set a value, and those belong to the run that is ending. Before the timer
-    // below, so no hook of this run can read one of them.
+    // set a value or move a character, and those belong to the run that is
+    // ending. Before the timer below, so no hook of this run can see either.
     this.world.clearCharacterValues();
+    this.world.restoreCharacterPlacement();
 
     // Started on the same synchronous stretch as the flag above and cleared by
     // the same stop(), which is the whole of why there can never be two. The
@@ -1877,9 +1880,9 @@ export class GameEngine implements IEngineAPI {
     }
   }
 
-  // Asks nothing of the connections, because a character stands in the world
-  // whether or not anyone is there to see it. The frozen value itself, as
-  // getPlayerValue hands one out.
+  // Asks nothing of the connections, because a character exists whether or not
+  // anyone is there to see it, and keeps its values while out of the world. The
+  // frozen value itself, as getPlayerValue hands one out.
   getCharacterValue(characterId: string, key: string): JsonValue | undefined {
     return this.world.getCharacter(characterId)?.getValue(key);
   }
@@ -1906,6 +1909,64 @@ export class GameEngine implements IEngineAPI {
     character.setValue(key, frozen);
 
     return { status: 'set' };
+  }
+
+  getCharacterRoomId(characterId: string): string | undefined {
+    return this.world.getCharacter(characterId)?.roomId;
+  }
+
+  // Neither this nor placeCharacter defers inside a hook, unlike a player's
+  // move: no character is ever midway through a step for the call to land in.
+  // Each validates, changes memory, then tells the clients, so a refusal has
+  // changed nothing and every state sent is the settled one.
+  removeCharacter(characterId: string): RemoveCharacterResult {
+    const character = this.world.getCharacter(characterId);
+    if (character === undefined) {
+      return { status: 'not-found' };
+    }
+
+    if (character.roomId === undefined) {
+      return { status: 'not-placed' };
+    }
+
+    const origin = this.world.moveCharacter(character, undefined);
+    this.sendRoomUpdate(origin);
+
+    return { status: 'removed' };
+  }
+
+  placeCharacter(characterId: string, roomId: string): PlaceCharacterResult {
+    const character = this.world.getCharacter(characterId);
+    if (character === undefined) {
+      return { status: 'not-found' };
+    }
+
+    const destination = this.world.getRoom(roomId);
+    if (destination === undefined) {
+      return { status: 'no-room' };
+    }
+
+    if (character.roomId === destination.id) {
+      return { status: 'placed' };
+    }
+
+    const origin = this.world.moveCharacter(character, destination);
+    this.sendRoomUpdate(origin);
+    this.sendRoomUpdate(destination);
+
+    return { status: 'placed' };
+  }
+
+  // Everybody in the room gets its whole state, read here so it is never older
+  // than the change. No handler means an engine not started, whose memory still
+  // changed and which has nobody to tell.
+  private sendRoomUpdate(room: Room | undefined): void {
+    const connections = this.connections;
+    if (connections === undefined || room === undefined) {
+      return;
+    }
+
+    connections.sendToRoom(room.id, { type: 'room:update', data: connections.stateOf(room) });
   }
 
   // Validated whole before anything changes, so a refused list leaves the
