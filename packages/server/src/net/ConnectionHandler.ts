@@ -626,6 +626,18 @@ export class ConnectionHandler {
     const startRoom = this.world.getStartRoom();
 
     const found = await this.players.findByUsername(username);
+
+    // Before the first write: the stores may already belong to the next run, and
+    // a row created there by this attempt could refuse that run's own join for
+    // the same name at the unique index.
+    if (this.shuttingDown) {
+      this.logger.info('Abandoned a join: the engine stopped while the store answered', {
+        connection: connection.id,
+        player: username,
+      });
+      return;
+    }
+
     // A name nobody has claimed becomes a player, in the start room. A name
     // somebody has is that player, wherever they left off.
     const stored = found ?? (await this.players.create({ username, roomId: startRoom.id }));
@@ -668,6 +680,19 @@ export class ConnectionHandler {
     // and where they left off — true whether or not they got in.
     if (this.diedJoining.has(connection)) {
       this.logger.info('Abandoned a join: the connection died while the store answered', {
+        connection: connection.id,
+        player: stored.username,
+      });
+      return;
+    }
+
+    // Once the engine is stopping, clear() may already have emptied the records
+    // the check above reads, and the rooms outlive this handler, so a player
+    // seated now would stand in the next run's occupant list with nothing able
+    // to remove them. The flag and not the records, because it is set once and
+    // survives clear(), and this handler is never reused for another run.
+    if (this.shuttingDown) {
+      this.logger.info('Abandoned a join: the engine stopped while the store answered', {
         connection: connection.id,
         player: stored.username,
       });
