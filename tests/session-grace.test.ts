@@ -873,6 +873,9 @@ interface FakeConnection extends IPlayerConnection {
   // What close() does: the contract's one report, or that report followed by a
   // throw, or a throw with no report at all.
   closeMode: 'normal' | 'throw' | 'report-then-throw';
+  // When set, the connection reports its own death from inside the send of the
+  // welcome, after recording it: a socket that drops mid-write.
+  dieOnWelcome: boolean;
   readonly sent: ServerMessage[];
 }
 
@@ -905,12 +908,17 @@ class ThrowingTransport implements ITransport {
       closes: 0,
       mute: false,
       closeMode: 'normal',
+      dieOnWelcome: false,
       sent,
       send(message) {
         if (!connection.mute) {
           throw new Error('the wire is broken');
         }
         sent.push(message);
+        if (connection.dieOnWelcome && message.type === 'game:welcome') {
+          connection.closes += 1;
+          host.disconnected(connection);
+        }
       },
       close() {
         if (connection.closes > 0) {
@@ -955,6 +963,16 @@ export default {
 };
 `;
 
+  // The shared hub plus an onEnter that reports itself the way onLeave does.
+  const HUB_WITH_ENTER = HUB_ROOM_SOURCE.replace(
+    '  onLeave(playerId, engine) {',
+    `  onEnter(playerId, engine) {
+    const name = engine.getPlayer(playerId)?.username ?? 'unknown';
+    engine.broadcastToRoom('hub', { type: 'system', content: 'entered:' + name });
+  },
+  onLeave(playerId, engine) {`,
+  );
+
   interface LoggedError {
     readonly message: string;
   }
@@ -966,6 +984,7 @@ export default {
   }> {
     const dir = await makeWorldDir();
     await writeFile(joinPath(dir, 'world.ts'), WORLD_WITH_BOTH_HOOKS, 'utf8');
+    await writeFile(joinPath(dir, 'rooms', 'hub.ts'), HUB_WITH_ENTER, 'utf8');
     const errors: LoggedError[] = [];
     const logger: ILogger = {
       debug: () => {},
@@ -1212,6 +1231,75 @@ export default {
       await settle();
       expect(welcomeIdOf(again)).toBe(adaId);
       expect(lines(observer)).not.toContain('left:Ada');
+    });
+  });
+
+  describe('the join hooks for a connection that dies inside the welcome', () => {
+    async function dyingJoin(grace: number): Promise<{
+      engine: GameEngine;
+      transport: ThrowingTransport;
+      observer: FakeConnection;
+      // How much the observer had been sent before the dying join began.
+      baseline: number;
+    }> {
+      const { engine, transport } = await boot(undefined, grace);
+      const observer = listener(transport, 'Bea');
+      await settle();
+      const baseline = observer.sent.length;
+      const dying = transport.connect();
+      dying.mute = true;
+      dying.dieOnWelcome = true;
+      transport.deliver(dying, { type: 'player:join', username: 'Ada' });
+      await settle();
+      return { engine, transport, observer, baseline };
+    }
+
+    it('runs neither join hook nor onEnter, and leaves the name free, when the death comes with no grace', async () => {
+      const { engine, transport, observer, baseline } = await dyingJoin(0);
+
+      // By prefix: for a player already gone a hook reads no name, so a hook
+      // that ran would report under 'unknown' and not under 'Ada'.
+      const hookLines = observer.sent
+        .slice(baseline)
+        .flatMap((message) => (message.type === 'game:output' ? [message.data.content] : []))
+        .filter(
+          (line) => line.startsWith('joined-hook:') || line.startsWith('world-left:') || line.startsWith('entered:'),
+        );
+      expect(hookLines).toEqual([]);
+      expect(engine.getPlayers().map((player) => player.username)).toEqual(['Bea']);
+      expect(engine.getRoom('hub')?.players.map((player) => player.username)).toEqual(['Bea']);
+
+      const fresh = listener(transport, 'Ada');
+      await settle();
+      expect(rejectionOf2(fresh)).toBeUndefined();
+      expect(fresh.sent.some((message) => message.type === 'game:welcome')).toBe(true);
+    });
+
+    it('holds the session and runs the join hook and onEnter when a grace is configured', async () => {
+      const { engine, observer } = await dyingJoin(LONG_GRACE);
+
+      expect(engine.getPlayers().map((player) => player.username).sort()).toEqual(['Ada', 'Bea']);
+      expect(lines(observer)).toContain('joined-hook:Ada');
+      expect(lines(observer)).toContain('entered:Ada');
+      expect(lines(observer)).not.toContain('world-left:Ada');
+    });
+
+    it('runs both hooks for an ordinary join and onPlayerLeave once when they depart', async () => {
+      const { transport, observer } = await (async () => {
+        const booted = await boot(undefined, 0);
+        const observer = listener(booted.transport, 'Bea');
+        await settle();
+        return { ...booted, observer };
+      })();
+      const ada = listener(transport, 'Ada');
+      await settle();
+
+      expect(lines(observer)).toContain('joined-hook:Ada');
+      expect(lines(observer)).toContain('entered:Ada');
+
+      ada.close();
+      await settle();
+      expect(lines(observer).filter((line) => line === 'world-left:Ada')).toHaveLength(1);
     });
   });
 });

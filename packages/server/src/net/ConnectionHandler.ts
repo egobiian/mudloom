@@ -775,6 +775,13 @@ export class ConnectionHandler {
 
     this.logger.info('Player joined', { player: player.username, room: room.id });
 
+    // A transport may report a death synchronously inside the welcome's send.
+    // With no grace that teardown has already run, so onPlayerJoin would
+    // initialize somebody who is gone, with no onPlayerLeave ever to follow it.
+    if (this.byPlayerId.get(player.id) !== player) {
+      return;
+    }
+
     // The two hooks come last of everything above, and the welcome is the part
     // that matters: a hook speaks to the player through game:output, and a
     // client that has not been welcomed is still on the login screen with
