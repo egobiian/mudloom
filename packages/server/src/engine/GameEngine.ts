@@ -799,6 +799,16 @@ export class GameEngine implements IEngineAPI {
       // contains each teardown, because nothing above this timer would catch.
       this.connections?.expireHeld(this.pulseCount);
 
+      // start() before loadWorld() is a supported order, so this timer can fire
+      // on a world still being read. Its hooks wait for the whole of it: one
+      // running now would see half a world, what it set could be wiped by the
+      // value load, and after a load that failed it would never stop. The count
+      // above still advances, because the beat is the engine's and not the
+      // world's.
+      if (!this.worldLoaded) {
+        return;
+      }
+
       // The world before its rooms, so that anything the world changes on this
       // beat is already true when a room's hook reads it. The drain has already
       // run, so a move this hook asks for lands on the next pulse. A throw is
