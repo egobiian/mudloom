@@ -5,7 +5,8 @@ import type {
   SetValueResult,
 } from '@mudloom/shared';
 
-import { completesPeriod, TICK_PULSES } from './behaviour/rhythm.ts';
+import { endFight, runCombatRound } from './behaviour/combat.ts';
+import { completesPeriod, ROUND_PULSES, TICK_PULSES } from './behaviour/rhythm.ts';
 import {
   HEALTH_PER_TICK,
   publishVitals,
@@ -147,8 +148,48 @@ function regenerate(playerId: string, engine: IEngineAPI): VitalsStep {
   return stepAfterPublish(playerId, publishVitals(playerId, healed, engine));
 }
 
+// Silent: the health bar moving is the whole of what a player needs to see,
+// and a line every tick for as long as they are hurt would bury everything
+// else in their log.
+function regenerateEveryone(engine: IEngineAPI): void {
+  const faultyIds: string[] = [];
+  const messages: string[] = [];
+
+  for (const { id } of engine.getPlayers()) {
+    const step = regenerate(id, engine);
+
+    if (step.status === 'faulty') {
+      faultyIds.push(id);
+      messages.push(step.message);
+    }
+  }
+
+  // Once and after the walk, so that a mistake showing up on one player costs
+  // nobody else their healing and the log gets one line per tick, not one each.
+  if (faultyIds.length > 0) {
+    throw new Error(
+      `Could not regenerate health for ${faultyIds.join(', ')}: ${messages.join('; ')}`,
+    );
+  }
+}
+
+// Runs one of the world's periodic steps and hands back what it threw, so that
+// the step after it still gets its beat.
+function attempt(run: () => void): string | undefined {
+  try {
+    run();
+    return undefined;
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error);
+  }
+}
+
 const world: IWorldDef = {
   onPlayerJoin(playerId, engine) {
+    // A new session starts out of any fight. The leave hook has normally ended
+    // it already, but a stopping engine can clear a session without running one.
+    endFight(playerId, engine);
+
     const vitals = settleVitals(playerId, engine);
 
     if (vitals === undefined) {
@@ -162,32 +203,38 @@ const world: IWorldDef = {
     }
   },
 
-  // Silent: the health bar moving is the whole of what a player needs to see,
-  // and a line every tick for as long as they are hurt would bury everything
-  // else in their log.
+  // The session is over, so whatever it was fighting stops being fought by it.
+  // A held connection does not reach this until its hold runs out, which is what
+  // keeps a closed tab in the fight.
+  onPlayerLeave(playerId, engine) {
+    endFight(playerId, engine);
+  },
+
   onPulse(pulse, engine) {
-    if (!completesPeriod(pulse, TICK_PULSES)) {
-      return;
-    }
+    const failures: string[] = [];
 
-    const faultyIds: string[] = [];
-    const messages: string[] = [];
+    // Healing before blows, so that somebody knocked to zero on a beat both
+    // periods share is still at zero when that beat ends.
+    if (completesPeriod(pulse, TICK_PULSES)) {
+      const failure = attempt(() => regenerateEveryone(engine));
 
-    for (const { id } of engine.getPlayers()) {
-      const step = regenerate(id, engine);
-
-      if (step.status === 'faulty') {
-        faultyIds.push(id);
-        messages.push(step.message);
+      if (failure !== undefined) {
+        failures.push(failure);
       }
     }
 
-    // Once and after the walk, so that a mistake showing up on one player costs
-    // nobody else their healing and the log gets one line per tick, not one each.
-    if (faultyIds.length > 0) {
-      throw new Error(
-        `Could not regenerate health for ${faultyIds.join(', ')}: ${messages.join('; ')}`,
-      );
+    if (completesPeriod(pulse, ROUND_PULSES)) {
+      const failure = attempt(() => runCombatRound(engine));
+
+      if (failure !== undefined) {
+        failures.push(failure);
+      }
+    }
+
+    // Raised after both have had their beat, so the engine's hook containment
+    // still logs it.
+    if (failures.length > 0) {
+      throw new Error(failures.join('; '));
     }
   },
 };

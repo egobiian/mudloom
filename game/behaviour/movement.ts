@@ -1,7 +1,24 @@
 import type { IEngineAPI, MoveResult } from '@mudloom/shared';
 
-// What a step reads like when it did not happen, written once for the nine
-// commands that can produce one.
+import { endFight } from './combat.ts';
+
+// One step on foot, for every command that walks. Walking away is what ends a
+// fight, so it is written once here, and only a step that happened counts: a
+// player who walked into a wall is still standing in front of what they fought.
+// The result goes back for a caller with something to add once they have left.
+export function step(playerId: string, direction: string, engine: IEngineAPI): MoveResult {
+  const result = engine.movePlayer(playerId, direction, { announce: true });
+
+  if (result.status === 'moved') {
+    endFight(playerId, engine);
+  }
+
+  reportMove(playerId, direction, result, engine);
+  return result;
+}
+
+// What a step reads like when it did not happen, written once for every command
+// that can produce one.
 //
 // The engine owns the move — validating the exit, updating both rooms, moving
 // the socket between broadcast groups, pushing the new state — and stops at
@@ -65,8 +82,8 @@ export function reportMove(
       return;
 
     case 'scheduled':
-      // Silence, and the case exists for a caller that is not one of the nine.
-      // A command can never be handed this: scheduled is the answer to a move
+      // Silence, and the case exists for a caller that is not a command. A
+      // command can never be handed this: scheduled is the answer to a move
       // asked for from inside a hook, and a command is never itself running
       // inside a move. The switch covers it because MoveResult is what this
       // file reads, and this is the world's one place for reading one — a
