@@ -1303,3 +1303,357 @@ export default {
     });
   });
 });
+
+// ── A stop that leaves connections unreported ────────
+
+// A transport whose stop() does not keep the contract: it either rejects, or
+// resolves without reporting some of the connections it holds. The players
+// behind those connections never reach the engine's ordinary departure path,
+// so what the engine does with them when it clears its indexes is the subject.
+type StopMode = 'report-all' | 'reject' | 'resolve';
+
+interface StubConnection extends IPlayerConnection {
+  readonly sent: ServerMessage[];
+  // When set, stop() leaves this connection unreported.
+  unreported: boolean;
+}
+
+class UnreliableStopTransport implements ITransport {
+  mode: StopMode = 'report-all';
+  private host: ITransportHost | undefined = undefined;
+  private readonly open: StubConnection[] = [];
+  private nextId = 1;
+
+  async start(host: ITransportHost): Promise<void> {
+    this.host = host;
+  }
+
+  async stop(): Promise<void> {
+    const host = this.host;
+    for (const connection of this.open.splice(0)) {
+      if (!connection.unreported && host !== undefined) {
+        host.disconnected(connection);
+      }
+    }
+    if (this.mode === 'reject') {
+      throw new Error('the transport could not be stopped');
+    }
+  }
+
+  connect(): StubConnection {
+    const sent: ServerMessage[] = [];
+    const connection: StubConnection = {
+      id: `stub-${this.nextId}`,
+      sent,
+      unreported: false,
+      send: (message) => {
+        sent.push(message);
+      },
+      close: () => {},
+    };
+    this.nextId += 1;
+    this.open.push(connection);
+    return connection;
+  }
+
+  deliver(connection: StubConnection, message: Parameters<ITransportHost['received']>[1]): void {
+    this.host?.received(connection, message);
+  }
+}
+
+// A world that reports its two leave hooks through values on the leaver, which
+// is the only channel a hook that runs while nobody is listening has.
+const GRACE_PROBE_WORLD = `
+export default {
+  onPlayerLeave(playerId, engine) {
+    const name = engine.getPlayer(playerId)?.username ?? 'unknown';
+    engine.setPlayerValue(playerId, 'world-left', true);
+    engine.broadcastToRoom('hub', { type: 'system', content: 'world-left:' + name });
+  },
+};
+`;
+
+const CELLAR_ROOM_SOURCE = `
+export default { id: 'cellar', name: 'Cellar', exits: {} };
+`;
+
+const DESCEND_COMMAND_SOURCE = `
+export default {
+  name: 'descend',
+  description: 'Moves the player to the cellar.',
+  usage: 'descend',
+  execute(playerId, _args, engine) {
+    engine.movePlayerTo(playerId, 'cellar');
+  },
+};
+`;
+
+const PROBE_COMMAND_SOURCE = `
+export default {
+  name: 'probe',
+  description: 'Reports what the leave hooks wrote.',
+  usage: 'probe',
+  execute(playerId, _args, engine) {
+    engine.sendTo(playerId, {
+      type: 'system',
+      content: 'probe:' + String(engine.getPlayerValue(playerId, 'leaves')) + ':' + String(engine.getPlayerValue(playerId, 'world-left')),
+    });
+  },
+};
+`;
+
+describe('a stop that leaves a connection unreported', () => {
+  interface Recorded {
+    // 'touch:<playerId>' and 'close', in the order the store saw them.
+    readonly events: string[];
+  }
+
+  interface GhostRig extends Recorded {
+    readonly engine: GameEngine;
+    readonly transport: UnreliableStopTransport;
+    readonly dir: string;
+    readonly dbPath: string;
+    // The store the engine was given, for reading a row before the stop.
+    readonly stores: IStores;
+    join(username: string): Promise<StubConnection>;
+    command(connection: StubConnection, input: string): void;
+  }
+
+  function recording(inner: IStores, events: string[]): IStores {
+    return {
+      players: {
+        listAll: () => inner.players.listAll(),
+        findByUsername: (username) => inner.players.findByUsername(username),
+        create: (player) => inner.players.create(player),
+        setRoom: (playerId, roomId) => inner.players.setRoom(playerId, roomId),
+        touch: async (playerId) => {
+          await inner.players.touch(playerId);
+          events.push(`touch:${playerId}`);
+        },
+        listValues: () => inner.players.listValues(),
+        setValue: (playerId, key, value) => inner.players.setValue(playerId, key, value),
+      },
+      items: inner.items,
+      open: () => inner.open(),
+      close: () => {
+        events.push('close');
+        return inner.close();
+      },
+    };
+  }
+
+  async function bootRig(): Promise<GhostRig> {
+    const dir = await makeWorldDir();
+    await writeFile(joinPath(dir, 'world.ts'), GRACE_PROBE_WORLD, 'utf8');
+    await writeFile(joinPath(dir, 'rooms', 'cellar.ts'), CELLAR_ROOM_SOURCE, 'utf8');
+    await writeFile(joinPath(dir, 'commands', 'descend.ts'), DESCEND_COMMAND_SOURCE, 'utf8');
+    await writeFile(joinPath(dir, 'commands', 'probe.ts'), PROBE_COMMAND_SOURCE, 'utf8');
+    // The file lives in a temporary directory removed after the test: the
+    // restart is what proves a row, and an in-memory database would not
+    // survive the stores closing.
+    const dbPath = joinPath(dir, 'world.sqlite');
+    const events: string[] = [];
+    const transport = new UnreliableStopTransport();
+    const stores = recording(makeSqliteStores({ dbPath, logger: silentLogger }), events);
+    const engine = new GameEngine({
+      name: 'Unreported Stop Test World',
+      gamePath: dir,
+      logger: silentLogger,
+      stores,
+      transports: [transport],
+      pulseMs: PULSE_MS,
+    });
+    stoppers.push(() => engine.stop());
+    await engine.loadWorld();
+    await engine.start();
+
+    return {
+      engine,
+      transport,
+      dir,
+      dbPath,
+      stores,
+      events,
+      join: async (username) => {
+        const connection = transport.connect();
+        transport.deliver(connection, { type: 'player:join', username });
+        await waitFor(`${username} welcomed`, () =>
+          connection.sent.some((message) => message.type === 'game:welcome'),
+        );
+        return connection;
+      },
+      command: (connection, input) => {
+        transport.deliver(connection, { type: 'player:command', input });
+      },
+    };
+  }
+
+  function idOf(connection: StubConnection): string {
+    const welcome = connection.sent.find((message) => message.type === 'game:welcome');
+    if (welcome === undefined || welcome.type !== 'game:welcome') {
+      throw new Error('Expected a game:welcome.');
+    }
+    return welcome.data.playerId;
+  }
+
+  function linesOf(connection: StubConnection): string[] {
+    return connection.sent.flatMap((message) =>
+      message.type === 'game:output' ? [message.data.content] : [],
+    );
+  }
+
+  // Everything the store saw from here on, so the touch every join makes does
+  // not count towards what a stop did.
+  function eventsSince(rig: Recorded, mark: number): string[] {
+    return rig.events.slice(mark);
+  }
+
+  // A second run against the same file: what a restart is.
+  async function restart(rig: GhostRig): Promise<{
+    engine: GameEngine;
+    transport: UnreliableStopTransport;
+    stores: IStores;
+  }> {
+    const transport = new UnreliableStopTransport();
+    const stores = makeSqliteStores({ dbPath: rig.dbPath, logger: silentLogger });
+    const engine = new GameEngine({
+      name: 'Unreported Stop Test World',
+      gamePath: rig.dir,
+      logger: silentLogger,
+      stores,
+      transports: [transport],
+      pulseMs: PULSE_MS,
+    });
+    stoppers.push(() => engine.stop());
+    await engine.loadWorld();
+    await engine.start();
+    return { engine, transport, stores };
+  }
+
+  // Waits until the clock has moved past a reading, so a timestamp written
+  // afterwards is strictly later without sleeping on a guessed duration.
+  async function clockPast(reading: number): Promise<void> {
+    await waitFor('the clock to advance', () => Date.now() > reading);
+  }
+
+  it('touches a player the rejecting transport never reported, once and before the stores close', async () => {
+    const rig = await bootRig();
+    const ghost = await rig.join('Ghost');
+    const ghostId = idOf(ghost);
+    ghost.unreported = true;
+    rig.transport.mode = 'reject';
+
+    const stored = await rig.stores.players.findByUsername('Ghost');
+    const before = stored?.lastSeenAt ?? 0;
+    await clockPast(before);
+    const mark = rig.events.length;
+
+    await rig.engine.stop();
+
+    const seen = eventsSince(rig, mark);
+    expect(seen.filter((event) => event === `touch:${ghostId}`)).toHaveLength(1);
+    expect(seen.indexOf(`touch:${ghostId}`)).toBeLessThan(seen.indexOf('close'));
+
+    const second = await restart(rig);
+    const row = await second.stores.players.findByUsername('Ghost');
+    expect(row?.lastSeenAt).toBeGreaterThan(before);
+  });
+
+  it('touches only the unreported player on this path, and each player once in total', async () => {
+    const rig = await bootRig();
+    const ada = await rig.join('Ada');
+    const ghost = await rig.join('Ghost');
+    const adaId = idOf(ada);
+    const ghostId = idOf(ghost);
+    ghost.unreported = true;
+    rig.transport.mode = 'resolve';
+    const mark = rig.events.length;
+
+    await rig.engine.stop();
+
+    const seen = eventsSince(rig, mark);
+    expect(seen.filter((event) => event === `touch:${adaId}`)).toHaveLength(1);
+    expect(seen.filter((event) => event === `touch:${ghostId}`)).toHaveLength(1);
+    expect(seen.filter((event) => event.startsWith('touch:'))).toHaveLength(2);
+    expect(seen.lastIndexOf('close')).toBeGreaterThan(seen.indexOf(`touch:${ghostId}`));
+  });
+
+  it('runs no hook for the unreported player and tells the room nothing about them', async () => {
+    const rig = await bootRig();
+    const bea = await rig.join('Bea');
+    const ghost = await rig.join('Ghost');
+    ghost.unreported = true;
+    rig.transport.mode = 'resolve';
+
+    await rig.engine.stop();
+
+    expect(linesOf(bea)).not.toContain('left:Ghost');
+    expect(linesOf(bea)).not.toContain('world-left:Ghost');
+    expect(
+      bea.sent.some(
+        (message) =>
+          message.type === 'room:playerLeft' && message.data.player.username === 'Ghost',
+      ),
+    ).toBe(false);
+
+    const second = await restart(rig);
+    const back = second.transport.connect();
+    second.transport.deliver(back, { type: 'player:join', username: 'Ghost' });
+    await waitFor('Ghost welcomed again', () =>
+      back.sent.some((message) => message.type === 'game:welcome'),
+    );
+    second.transport.deliver(back, { type: 'player:command', input: 'probe' });
+    // Neither hook wrote its value, so neither ran.
+    expect(linesOf(back)).toContain('probe:undefined:undefined');
+  });
+
+  it('touches every player exactly once when the transport reports every connection', async () => {
+    const rig = await bootRig();
+    const ada = await rig.join('Ada');
+    const bea = await rig.join('Bea');
+    const ids = [idOf(ada), idOf(bea)];
+    rig.transport.mode = 'report-all';
+    const mark = rig.events.length;
+
+    await rig.engine.stop();
+
+    const seen = eventsSince(rig, mark);
+    for (const id of ids) {
+      expect(seen.filter((event) => event === `touch:${id}`)).toHaveLength(1);
+    }
+    expect(seen.filter((event) => event.startsWith('touch:'))).toHaveLength(2);
+  });
+
+  it('keeps the unreported player\'s unsaved value, room and inventory across the restart', async () => {
+    const rig = await bootRig();
+    const ghost = await rig.join('Ghost');
+    const ghostId = idOf(ghost);
+    rig.command(ghost, 'arm');
+    rig.command(ghost, 'descend');
+    await waitFor('the player in the cellar', () =>
+      rig.engine.getPlayers().some((player) => player.username === 'Ghost') &&
+      rig.engine.getRoom('cellar')?.players.some((player) => player.username === 'Ghost') === true,
+    );
+    ghost.unreported = true;
+    rig.transport.mode = 'reject';
+
+    await rig.engine.stop();
+
+    const second = await restart(rig);
+    const back = second.transport.connect();
+    second.transport.deliver(back, { type: 'player:join', username: 'Ghost' });
+    await waitFor('Ghost welcomed again', () =>
+      back.sent.some((message) => message.type === 'game:welcome'),
+    );
+
+    expect(idOf(back)).toBe(ghostId);
+    const welcome = back.sent.find((message) => message.type === 'game:welcome');
+    expect(welcome?.type === 'game:welcome' ? welcome.data.room.id : undefined).toBe('cellar');
+    const inventory = back.sent.find((message) => message.type === 'inventory:update');
+    expect(
+      inventory?.type === 'inventory:update' ? inventory.data.map((item) => item.protoId) : [],
+    ).toEqual(['sword']);
+    second.transport.deliver(back, { type: 'player:command', input: 'mood' });
+    expect(linesOf(back)).toContain('mood:cheerful');
+  });
+});

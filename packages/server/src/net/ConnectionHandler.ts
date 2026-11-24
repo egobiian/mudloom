@@ -506,6 +506,12 @@ export class ConnectionHandler {
       // the stop the way the rooms' floors do — in the engine's keeping,
       // waiting for the next session that claims it.
       this.detachInventory(player);
+      // Anyone still here is someone a transport failed to report, so this is
+      // the last chance to record when they were seen. Queued because stop()
+      // drains the queue after this call and before the stores close.
+      this.writes.enqueue('players.touch', { player: player.id }, async () => {
+        await this.players.touch(player.id);
+      });
     }
 
     this.byConnection.clear();
