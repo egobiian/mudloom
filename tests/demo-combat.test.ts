@@ -13,12 +13,45 @@ import { GameEngine } from '../packages/server/src/engine/GameEngine.ts';
 import type { ILogger } from '../packages/server/src/logging/logger.ts';
 import type { IStores } from '../packages/server/src/persistence/stores.ts';
 import type { ServerMessage } from '../packages/server/src/net/transport.ts';
-import { startFight as beginFight } from '../game/behaviour/combat.ts';
+import { isFighting, startFight as beginFight } from '../game/behaviour/combat.ts';
 import { ROUND_PULSES } from '../game/behaviour/rhythm.ts';
 import world from '../game/world.ts';
 import { makeSqliteStores } from '../storage/src/index.ts';
 import { MemoryTransport } from '../transports/memory/index.ts';
 import type { IMemoryClient } from '../transports/memory/index.ts';
+
+// The engine's own pulse timer, made steppable on request. The engine calls
+// setInterval from node:timers, so this is where a test takes the beat in hand
+// without touching how the engine runs it: a stepped pulse is the very callback the
+// engine registered, through the very hook containment. Left off, every call goes
+// to the real timer and nothing else in this file notices.
+const stepping = vi.hoisted(() => ({
+  on: false,
+  intervals: new Map<object, { callback: () => void; ms: number }>(),
+}));
+
+vi.mock('node:timers', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:timers')>();
+
+  return {
+    ...actual,
+    setInterval: (callback: () => void, ms: number) => {
+      if (!stepping.on) {
+        return actual.setInterval(callback, ms);
+      }
+      // A real handle that never fires, so the engine gets what it expects back.
+      const handle = actual.setInterval(() => {}, 2_000_000_000);
+      stepping.intervals.set(handle, { callback, ms });
+      return handle;
+    },
+    clearInterval: (handle: Parameters<typeof actual.clearInterval>[0]) => {
+      if (typeof handle === 'object' && handle !== null) {
+        stepping.intervals.delete(handle);
+      }
+      actual.clearInterval(handle);
+    },
+  };
+});
 
 const silentLogger: ILogger = {
   debug: () => {},
@@ -1497,5 +1530,210 @@ describe('provoking through the definition id', () => {
 
     expect(spy.calls()).toBe(0);
     expect(outputs(client).filter((line) => line.type === 'combat')).toEqual([]);
+  });
+});
+
+// ── The one pulse between a defeat and the move landing ────────────────────
+
+// The pulse hook asks for the move to the recovery room, and the engine answers
+// `scheduled`: the player stays where they fell until the start of the next pulse.
+// These tests step the engine's own timer by hand, so the pulse is the real one,
+// run through the real hook containment, and the window between two pulses is a
+// fact of the test and not of a guessed sleep.
+const STEP_MS = 10;
+const REFUSAL = 'You are in no state to fight.';
+
+function useSteppedPulses(): void {
+  stepping.on = true;
+}
+
+// Only the pulse's period is stepped: the autosave keeps its own and stays idle.
+function pulses(count: number): void {
+  for (let step = 0; step < count; step += 1) {
+    for (const interval of [...stepping.intervals.values()]) {
+      if (interval.ms === STEP_MS) {
+        interval.callback();
+      }
+    }
+  }
+}
+
+// A player in front of the goblin with 3 health, fighting it, taken through the
+// pulses up to and including the round that brings them down. Returns with the
+// move to the recovery room asked for and not yet carried out.
+async function fallInTheCave(
+  running: IRunning,
+  username: string,
+): Promise<{ client: IMemoryClient; id: string }> {
+  const entered = await enterCave(running, username);
+  setVitals(running.engine, entered.id, 3, FULL_HEALTH);
+  say(entered.client, 'attack goblin');
+  expect(lastOutput(entered.client).content).toBe('You attack the Goblin.');
+  stubRandom();
+
+  pulses(ROUND_PULSES - 1);
+  expect(running.engine.getPlayerRoomId(entered.id)).toBe('dark-cave');
+  expect(playerHealth(running.engine, entered.id)).toBe(3);
+  pulses(1);
+  vi.restoreAllMocks();
+
+  // The window: restored, told so, and still standing where they fell.
+  expect(playerHealth(running.engine, entered.id)).toBe(RESTORED_HEALTH);
+  expect(running.engine.getPlayerRoomId(entered.id)).toBe('dark-cave');
+  return entered;
+}
+
+describe('the pulse between a defeat and the move landing', () => {
+  afterEach(async () => {
+    // Stopped here and not left to the file-level hook, which runs after this
+    // one: stepping goes off only once nothing is left to clear.
+    for (const client of clients.splice(0)) {
+      client.close();
+    }
+    for (const engine of engines.splice(0)) {
+      await engine.stop();
+    }
+    stepping.on = false;
+    stepping.intervals.clear();
+  });
+
+  it('refuses an attack with an error, tells nobody else, and starts no fight', async () => {
+    useSteppedPulses();
+    const running = await start({ pulseMs: STEP_MS });
+    const watcher = await enterCave(running, 'Watcher');
+    const fallen = await fallInTheCave(running, 'Fallen');
+    const mark = watcher.client.received.length;
+    const ownMark = outputs(fallen.client).length;
+
+    say(fallen.client, 'attack goblin');
+
+    expect(outputs(fallen.client).slice(ownMark)).toEqual([
+      { type: 'error', content: REFUSAL },
+    ]);
+    expect(
+      since(watcher.client, mark).flatMap((message) =>
+        message.type === 'game:output' ? [message.data] : [],
+      ),
+    ).toEqual([]);
+    expect(isFighting(fallen.id, running.engine)).toBe(false);
+  });
+
+  it('lets the player walk back and attack normally once the move has landed', async () => {
+    useSteppedPulses();
+    const running = await start({ pulseMs: STEP_MS });
+    const { client, id } = await fallInTheCave(running, 'Returner');
+
+    pulses(1);
+    expect(running.engine.getPlayerRoomId(id)).toBe(RECOVERY_ROOM);
+    pulses(2);
+    say(client, 'east');
+    say(client, 'northeast');
+    expect(running.engine.getPlayerRoomId(id)).toBe('dark-cave');
+    say(client, 'attack goblin');
+
+    expect(lastOutput(client)).toEqual({ type: 'combat', content: 'You attack the Goblin.' });
+    expect(isFighting(id, running.engine)).toBe(true);
+  });
+
+  it('puts a player who quit in the window in the town square when they return in the same run', async () => {
+    useSteppedPulses();
+    const running = await start({ pulseMs: STEP_MS });
+    const fallen = await fallInTheCave(running, 'Quitter');
+
+    say(fallen.client, 'quit');
+    await settle();
+    expect(running.engine.getPlayer(fallen.id)).toBeUndefined();
+    pulses(1);
+
+    const back = await running.join('Quitter');
+    expect(welcomeId(back)).toBe(fallen.id);
+    // Enough pulses for a move asked for on joining to land and the mark to clear.
+    pulses(3);
+
+    expect(running.engine.getPlayerRoomId(fallen.id)).toBe(RECOVERY_ROOM);
+    expect(playerHealth(running.engine, fallen.id)).toBe(RESTORED_HEALTH);
+    say(back, 'east');
+    say(back, 'northeast');
+    say(back, 'attack goblin');
+    expect(lastOutput(back)).toEqual({ type: 'combat', content: 'You attack the Goblin.' });
+  });
+
+  it('puts a player in the town square when the engine stopped in the window and a second run opens the same file', async () => {
+    useSteppedPulses();
+    // A file and not :memory:, which dies with the connection a stop() closes.
+    const dir = await mkdtemp(join(tmpdir(), 'mudloom-demo-combat-'));
+    directories.push(dir);
+    const dbPath = join(dir, 'world.db');
+    const first = await start({
+      pulseMs: STEP_MS,
+      stores: makeSqliteStores({ dbPath, logger: silentLogger }),
+    });
+    const fallen = await fallInTheCave(first, 'Stopped');
+
+    await first.engine.stop();
+
+    const second = await start({
+      pulseMs: STEP_MS,
+      stores: makeSqliteStores({ dbPath, logger: silentLogger }),
+    });
+    const back = await second.join('Stopped');
+    expect(welcomeId(back)).toBe(fallen.id);
+    // Enough pulses for a move asked for on joining to land and the mark to clear.
+    pulses(3);
+
+    expect(second.engine.getPlayerRoomId(fallen.id)).toBe(RECOVERY_ROOM);
+    expect(playerHealth(second.engine, fallen.id)).toBe(RESTORED_HEALTH);
+  });
+
+  it('moves nobody who joins with no mark, however many pulses go by', async () => {
+    useSteppedPulses();
+    const running = await start({ pulseMs: STEP_MS });
+    const entered = await enterCave(running, 'Unmarked');
+    say(entered.client, 'quit');
+    await settle();
+
+    const back = await running.join('Unmarked');
+    expect(welcomeId(back)).toBe(entered.id);
+    const roomOnReturn = running.engine.getPlayerRoomId(entered.id);
+    pulses(5);
+
+    expect(roomOnReturn).toBe('dark-cave');
+    expect(running.engine.getPlayerRoomId(entered.id)).toBe('dark-cave');
+    expect(playerHealth(running.engine, entered.id)).toBe(FULL_HEALTH);
+  });
+
+  it('does not leave the stored mark true after an ordinary defeat and recovery', async () => {
+    useSteppedPulses();
+    const running = await start({ pulseMs: STEP_MS });
+    const { id } = await fallInTheCave(running, 'Healed');
+
+    pulses(3);
+
+    expect(running.engine.getPlayerRoomId(id)).toBe(RECOVERY_ROOM);
+    expect(running.engine.getPlayerValue(id, 'recovering')).not.toBe(true);
+  });
+
+  it('still lands a held player in the town square when they were defeated while link-dead', async () => {
+    useSteppedPulses();
+    const running = await start({ pulseMs: STEP_MS, reconnectGracePulses: 1000 });
+    const { client, id } = await enterCave(running, 'Held');
+    setVitals(running.engine, id, 3, FULL_HEALTH);
+    say(client, 'attack goblin');
+    client.close();
+    await settle();
+    stubRandom();
+
+    pulses(ROUND_PULSES);
+    vi.restoreAllMocks();
+    expect(playerHealth(running.engine, id)).toBe(RESTORED_HEALTH);
+    expect(running.engine.getPlayerRoomId(id)).toBe('dark-cave');
+    pulses(1);
+
+    expect(running.engine.getPlayerRoomId(id)).toBe(RECOVERY_ROOM);
+    const returned = await running.join('Held', id);
+    expect(welcomeId(returned)).toBe(id);
+    pulses(3);
+    expect(running.engine.getPlayerRoomId(id)).toBe(RECOVERY_ROOM);
+    expect(playerHealth(running.engine, id)).toBe(RESTORED_HEALTH);
   });
 });

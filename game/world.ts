@@ -5,7 +5,13 @@ import type {
   SetValueResult,
 } from '@mudloom/shared';
 
-import { endFight, runCombatRound, runDueReturns } from './behaviour/combat.ts';
+import {
+  endFight,
+  resumeRecovery,
+  runCombatRound,
+  runDueReturns,
+  settleRecoveries,
+} from './behaviour/combat.ts';
 import { completesPeriod, ROUND_PULSES, TICK_PULSES } from './behaviour/rhythm.ts';
 import {
   HEALTH_PER_TICK,
@@ -201,6 +207,8 @@ const world: IWorldDef = {
     if (step.status === 'faulty') {
       throw new Error(step.message);
     }
+
+    resumeRecovery(playerId, engine);
   },
 
   // The session is over, so whatever it was fighting stops being fought by it.
@@ -212,6 +220,13 @@ const world: IWorldDef = {
 
   onPulse(pulse, engine) {
     const failures: string[] = [];
+
+    // First, so nobody whose move has landed is still refused a fight this beat.
+    const recoveryFailure = attempt(() => settleRecoveries(engine));
+
+    if (recoveryFailure !== undefined) {
+      failures.push(recoveryFailure);
+    }
 
     // Every pulse, since a creature's return falls on no period of its own.
     const returnFailure = attempt(() => runDueReturns(pulse, engine));
