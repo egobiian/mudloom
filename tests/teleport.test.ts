@@ -1,11 +1,14 @@
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createConnection } from 'node:net';
 import { setImmediate, setTimeout } from 'node:timers';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
-import type { IRoomState, PlayerNotification, TeleportResult } from '@mudloom/shared';
+import { PROTOCOL_VERSION } from '@mudloom/shared';
+import type { GameOutput, IRoomState, PlayerNotification, TeleportResult } from '@mudloom/shared';
+import { io as ioClient } from 'socket.io-client';
 
 // Straight from source by relative .ts path, the same reasoning every other
 // suite in this repository gives for its own imports.
@@ -13,8 +16,11 @@ import { GameEngine } from '../packages/server/src/engine/GameEngine.ts';
 import type { ILogger } from '../packages/server/src/logging/logger.ts';
 import type { ServerMessage } from '../packages/server/src/net/transport.ts';
 import { makeSqliteStores } from '../storage/src/index.ts';
+import type { ITransport } from '../packages/server/src/net/transport.ts';
 import { MemoryTransport } from '../transports/memory/index.ts';
 import type { IMemoryClient } from '../transports/memory/index.ts';
+import { SocketIOTransport } from '../transports/socketio/index.ts';
+import { TelnetTransport } from '../transports/telnet/index.ts';
 
 // This file owns movePlayerTo: reaching a room by its id instead of through an
 // exit, and what that shares with movePlayer — the hooks, the notices, the
@@ -618,6 +624,570 @@ describe('a teleported position', () => {
     } finally {
       await second.stop();
     }
+    expect(logger.errors).toEqual([]);
+  });
+});
+
+// What a hook does after it has stopped being the synchronous body of a call:
+// past an await, or in a timer it started. Every world below that could loop
+// keeps its own hard count of hops and stops moving at HOP_CAP, so a bound that
+// does not hold fails an assertion on the count instead of hanging the runner.
+const HOP_CAP = 200;
+
+interface Probe {
+  hops: number;
+  // The pulse the engine was on at each hop, which is how a test sees that the
+  // world went through a macrotask between two of them.
+  pulses: number[];
+  statuses: string[];
+  rooms: (string | undefined)[];
+  pulseCount: () => number;
+  fire: () => void;
+  release: () => void;
+  gate: Promise<void>;
+}
+
+let probeCounter = 0;
+
+// A probe the fixture modules reach through globalThis under a key of its own,
+// removed when the test ends. The only channel a world file written to a temp
+// directory has back to the test besides the connection.
+function installProbe(): { key: string; probe: Probe } {
+  probeCounter += 1;
+  const key = `__mudloomHookScope_${process.pid}_${probeCounter}`;
+  let release: () => void = () => {};
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const probe: Probe = {
+    hops: 0,
+    pulses: [],
+    statuses: [],
+    rooms: [],
+    pulseCount: () => 0,
+    fire: () => {},
+    release,
+    gate,
+  };
+  Reflect.set(globalThis, key, probe);
+  stoppers.push(async () => {
+    Reflect.deleteProperty(globalThis, key);
+  });
+  return { key, probe };
+}
+
+type MoveKind = 'exit' | 'room';
+type Resumption = 'await' | 'timer';
+
+// The call a hook makes to ask for a move, in the form under test.
+function moveCall(kind: MoveKind, other: string): string {
+  return kind === 'exit'
+    ? `engine.movePlayer(playerId, 'next')`
+    : `engine.movePlayerTo(playerId, '${other}')`;
+}
+
+// A room whose hook hands the player to the other one after an await or from a
+// timer, and stops of its own accord at HOP_CAP.
+function handingRoom(id: string, other: string, key: string, kind: MoveKind, how: Resumption): string {
+  const prelude = `
+    const probe = globalThis['${key}'];
+    probe.hops += 1;
+    probe.pulses.push(probe.pulseCount());
+    const hop = () => {
+      if (probe.hops >= ${HOP_CAP}) return;
+      ${moveCall(kind, other)};
+    };`;
+  const body =
+    how === 'await'
+      ? `async onEnter(playerId, engine) {${prelude}
+    await null;
+    hop();
+  },`
+      : `onEnter(playerId, engine) {${prelude}
+    setTimeout(hop, 0);
+  },`;
+  return roomSource(`id: '${id}', name: '${id}', exits: { next: '${other}', out: 'hub' },\n${body}`);
+}
+
+function stuckReportsOf(logger: RecordingLogger): LogEntry[] {
+  return logger.errors.filter((entry) => entry.message === STUCK_MESSAGE);
+}
+
+async function pulses(engine: GameEngine, count: number): Promise<void> {
+  const target = engine.getPulseCount() + count;
+  await waitUntil(() => engine.getPulseCount() >= target, `${count} more pulses`);
+}
+
+describe('a hook that is no longer on the stack is still the world', () => {
+  const LIMIT_AND_ONE = 1 + WORLD_MOVE_LIMIT;
+
+  describe.each([
+    { how: 'await' as const, kind: 'exit' as const, call: 'movePlayer' },
+    { how: 'await' as const, kind: 'room' as const, call: 'movePlayerTo' },
+    { how: 'timer' as const, kind: 'exit' as const, call: 'movePlayer' },
+    { how: 'timer' as const, kind: 'room' as const, call: 'movePlayerTo' },
+  ])('$call after $how', ({ how, kind, call }) => {
+    it('answers scheduled, leaves the player where they are, and lands the move on a later pulse', async () => {
+      const { key, probe } = installProbe();
+      const target = roomSource(`
+        id: 'trap', name: 'Trap', exits: { out: 'vault' },
+        ${how === 'await' ? 'async ' : ''}onEnter(playerId, engine) {
+          const probe = globalThis['${key}'];
+          const ask = () => {
+            const result = ${kind === 'exit' ? `engine.movePlayer(playerId, 'out')` : `engine.movePlayerTo(playerId, 'vault')`};
+            probe.statuses.push(result.status);
+            probe.rooms.push(engine.getPlayerRoomId(playerId));
+          };
+          ${how === 'await' ? 'await null; ask();' : 'setTimeout(ask, 0);'}
+        },
+      `);
+      const { engine, join } = await run(await writeWorld({ hub: HUB_PLAIN, vault: VAULT_PLAIN, trap: target }), 5);
+      probe.pulseCount = () => engine.getPulseCount();
+      const ada = await join('Ada');
+
+      expectMoved(engine.movePlayerTo(ada.id, 'trap'));
+      await waitUntil(() => probe.statuses.length > 0, `the ${call} answer`);
+
+      // Read by the hook on the line after the call: nothing can have moved
+      // the player between the two but the call itself.
+      expect(probe.statuses).toEqual(['scheduled']);
+      expect(probe.rooms).toEqual(['trap']);
+
+      await waitUntil(() => engine.getPlayerRoomId(ada.id) === 'vault', 'the scheduled move to land');
+      expect(idsIn(engine, 'trap')).toEqual([]);
+      expect(idsIn(engine, 'vault')).toEqual([ada.id]);
+    });
+
+    it('stops a chain of such moves at the limit, with one report, and a pulse between hops', async () => {
+      const { key, probe } = installProbe();
+      const rooms = {
+        hub: HUB_PLAIN,
+        ping: handingRoom('ping', 'pong', key, kind, how),
+        pong: handingRoom('pong', 'ping', key, kind, how),
+      };
+      const { engine, logger, join } = await run(await writeWorld(rooms), 3);
+      probe.pulseCount = () => engine.getPulseCount();
+      const ada = await join('Ada');
+
+      expectMoved(engine.movePlayerTo(ada.id, 'ping'));
+      await waitUntil(
+        () => stuckReportsOf(logger).length > 0 || probe.hops >= HOP_CAP,
+        'the chain to be stopped or to reach the test cap',
+      );
+      await pulses(engine, 5);
+
+      // The move the player asked for, then exactly the limit's worth.
+      expect(probe.hops).toBe(LIMIT_AND_ONE);
+      expect(stuckReportsOf(logger)).toHaveLength(1);
+      expect(stuckReportsOf(logger)[0]?.context).toMatchObject({ player: 'Ada', limit: WORLD_MOVE_LIMIT });
+      // Hops were spread over pulses rather than run on one turn of the loop.
+      expect(new Set(probe.pulses).size).toBeGreaterThan(1);
+      expect(['ping', 'pong']).toContain(engine.getPlayerRoomId(ada.id));
+    });
+  });
+});
+
+describe('who a command counts as', () => {
+  function probeCommand(key: string): string {
+    return `
+export default {
+  name: 'probe',
+  description: 'Asks to be moved and reports the answer.',
+  usage: 'probe',
+  execute(playerId, _args, engine) {
+    const probe = globalThis['${key}'];
+    probe.statuses.push(engine.movePlayerTo(playerId, 'vault').status);
+    probe.rooms.push(engine.getPlayerRoomId(playerId));
+  },
+};
+`;
+  }
+
+  // Two rooms that fire the probe's client command: from inside the hook, and
+  // from a callback the hook scheduled for after it has returned.
+  async function worldWithProbe(key: string): Promise<string> {
+    const now = roomSource(`
+      id: 'now', name: 'Now', exits: {},
+      onEnter() { globalThis['${key}'].fire(); },
+    `);
+    const later = roomSource(`
+      id: 'later', name: 'Later', exits: {},
+      onEnter() { setImmediate(() => globalThis['${key}'].fire()); },
+    `);
+    const dir = await writeWorld({ hub: HUB_PLAIN, vault: VAULT_PLAIN, now, later });
+    await writeFile(join(dir, 'commands', 'probe.ts'), probeCommand(key), 'utf8');
+    return dir;
+  }
+
+  it('answers scheduled for an in-process command sent from a callback a hook scheduled, and lands the move on a later pulse', async () => {
+    const { key, probe } = installProbe();
+    const { engine, join } = await run(await worldWithProbe(key), 5);
+    const ada = await join('Ada');
+    probe.fire = () => ada.client.send({ type: 'player:command', input: 'probe' });
+
+    expectMoved(engine.movePlayerTo(ada.id, 'later'));
+    await waitUntil(() => probe.statuses.length > 0, 'the command to run');
+
+    // That client is called from the hook's own descendants, so it is the world
+    // acting, and the hook has long returned by the time the answer is read.
+    expect(probe.statuses).toEqual(['scheduled']);
+    expect(probe.rooms).toEqual(['later']);
+
+    await waitUntil(() => engine.getPlayerRoomId(ada.id) === 'vault', 'the scheduled move to land');
+    expect(idsIn(engine, 'later')).toEqual([]);
+    expect(idsIn(engine, 'vault')).toEqual([ada.id]);
+  });
+
+  it('still defers a command dispatched synchronously from inside a running hook', async () => {
+    const { key, probe } = installProbe();
+    const { engine, join } = await run(await worldWithProbe(key), 5);
+    const ada = await join('Ada');
+    probe.fire = () => ada.client.send({ type: 'player:command', input: 'probe' });
+
+    expectMoved(engine.movePlayerTo(ada.id, 'now'));
+
+    expect(probe.statuses).toEqual(['scheduled']);
+    expect(probe.rooms).toEqual(['now']);
+    await waitUntil(() => engine.getPlayerRoomId(ada.id) === 'vault', 'the deferred move to land');
+  });
+
+  it('bounds a chain in which each hook sends a command whose async continuation moves the player', async () => {
+    const { key, probe } = installProbe();
+    const room = (id: string): string =>
+      roomSource(`
+        id: '${id}', name: '${id}', exits: {},
+        onEnter() {
+          const probe = globalThis['${key}'];
+          probe.hops += 1;
+          probe.pulses.push(probe.pulseCount());
+          if (probe.hops >= ${HOP_CAP}) return;
+          probe.fire();
+        },
+      `);
+    const asyncCommand = `
+export default {
+  name: 'hop',
+  description: 'Moves the player to the other room after an await.',
+  usage: 'hop',
+  async execute(playerId, _args, engine) {
+    const here = engine.getPlayerRoomId(playerId);
+    await null;
+    engine.movePlayerTo(playerId, here === 'ping' ? 'pong' : 'ping');
+  },
+};
+`;
+    const dir = await writeWorld({ hub: HUB_PLAIN, ping: room('ping'), pong: room('pong') });
+    await writeFile(join(dir, 'commands', 'hop.ts'), asyncCommand, 'utf8');
+    const { engine, logger, join: joinAs } = await run(dir, 3);
+    probe.pulseCount = () => engine.getPulseCount();
+    const ada = await joinAs('Ada');
+    probe.fire = () => ada.client.send({ type: 'player:command', input: 'hop' });
+
+    expectMoved(engine.movePlayerTo(ada.id, 'ping'));
+    await waitUntil(
+      () => stuckReportsOf(logger).length > 0 || probe.hops >= HOP_CAP,
+      'the chain to be stopped or to reach the test cap',
+    );
+    await pulses(engine, 5);
+
+    expect(probe.hops).toBe(1 + WORLD_MOVE_LIMIT);
+    expect(stuckReportsOf(logger)).toHaveLength(1);
+    expect(new Set(probe.pulses).size).toBeGreaterThan(1);
+  });
+});
+
+describe('a hook that resumes between two runs of the engine', () => {
+  it('carries no move into the next run, for a player who rejoined with the same id', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'mudloom-teleport-resume-'));
+    directories.push(dir);
+    const { key, probe } = installProbe();
+    const hub = roomSource(`
+      id: 'hub', name: 'Hub', start: true, exits: {},
+      async onEnter(playerId, engine) {
+        const probe = globalThis['${key}'];
+        probe.hops += 1;
+        if (probe.hops !== 1) return;
+        await probe.gate;
+        probe.statuses.push(engine.movePlayerTo(playerId, 'vault').status);
+      },
+    `);
+    const gamePath = await writeWorld({ hub, vault: VAULT_PLAIN }, join(dir, 'game'));
+    const logger = makeLogger();
+    const transport = new MemoryTransport();
+    const engine = new GameEngine({
+      name: 'Teleport Resume World',
+      gamePath,
+      logger,
+      pulseMs: 5,
+      stores: makeSqliteStores({ dbPath: join(dir, 'world.db'), logger }),
+      transports: [transport],
+    });
+    probe.pulseCount = () => engine.getPulseCount();
+    const clients: IMemoryClient[] = [];
+    stoppers.push(async () => {
+      for (const client of clients) {
+        client.close();
+      }
+      await engine.stop();
+    });
+    await engine.loadWorld();
+    await engine.start();
+
+    const first = transport.connect();
+    clients.push(first);
+    first.send({ type: 'player:join', username: 'Ada' });
+    await settle();
+    const adaId = welcomeId(first);
+    expect(probe.hops).toBe(1);
+
+    await engine.stop();
+    // The hook was parked on the gate through the stop and resumes only now,
+    // with the engine down and before the next run has started.
+    probe.release();
+    await settle();
+    // A stopped engine has nobody to move and no pulse to carry a move out, so
+    // anything but no-player would be a promise nothing can keep.
+    expect(probe.statuses).toEqual(['no-player']);
+
+    await engine.start();
+    const second = transport.connect();
+    clients.push(second);
+    second.send({ type: 'player:join', username: 'Ada' });
+    await settle();
+    expect(welcomeId(second)).toBe(adaId);
+    expect(probe.hops).toBe(2);
+
+    await pulses(engine, 5);
+
+    expect(engine.getPlayerRoomId(adaId)).toBe('hub');
+    expect(idsIn(engine, 'hub')).toEqual([adaId]);
+    expect(idsIn(engine, 'vault')).toEqual([]);
+  });
+});
+
+describe('a hook that resumes while the engine is stopping', () => {
+  it('has its move scheduled, and the next run does not carry it out', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'mudloom-teleport-stopping-'));
+    directories.push(dir);
+    const { key, probe } = installProbe();
+    const hub = roomSource(`
+      id: 'hub', name: 'Hub', start: true, exits: {},
+      async onEnter(playerId, engine) {
+        const probe = globalThis['${key}'];
+        probe.hops += 1;
+        if (probe.hops !== 1) return;
+        await probe.gate;
+        probe.statuses.push(engine.movePlayerTo(playerId, 'vault').status);
+      },
+    `);
+    const gamePath = await writeWorld({ hub, vault: VAULT_PLAIN }, join(dir, 'game'));
+    const logger = makeLogger();
+    const inner = makeSqliteStores({ dbPath: join(dir, 'world.db'), logger });
+    // The hook is released from inside the stores' close: after the queue of
+    // scheduled moves has been emptied and before the session handler is dropped.
+    const stores = {
+      ...inner,
+      close: async (): Promise<void> => {
+        probe.release();
+        await settle();
+        await inner.close();
+      },
+    };
+    const transport = new MemoryTransport();
+    const engine = new GameEngine({
+      name: 'Teleport Stopping World',
+      gamePath,
+      logger,
+      pulseMs: 5,
+      stores,
+      transports: [transport],
+    });
+    probe.pulseCount = () => engine.getPulseCount();
+    const clients: IMemoryClient[] = [];
+    stoppers.push(async () => {
+      for (const client of clients) {
+        client.close();
+      }
+      await engine.stop();
+    });
+    await engine.loadWorld();
+    await engine.start();
+
+    const first = transport.connect();
+    clients.push(first);
+    first.send({ type: 'player:join', username: 'Ada' });
+    await settle();
+    const adaId = welcomeId(first);
+
+    await engine.stop();
+    expect(probe.statuses).toEqual(['scheduled']);
+
+    await engine.start();
+    const second = transport.connect();
+    clients.push(second);
+    second.send({ type: 'player:join', username: 'Ada' });
+    await settle();
+    expect(welcomeId(second)).toBe(adaId);
+
+    await pulses(engine, 5);
+
+    expect(engine.getPlayerRoomId(adaId)).toBe('hub');
+    expect(idsIn(engine, 'hub')).toEqual([adaId]);
+    expect(idsIn(engine, 'vault')).toEqual([]);
+  });
+});
+
+interface WireClient {
+  // Every line of output the server has sent, in order.
+  readonly lines: string[];
+  say(input: string): void;
+  close(): void;
+}
+
+// The two real wires, each opened on port 0 and driven the way its own suite
+// drives it. onLine is called for every output line as it arrives.
+interface Wire {
+  readonly name: string;
+  // Lines of filler the hook writes after its signal, to keep a write started
+  // inside the hook draining.
+  readonly filler: number;
+  makeTransport(): ITransport & { getPort(): number | undefined };
+  connect(port: number, username: string, onLine: (line: string) => void): Promise<WireClient>;
+}
+
+const SOCKETIO_WIRE: Wire = {
+  name: 'SocketIOTransport',
+  filler: 0,
+  makeTransport: () => new SocketIOTransport({ port: 0 }),
+  connect: (port, username, onLine) =>
+    new Promise((resolve, reject) => {
+      const socket = ioClient(`http://localhost:${port}`, { reconnection: false, transports: ['websocket'] });
+      const lines: string[] = [];
+      socket.on('game:output', (data: GameOutput) => {
+        lines.push(data.content);
+        onLine(data.content);
+      });
+      socket.once('connect', () => {
+        socket.emit('player:join', { username, protocol: PROTOCOL_VERSION });
+        resolve({
+          lines,
+          say: (input) => {
+            socket.emit('player:command', { input });
+          },
+          close: () => {
+            socket.close();
+          },
+        });
+      });
+      socket.once('connect_error', (error: Error) => reject(error));
+    }),
+};
+
+const TELNET_WIRE: Wire = {
+  name: 'TelnetTransport',
+  filler: 400,
+  makeTransport: () => new TelnetTransport({ port: 0 }),
+  connect: (port, username, onLine) =>
+    new Promise((resolve, reject) => {
+      const socket = createConnection({ port, host: '127.0.0.1' });
+      const lines: string[] = [];
+      let pending = '';
+      socket.on('data', (chunk: Buffer) => {
+        pending += chunk.toString('utf8');
+        let newline = pending.indexOf('\n');
+        while (newline !== -1) {
+          const raw = pending.slice(0, newline);
+          pending = pending.slice(newline + 1);
+          const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw;
+          lines.push(line);
+          onLine(line);
+          newline = pending.indexOf('\n');
+        }
+      });
+      socket.once('error', reject);
+      socket.once('connect', () => {
+        socket.write(`${username}\n`);
+        resolve({
+          lines,
+          say: (input) => {
+            socket.write(`${input}\n`);
+          },
+          close: () => {
+            socket.end();
+          },
+        });
+      });
+    }),
+};
+
+describe.each([SOCKETIO_WIRE, TELNET_WIRE])('a command arriving over $name', (wire) => {
+  it('is the player acting even when it answers output a hook sent, so it moves at once', async () => {
+    const filler = 'x'.repeat(1024);
+    const later = roomSource(`
+      id: 'later', name: 'Later', exits: {},
+      onEnter(playerId, engine) {
+        engine.sendTo(playerId, { type: 'system', content: 'go' });
+        for (let i = 0; i < ${wire.filler}; i += 1) {
+          engine.sendTo(playerId, { type: 'system', content: 'filler:${filler}' });
+        }
+      },
+    `);
+    const probeCmd = `
+export default {
+  name: 'probe',
+  description: 'Asks to be moved and reports the answer.',
+  usage: 'probe',
+  execute(playerId, _args, engine) {
+    const status = engine.movePlayerTo(playerId, 'vault').status;
+    engine.sendTo(playerId, { type: 'system', content: 'status:' + status + ':at:' + engine.getPlayerRoomId(playerId) });
+  },
+};
+`;
+    const dir = await writeWorld({ hub: HUB_PLAIN, vault: VAULT_PLAIN, later });
+    await writeFile(join(dir, 'commands', 'probe.ts'), probeCmd, 'utf8');
+
+    const logger = makeLogger();
+    const transport = wire.makeTransport();
+    const engine = new GameEngine({
+      name: 'Teleport Wire World',
+      gamePath: dir,
+      logger,
+      pulseMs: 5,
+      stores: makeSqliteStores({ dbPath: ':memory:', logger }),
+      transports: [transport],
+    });
+    let client: WireClient | undefined;
+    stoppers.push(async () => {
+      client?.close();
+      await engine.stop();
+    });
+    await engine.loadWorld();
+    await engine.start();
+    const port = transport.getPort();
+    if (port === undefined) {
+      throw new Error(`${wire.name} has no bound port.`);
+    }
+
+    let armed = false;
+    const connected = await wire.connect(port, 'Ada', (line) => {
+      if (armed && line === 'go') {
+        armed = false;
+        connected.say('probe');
+      }
+    });
+    client = connected;
+    await waitUntil(() => (engine.getRoom('hub')?.players.length ?? 0) === 1, 'the player to join');
+    const adaId = idsIn(engine, 'hub')[0];
+    if (adaId === undefined) {
+      throw new Error('Expected a player in the hub.');
+    }
+
+    armed = true;
+    expectMoved(engine.movePlayerTo(adaId, 'later'));
+    await waitUntil(() => connected.lines.some((line) => line.startsWith('status:')), 'the command answer');
+
+    expect(connected.lines.filter((line) => line.startsWith('status:'))).toEqual(['status:moved:at:vault']);
+    expect(engine.getPlayerRoomId(adaId)).toBe('vault');
     expect(logger.errors).toEqual([]);
   });
 });

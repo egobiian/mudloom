@@ -750,6 +750,10 @@ export class GameEngine implements IEngineAPI {
     this.world.clearCharacterRuntimeState();
     this.world.restoreCharacterPlacement();
 
+    // An async hook from the last run can resume after stop() emptied this
+    // queue, and its move must not be carried out on a player of this run.
+    this.scheduledMoves.length = 0;
+
     // Started on the same synchronous stretch as the flag above and cleared by
     // the same stop(), which is the whole of why there can never be two. The
     // only way past the throw at the top of this method is with that flag
@@ -1084,7 +1088,11 @@ export class GameEngine implements IEngineAPI {
     // inside the one that is still returning. The creator never picks between
     // the two, because there is nothing to pick: it is the same call, and
     // where it was made from is the answer.
-    if (isHookRunning()) {
+    //
+    // Only while started: on a stopped engine nothing will ever drain the queue,
+    // so `scheduled` would promise a move that cannot happen, and the call falls
+    // through to the no-player answer.
+    if (isHookRunning() && this.connections !== undefined) {
       this.scheduledMoves.push({ kind: 'exit', playerId, direction, options });
       // The status and nothing else, because nothing has happened yet. A room
       // here would have to be the one they are standing in, which is precisely
@@ -1092,7 +1100,7 @@ export class GameEngine implements IEngineAPI {
       return { status: 'scheduled' };
     }
 
-    // Nothing was running, so this is the player moving themselves, and that
+    // Running and not deferred: the player moving themselves, and that
     // is the one thing that clears the count the drain keeps against them. A
     // move and not any command at all: the count bounds how far the world may
     // carry somebody from where they chose to be, and only a step they chose
@@ -1182,12 +1190,12 @@ export class GameEngine implements IEngineAPI {
   // and the reset are decided here, and the move itself is performTeleport's, so
   // the drain can carry one out without being read as the player acting.
   movePlayerTo(playerId: string, roomId: string, options?: MoveOptions): TeleportResult {
-    if (isHookRunning()) {
+    if (isHookRunning() && this.connections !== undefined) {
       this.scheduledMoves.push({ kind: 'room', playerId, roomId, options });
       return { status: 'scheduled' };
     }
 
-    // No hook is on the stack, so this is the player's own action, and it clears
+    // Running and not deferred, so this is the player's own action, and it clears
     // the count on the call for the reason movePlayer gives: what matters is
     // where the call came from, not whether it went anywhere.
     const player = this.connections?.getPlayer(playerId);
@@ -1545,8 +1553,8 @@ export class GameEngine implements IEngineAPI {
   // second call to nest inside. A move is mid-flight while a hook runs — the
   // player belongs to one room and is on their way to another — whereas an
   // interaction moves nobody and edits no list, so one asked for from inside a
-  // hook settles before it returns, and the hook depth runHook keeps is a
-  // count precisely so a nested hook is ordinary rather than a case.
+  // hook settles before it returns, and the scope runHook opens restores the
+  // outer one when it returns, so a nested hook is ordinary rather than a case.
   interactWith(playerId: string, target: string): InteractResult {
     // The guard performMove opens with, and the same answer for the same two
     // cases: a player whose session ended between typing a name and this
