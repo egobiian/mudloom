@@ -228,10 +228,30 @@ export class ConnectionHandler {
           // death must not be closed again: whatever carried it may be carrying
           // another session by now.
           const seated = this.sessionBehind(connection);
-          if (seated === undefined) {
-            connection.close();
-          } else {
-            this.endSession(seated);
+          try {
+            if (seated === undefined) {
+              connection.close();
+            } else {
+              this.endSession(seated);
+            }
+          } catch (closeError) {
+            // Contained because this runs inside a promise's .catch, where a
+            // throw is an unhandled rejection that ends the process for everyone.
+            //
+            // A connection whose close threw cannot be relied on to report
+            // disconnected(), so a session still seated is ended here, or it
+            // would hold its name forever. The identity check is for a transport
+            // that reported the death and then threw: that session is already
+            // gone and must not be torn down twice. finishHeld because it is the
+            // contained route into finishSession; clearing a hold that does not
+            // exist costs nothing.
+            this.logger.error('A connection could not be closed after a failed join', {
+              connection: connection.id,
+              error: messageOf(closeError),
+            });
+            if (seated !== undefined && this.byPlayerId.get(seated.id) === seated) {
+              this.finishHeld(seated.id);
+            }
           }
         });
         return;

@@ -870,6 +870,9 @@ describe('expiry order', () => {
 interface FakeConnection extends IPlayerConnection {
   closes: number;
   mute: boolean;
+  // What close() does: the contract's one report, or that report followed by a
+  // throw, or a throw with no report at all.
+  closeMode: 'normal' | 'throw' | 'report-then-throw';
   readonly sent: ServerMessage[];
 }
 
@@ -901,6 +904,7 @@ class ThrowingTransport implements ITransport {
       id,
       closes: 0,
       mute: false,
+      closeMode: 'normal',
       sent,
       send(message) {
         if (!connection.mute) {
@@ -913,7 +917,13 @@ class ThrowingTransport implements ITransport {
           return;
         }
         connection.closes += 1;
+        if (connection.closeMode === 'throw') {
+          throw new Error('close failed on purpose');
+        }
         host.disconnected(connection);
+        if (connection.closeMode === 'report-then-throw') {
+          throw new Error('close failed on purpose');
+        }
       },
     };
     return connection;
@@ -930,3 +940,166 @@ function rejectionOf2(connection: FakeConnection): string | undefined {
     ? rejected.data.reason
     : undefined;
 }
+
+describe('a join that fails on a connection that cannot be closed', () => {
+  const WORLD_WITH_BOTH_HOOKS = `
+export default {
+  onPlayerJoin(playerId, engine) {
+    const name = engine.getPlayer(playerId)?.username ?? 'unknown';
+    engine.broadcastToRoom('hub', { type: 'system', content: 'joined-hook:' + name });
+  },
+  onPlayerLeave(playerId, engine) {
+    const name = engine.getPlayer(playerId)?.username ?? 'unknown';
+    engine.broadcastToRoom('hub', { type: 'system', content: 'world-left:' + name });
+  },
+};
+`;
+
+  interface LoggedError {
+    readonly message: string;
+  }
+
+  async function boot(failFindFor?: string): Promise<{
+    engine: GameEngine;
+    transport: ThrowingTransport;
+    errors: LoggedError[];
+  }> {
+    const dir = await makeWorldDir();
+    await writeFile(joinPath(dir, 'world.ts'), WORLD_WITH_BOTH_HOOKS, 'utf8');
+    const errors: LoggedError[] = [];
+    const logger: ILogger = {
+      debug: () => {},
+      info: () => {},
+      warn: () => {},
+      error: (message) => {
+        errors.push({ message });
+      },
+    };
+    const inner = makeSqliteStores({ dbPath: ':memory:', logger });
+    const players: IPlayerStore = {
+      listAll: () => inner.players.listAll(),
+      findByUsername: (username) =>
+        username === failFindFor
+          ? Promise.reject(new Error('the store failed on purpose'))
+          : inner.players.findByUsername(username),
+      create: (player) => inner.players.create(player),
+      setRoom: (playerId, roomId) => inner.players.setRoom(playerId, roomId),
+      touch: (playerId) => inner.players.touch(playerId),
+      listValues: () => inner.players.listValues(),
+      setValue: (playerId, key, value) => inner.players.setValue(playerId, key, value),
+    };
+    const transport = new ThrowingTransport();
+    const engine = new GameEngine({
+      name: 'Session Grace Test World',
+      gamePath: dir,
+      logger,
+      stores: { players, items: inner.items, open: () => inner.open(), close: () => inner.close() },
+      transports: [transport],
+      pulseMs: PULSE_MS,
+      reconnectGracePulses: LONG_GRACE,
+    });
+    stoppers.push(() => engine.stop());
+    await engine.loadWorld();
+    await engine.start();
+    return { engine, transport, errors };
+  }
+
+  // A connection that can be read from: it records what it is sent.
+  function listener(transport: ThrowingTransport, name: string): FakeConnection {
+    const connection = transport.connect();
+    connection.mute = true;
+    transport.deliver(connection, { type: 'player:join', username: name });
+    return connection;
+  }
+
+  function lines(connection: FakeConnection): string[] {
+    return connection.sent.flatMap((message) =>
+      message.type === 'game:output' ? [message.data.content] : [],
+    );
+  }
+
+  // Runs the act with a listener armed, then waits long enough for a rejection
+  // nothing caught to have surfaced.
+  async function unhandledDuring(act: () => Promise<void>): Promise<unknown> {
+    let unhandled: unknown;
+    const onUnhandledRejection = (reason: unknown): void => {
+      unhandled = reason;
+    };
+    process.once('unhandledRejection', onUnhandledRejection);
+    try {
+      await act();
+      await settle();
+      await settle();
+    } finally {
+      process.off('unhandledRejection', onUnhandledRejection);
+    }
+    return unhandled;
+  }
+
+  it('contains and logs the close that throws when the store failed the join, and still serves others', async () => {
+    const { engine, transport, errors } = await boot('Bad');
+    const bad = transport.connect();
+    bad.closeMode = 'throw';
+
+    const unhandled = await unhandledDuring(async () => {
+      transport.deliver(bad, { type: 'player:join', username: 'Bad' });
+      await waitFor('the close to be attempted', () => bad.closes > 0);
+    });
+
+    expect(unhandled).toBeUndefined();
+    expect(errors.filter((entry) => entry.message === 'Join failed')).toHaveLength(1);
+    expect(errors).toHaveLength(2);
+    expect(engine.getPlayers()).toEqual([]);
+
+    const other = listener(transport, 'Cleo');
+    await settle();
+    expect(other.sent.some((message) => message.type === 'game:welcome')).toBe(true);
+    expect(isOnline(engine, 'Cleo')).toBe(true);
+  });
+
+  it('tears a seated session down directly when its welcome and its close both throw', async () => {
+    const { engine, transport, errors } = await boot();
+    const observer = listener(transport, 'Bea');
+    await settle();
+    const broken = transport.connect();
+    broken.closeMode = 'throw';
+
+    const unhandled = await unhandledDuring(async () => {
+      transport.deliver(broken, { type: 'player:join', username: 'Ada' });
+      await waitFor('the close to be attempted', () => broken.closes > 0);
+    });
+
+    expect(unhandled).toBeUndefined();
+    expect(errors.some((entry) => entry.message === 'Join failed')).toBe(true);
+    expect(engine.getPlayers().map((player) => player.username)).toEqual(['Bea']);
+    expect(engine.getRoom('hub')?.players.map((player) => player.username)).toEqual(['Bea']);
+
+    // The welcome failed before the join hook, so the leave hook has nothing to
+    // answer for.
+    expect(lines(observer)).not.toContain('joined-hook:Ada');
+    expect(lines(observer)).not.toContain('world-left:Ada');
+
+    const second = listener(transport, 'Ada');
+    await settle();
+    expect(rejectionOf2(second)).toBeUndefined();
+    expect(second.sent.some((message) => message.type === 'game:welcome')).toBe(true);
+  });
+
+  it('tears down exactly once when the connection reports its death and then throws from close', async () => {
+    const { engine, transport } = await boot();
+    const observer = listener(transport, 'Bea');
+    await settle();
+    const broken = transport.connect();
+    broken.closeMode = 'report-then-throw';
+
+    const unhandled = await unhandledDuring(async () => {
+      transport.deliver(broken, { type: 'player:join', username: 'Ada' });
+      await waitFor('the close to be attempted', () => broken.closes > 0);
+    });
+
+    expect(unhandled).toBeUndefined();
+    expect(lines(observer).filter((line) => line === 'left:Ada')).toHaveLength(1);
+    expect(engine.getPlayers().map((player) => player.username)).toEqual(['Bea']);
+    expect(engine.getRoom('hub')?.players.map((player) => player.username)).toEqual(['Bea']);
+  });
+});
