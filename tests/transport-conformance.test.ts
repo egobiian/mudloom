@@ -1,5 +1,11 @@
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createConnection } from 'node:net';
 import type { Socket as NetSocket } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { setImmediate, setTimeout } from 'node:timers';
+
+import { afterEach, describe, expect, it } from 'vitest';
 
 import type {
   ChatMessage,
@@ -13,11 +19,18 @@ import { PROTOCOL_VERSION } from '@mudloom/shared';
 import { io as ioClient } from 'socket.io-client';
 import type { Socket } from 'socket.io-client';
 
+import { GameEngine } from '../packages/server/src/engine/GameEngine.ts';
+import type { ILogger } from '../packages/server/src/logging/logger.ts';
 // Not exported from @mudloom/server's public entry point on purpose, the same
 // reasoning every other suite in this repository gives for its own imports:
 // straight from source by relative .ts path, so this file never depends on
 // packages/server having been built.
-import type { ClientMessage } from '../packages/server/src/net/transport.ts';
+import type {
+  ClientMessage,
+  IPlayerConnection,
+  ITransportHost,
+} from '../packages/server/src/net/transport.ts';
+import { makeSqliteStores } from '../storage/src/index.ts';
 // The three implementations under test, each imported by its real .ts
 // extension for the same reason as every relative import above: this file
 // runs as authored, and tests/tsconfig.json allows the extension.
@@ -237,3 +250,307 @@ const telnetConfig: TransportContractConfig<TelnetTransport> = {
 runTransportContractSuite(memoryConfig);
 runTransportContractSuite(socketioConfig);
 runTransportContractSuite(telnetConfig);
+
+// ── SocketIOTransport: a client that leaves its namespace ────
+
+// The official client closes the wire when its last namespace leaves, so it
+// cannot produce this case. A raw WebSocket speaking engine.io and socket.io
+// by hand can: `41` leaves the namespace and the wire stays open.
+
+const silentLogger: ILogger = {
+  debug: () => {},
+  info: () => {},
+  warn: () => {},
+  error: () => {},
+};
+
+// Polls a condition on short real turns and gives up after a generous bound,
+// so a failure reads as a named timeout rather than a hung suite. Nothing
+// here waits on a guessed duration: the bound is only ever reached on failure.
+async function until(condition: () => boolean, label: string): Promise<void> {
+  const start = Date.now();
+  while (!condition()) {
+    if (Date.now() - start > 5000) {
+      throw new Error(`Timed out waiting for: ${label}`);
+    }
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 2);
+    });
+  }
+}
+
+// Enough macrotasks for anything already written to a loopback wire to have
+// been delivered, without waiting on a duration.
+async function drainWire(): Promise<void> {
+  for (let turn = 0; turn < 25; turn += 1) {
+    await new Promise<void>((resolve) => {
+      setImmediate(resolve);
+    });
+  }
+}
+
+class RawSocketIOWire {
+  readonly frames: string[] = [];
+  readonly ws: WebSocket;
+
+  constructor(port: number) {
+    this.ws = new WebSocket(`ws://localhost:${port}/socket.io/?EIO=4&transport=websocket`);
+    this.ws.addEventListener('message', (event) => {
+      const text = String(event.data);
+      if (text === '2') {
+        this.ws.send('3');
+        return;
+      }
+      this.frames.push(text);
+    });
+  }
+
+  async open(): Promise<void> {
+    await until(() => this.frames.some((frame) => frame.startsWith('0')), 'engine.io open');
+  }
+
+  async enterNamespace(): Promise<void> {
+    const before = this.frames.filter((frame) => frame.startsWith('40')).length;
+    this.ws.send('40');
+    await until(
+      () => this.frames.filter((frame) => frame.startsWith('40')).length > before,
+      'namespace connect',
+    );
+  }
+
+  leaveNamespace(): void {
+    this.ws.send('41');
+  }
+
+  join(username: string): void {
+    this.ws.send(`42${JSON.stringify(['player:join', { username, protocol: PROTOCOL_VERSION }])}`);
+  }
+
+  isOpen(): boolean {
+    return this.ws.readyState === WebSocket.OPEN;
+  }
+
+  framesContaining(text: string): string[] {
+    return this.frames.filter((frame) => frame.includes(text));
+  }
+
+  close(): void {
+    this.ws.close();
+  }
+}
+
+interface StubHost extends ITransportHost {
+  readonly connections: IPlayerConnection[];
+  readonly joined: string[];
+  readonly disconnectedConnections: IPlayerConnection[];
+}
+
+function makeStubHost(): StubHost {
+  const connections: IPlayerConnection[] = [];
+  const joined: string[] = [];
+  const disconnectedConnections: IPlayerConnection[] = [];
+  return {
+    connections,
+    joined,
+    disconnectedConnections,
+    received(connection, message) {
+      if (message.type === 'player:join') {
+        connections.push(connection);
+        joined.push(message.username);
+      }
+    },
+    disconnected(connection) {
+      disconnectedConnections.push(connection);
+    },
+    logger: silentLogger,
+    health: () => ({ ready: true, players: 0, rooms: 0 }),
+  };
+}
+
+function output(content: string): { type: 'game:output'; data: { type: 'narrative'; content: string } } {
+  return { type: 'game:output', data: { type: 'narrative', content } };
+}
+
+describe('SocketIOTransport: a client that leaves its namespace and keeps the wire open', () => {
+  const wires: RawSocketIOWire[] = [];
+  const cleanups: Array<() => Promise<void>> = [];
+
+  afterEach(async () => {
+    for (const wire of wires.splice(0)) {
+      wire.close();
+    }
+    for (const cleanup of cleanups.splice(0).reverse()) {
+      await cleanup();
+    }
+  });
+
+  async function startTransport(): Promise<{ transport: SocketIOTransport; host: StubHost; port: number }> {
+    const transport = new SocketIOTransport({ port: 0 });
+    const host = makeStubHost();
+    await transport.start(host);
+    cleanups.push(() => transport.stop());
+    return { transport, host, port: requireBoundPort(transport) };
+  }
+
+  async function openWire(port: number): Promise<RawSocketIOWire> {
+    const wire = new RawSocketIOWire(port);
+    wires.push(wire);
+    await wire.open();
+    await wire.enterNamespace();
+    return wire;
+  }
+
+  it('writes none of a teardown\'s private output to a socket that already left', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'mudloom-leave-'));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const game = join(dir, 'game');
+    await mkdir(join(game, 'rooms'), { recursive: true });
+    await mkdir(join(game, 'commands'), { recursive: true });
+    await writeFile(
+      join(game, 'commands', 'ping.ts'),
+      `export default { name: 'ping', description: 'Answers.', usage: 'ping',
+        execute(playerId, _args, engine) { engine.sendTo(playerId, { type: 'system', content: 'pong' }); },
+      };\n`,
+    );
+    await writeFile(
+      join(game, 'rooms', 'hub.ts'),
+      `export default { id: 'hub', name: 'Hub', start: true, exits: {},
+        onLeave(playerId, engine) { engine.sendTo(playerId, { type: 'narrative', content: 'PRIVATE-FROM-ONLEAVE' }); },
+      };\n`,
+    );
+    await writeFile(
+      join(game, 'world.ts'),
+      `export default {
+        onPlayerLeave(playerId, engine) { engine.sendTo(playerId, { type: 'narrative', content: 'PRIVATE-FROM-PLAYERLEAVE' }); },
+      };\n`,
+    );
+
+    const transport = new SocketIOTransport({ port: 0 });
+    const engine = new GameEngine({
+      name: 'Leave Test World',
+      gamePath: game,
+      logger: silentLogger,
+      stores: makeSqliteStores({ dbPath: ':memory:', logger: silentLogger }),
+      transports: [transport],
+    });
+    await engine.loadWorld();
+    await engine.start();
+    cleanups.push(() => engine.stop());
+
+    const wire = await openWire(requireBoundPort(transport));
+    wire.join('Wire');
+    await until(() => wire.framesContaining('game:welcome').length > 0, 'welcome');
+    await drainWire();
+
+    wire.leaveNamespace();
+    await until(() => engine.getPlayers().length === 0, 'session torn down');
+    await drainWire();
+
+    expect(wire.isOpen()).toBe(true);
+    expect(wire.framesContaining('PRIVATE-FROM-ONLEAVE')).toEqual([]);
+    expect(wire.framesContaining('PRIVATE-FROM-PLAYERLEAVE')).toEqual([]);
+  });
+
+  it('neither throws nor writes when send() is called after the host heard of the disconnect', async () => {
+    const { host, port } = await startTransport();
+    const wire = await openWire(port);
+
+    wire.join('Leaver');
+    await until(() => host.connections.length === 1, 'join delivered');
+    const connection = host.connections[0];
+    if (connection === undefined) {
+      throw new Error('The host never received the join.');
+    }
+
+    wire.leaveNamespace();
+    await until(() => host.disconnectedConnections.length === 1, 'disconnect delivered');
+
+    expect(() => connection.send(output('TO-A-SOCKET-THAT-LEFT'))).not.toThrow();
+    await drainWire();
+
+    expect(wire.isOpen()).toBe(true);
+    expect(wire.framesContaining('TO-A-SOCKET-THAT-LEFT')).toEqual([]);
+  });
+
+  it('serves a new session on the same wire without anything addressed to the earlier one', async () => {
+    const { host, port } = await startTransport();
+    const wire = await openWire(port);
+
+    wire.join('First');
+    await until(() => host.connections.length === 1, 'first join delivered');
+    const first = host.connections[0];
+    if (first === undefined) {
+      throw new Error('The host never received the first join.');
+    }
+
+    wire.leaveNamespace();
+    await until(() => host.disconnectedConnections.length === 1, 'first disconnect delivered');
+
+    await wire.enterNamespace();
+    wire.join('Second');
+    await until(() => host.connections.length === 2, 'second join delivered');
+    const second = host.connections[1];
+    if (second === undefined) {
+      throw new Error('The host never received the second join.');
+    }
+
+    first.send(output('FOR-THE-EARLIER-SESSION'));
+    second.send(output('FOR-THE-NEW-SESSION'));
+    await until(() => wire.framesContaining('FOR-THE-NEW-SESSION').length === 1, 'new session output');
+    await drainWire();
+
+    expect(second.id).not.toBe(first.id);
+    expect(host.joined).toEqual(['First', 'Second']);
+    expect(wire.framesContaining('FOR-THE-EARLIER-SESSION')).toEqual([]);
+  });
+
+  it('delivers what send() wrote before an immediate close() on a live connection', async () => {
+    const { host, port } = await startTransport();
+    const wire = await openWire(port);
+
+    wire.join('Parting');
+    await until(() => host.connections.length === 1, 'join delivered');
+    const connection = host.connections[0];
+    if (connection === undefined) {
+      throw new Error('The host never received the join.');
+    }
+
+    connection.send(output('GOODBYE-BEFORE-CLOSE'));
+    connection.close();
+    await until(() => wire.framesContaining('GOODBYE-BEFORE-CLOSE').length === 1, 'goodbye delivered');
+
+    expect(host.disconnectedConnections).toEqual([connection]);
+  });
+
+  it('does not cut the wire now carrying a new session when close() reaches a connection that already left', async () => {
+    const { host, port } = await startTransport();
+    const wire = await openWire(port);
+
+    wire.join('First');
+    await until(() => host.connections.length === 1, 'first join delivered');
+    const first = host.connections[0];
+    if (first === undefined) {
+      throw new Error('The host never received the first join.');
+    }
+
+    wire.leaveNamespace();
+    await until(() => host.disconnectedConnections.length === 1, 'first disconnect delivered');
+
+    await wire.enterNamespace();
+    wire.join('Second');
+    await until(() => host.connections.length === 2, 'second join delivered');
+    const second = host.connections[1];
+    if (second === undefined) {
+      throw new Error('The host never received the second join.');
+    }
+
+    first.close();
+    await drainWire();
+
+    expect(wire.isOpen()).toBe(true);
+    expect(host.disconnectedConnections).toEqual([first]);
+
+    second.send(output('STILL-ALIVE'));
+    await until(() => wire.framesContaining('STILL-ALIVE').length === 1, 'new session output');
+  });
+});
