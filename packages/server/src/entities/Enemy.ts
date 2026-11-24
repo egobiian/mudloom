@@ -34,8 +34,8 @@ export class Enemy extends NPC {
   readonly health?: number;
   readonly damage?: number;
 
-  constructor(def: IEnemyDef) {
-    super(def);
+  constructor(def: IEnemyDef, id: string = def.id) {
+    super(def, id);
     // exactOptionalPropertyTypes, as in every constructor here: an optional
     // property does not accept an undefined, so each is assigned only when the
     // definition carried a value.
@@ -61,15 +61,17 @@ export class Enemy extends NPC {
   // returning the parent's projection would file an enemy under the wrong
   // category with the compiler agreeing.
   //
-  // `kind` is the one claim the engine itself makes about an enemy — enough for
-  // a client to draw a threat differently from a shopkeeper. Anything more on
-  // the wire is what the world put in stats. The authored health and damage
-  // stay behind, as dialogue and the hook do.
+  // Past which character this is and which definition made it, `kind` is the
+  // one claim the engine itself makes about an enemy — enough for a client to
+  // draw a threat differently from a shopkeeper. Anything more on the wire is
+  // what the world put in stats. The authored health and damage stay behind, as
+  // dialogue and the hook do.
   override toPublic(): IEnemyPublic {
     const enemy: IEnemyPublic = {
       id: this.id,
       name: this.name,
       kind: 'enemy',
+      protoId: this.protoId,
     };
 
     // Absence decided here for the last time, as in NPC.toPublic(): a key set

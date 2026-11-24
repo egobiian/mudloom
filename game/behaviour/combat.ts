@@ -9,6 +9,7 @@ import type {
   TeleportResult,
 } from '@mudloom/shared';
 
+import caveRat from '../enemies/cave-rat.ts';
 import goblin from '../enemies/goblin.ts';
 import { queueReturn, takeDueReturns } from './respawn.ts';
 import { publishVitals, readVitals, writeVitals } from './vitals.ts';
@@ -36,9 +37,11 @@ const HEALTH_KEY = 'health';
 
 // The world's enemies by name, as provoke.ts lists them and for its reason: a
 // second walk of game/enemies/ would be a loader to keep in step with the first.
-const enemies: readonly IEnemyDef[] = [goblin];
+const enemies: readonly IEnemyDef[] = [caveRat, goblin];
 
+// What every creature made from one definition has in common.
 interface IFoe {
+  // The definition's id, never one creature's.
   readonly id: string;
   readonly name: string;
   // Where its definition puts it, which is where it returns to.
@@ -65,10 +68,20 @@ const foes = new Map<string, IFoe>(
   }),
 );
 
+// One creature: its own id, under which its health, stats and placement are
+// kept, beside the foe it was made from. Carried whole because a creature out of
+// the world is in no room's list, which is the only place its protoId is read.
+interface ICreature {
+  readonly id: string;
+  readonly foe: IFoe;
+}
+
+// Player id to the creature they are fighting. A Map because its insertion order
+// is the order fights began, which is the order players strike in.
+type Fights = Map<string, ICreature>;
+
 interface ICombatState {
-  // Player id to target id. A Map because its insertion order is the order
-  // fights began, which is the order players strike in.
-  readonly fights: Map<string, string>;
+  readonly fights: Fights;
 }
 
 // Per engine, because one process can run several and a fight in one is no fact
@@ -168,7 +181,7 @@ function stepAfterRemoval(subject: string, result: RemoveCharacterResult): Step 
   }
 }
 
-function stepAfterPlacing(foe: IFoe, result: PlaceCharacterResult): Step {
+function stepAfterPlacing(creature: ICreature, result: PlaceCharacterResult): Step {
   switch (result.status) {
     case 'placed':
       return { status: 'settled' };
@@ -177,7 +190,7 @@ function stepAfterPlacing(foe: IFoe, result: PlaceCharacterResult): Step {
     case 'no-room':
       return {
         status: 'faulty',
-        message: `Could not return ${foe.id} to ${foe.home}: ${result.status}`,
+        message: `Could not return ${creature.id} to ${creature.foe.home}: ${result.status}`,
       };
 
     default: {
@@ -223,8 +236,8 @@ function rollBetween(low: number, high: number): number {
 
 // Checked rather than believed, as a player's vitals are. Anything unusable reads
 // as untouched, which is also what the empty value of a new run means.
-function readHealth(foe: IFoe, engine: IEngineAPI): number {
-  const stored = engine.getCharacterValue(foe.id, HEALTH_KEY);
+function readHealth({ id, foe }: ICreature, engine: IEngineAPI): number {
+  const stored = engine.getCharacterValue(id, HEALTH_KEY);
 
   return typeof stored === 'number' &&
     Number.isFinite(stored) &&
@@ -234,16 +247,16 @@ function readHealth(foe: IFoe, engine: IEngineAPI): number {
     : foe.maxHealth;
 }
 
-function recordHealth(foe: IFoe, health: number, engine: IEngineAPI): Step {
-  const written = stepAfterWrite(foe.id, engine.setCharacterValue(foe.id, HEALTH_KEY, health));
+function recordHealth({ id, foe }: ICreature, health: number, engine: IEngineAPI): Step {
+  const written = stepAfterWrite(id, engine.setCharacterValue(id, HEALTH_KEY, health));
 
   if (written.status !== 'settled') {
     return written;
   }
 
   return stepAfterPublish(
-    foe.id,
-    engine.setCharacterStats(foe.id, [
+    id,
+    engine.setCharacterStats(id, [
       { id: 'health', label: 'Health', value: health, max: foe.maxHealth },
     ]),
   );
@@ -260,25 +273,25 @@ function sharesRoom(playerId: string, targetId: string, engine: IEngineAPI): boo
 // Who this player is really fighting. A teleport or a hook can move them between
 // rounds without anyone telling this file, so a stale entry is dropped on being
 // read and a command never answers from it.
-function currentTarget(playerId: string, engine: IEngineAPI): string | undefined {
+function currentTarget(playerId: string, engine: IEngineAPI): ICreature | undefined {
   const fights = states.get(engine)?.fights;
-  const targetId = fights?.get(playerId);
+  const target = fights?.get(playerId);
 
-  if (fights === undefined || targetId === undefined) {
+  if (fights === undefined || target === undefined) {
     return undefined;
   }
 
-  if (!sharesRoom(playerId, targetId, engine)) {
+  if (!sharesRoom(playerId, target.id, engine)) {
     fights.delete(playerId);
     return undefined;
   }
 
-  return targetId;
+  return target;
 }
 
-function endFightsAgainst(targetId: string, fights: Map<string, string>): void {
+function endFightsAgainst(targetId: string, fights: Fights): void {
   for (const [playerId, fought] of fights) {
-    if (fought === targetId) {
+    if (fought.id === targetId) {
       fights.delete(playerId);
     }
   }
@@ -334,7 +347,7 @@ export function startFight(
 
   const current = currentTarget(playerId, engine);
 
-  if (current === targetId) {
+  if (current?.id === targetId) {
     return { status: 'already-fighting' };
   }
 
@@ -342,13 +355,17 @@ export function startFight(
     return { status: 'not-here' };
   }
 
-  const foe = foes.get(targetId);
+  // Read from the room, so the definition is the one this creature really came
+  // from. An NPC standing here is in no enemy list and is refused below.
+  const present = engine.getRoom(roomId)?.enemies.find((enemy) => enemy.id === targetId);
+  const foe = present === undefined ? undefined : foes.get(present.protoId);
 
   if (foe === undefined) {
     return { status: 'not-fightable' };
   }
 
-  const health = readHealth(foe, engine);
+  const target: ICreature = { id: targetId, foe };
+  const health = readHealth(target, engine);
 
   // A creature felled in a fight has left the room, so this is a value a world
   // set by hand.
@@ -368,7 +385,7 @@ export function startFight(
     return { status: 'player-down' };
   }
 
-  const recorded = recordHealth(foe, health, engine);
+  const recorded = recordHealth(target, health, engine);
 
   if (recorded.status === 'faulty') {
     return recorded;
@@ -382,7 +399,7 @@ export function startFight(
   // and Map.set on an existing key would keep the old one's place.
   const { fights } = stateOf(engine);
   fights.delete(playerId);
-  fights.set(playerId, targetId);
+  fights.set(playerId, target);
 
   return { status: current === undefined ? 'started' : 'switched' };
 }
@@ -398,17 +415,17 @@ export function isFighting(playerId: string, engine: IEngineAPI): boolean {
 // All in one step, so no later blow this round can find the creature half gone.
 // Queued only once it is really out, since a return is what follows a removal.
 function defeatFoe(
-  foe: IFoe,
+  creature: ICreature,
   pulse: number,
-  fights: Map<string, string>,
+  fights: Fights,
   engine: IEngineAPI,
 ): Step {
-  endFightsAgainst(foe.id, fights);
+  endFightsAgainst(creature.id, fights);
 
-  const removed = stepAfterRemoval(foe.id, engine.removeCharacter(foe.id));
+  const removed = stepAfterRemoval(creature.id, engine.removeCharacter(creature.id));
 
   if (removed.status === 'settled') {
-    queueReturn(foe.id, pulse, engine);
+    queueReturn(creature.id, creature.foe.id, pulse, engine);
   }
 
   return removed;
@@ -432,7 +449,7 @@ function defeatPlayer(
   player: IPlayerPublic,
   foe: IFoe,
   maxHealth: number,
-  fights: Map<string, string>,
+  fights: Fights,
   engine: IEngineAPI,
 ): Step {
   fights.delete(player.id);
@@ -468,36 +485,35 @@ function defeatPlayer(
 // it matters, because anything could have moved either of them since the last.
 function playerStrikes(
   playerId: string,
-  targetId: string,
+  target: ICreature,
   pulse: number,
-  fights: Map<string, string>,
+  fights: Fights,
   engine: IEngineAPI,
 ): Step {
   const player = engine.getPlayer(playerId);
   const vitals = readVitals(playerId, engine);
-  const foe = foes.get(targetId);
+  const { foe } = target;
 
   if (
     player === undefined ||
     vitals === undefined ||
     vitals.health <= 0 ||
-    foe === undefined ||
-    !sharesRoom(playerId, targetId, engine)
+    !sharesRoom(playerId, target.id, engine)
   ) {
     fights.delete(playerId);
     return { status: 'settled' };
   }
 
-  const before = readHealth(foe, engine);
+  const before = readHealth(target, engine);
 
   // Set by hand mid-fight, since a creature felled here has already left.
   if (before <= 0) {
-    endFightsAgainst(foe.id, fights);
+    endFightsAgainst(target.id, fights);
     return { status: 'settled' };
   }
 
   const health = Math.max(0, before - rollBetween(PLAYER_MIN_DAMAGE, PLAYER_MAX_DAMAGE));
-  const recorded = recordHealth(foe, health, engine);
+  const recorded = recordHealth(target, health, engine);
 
   if (recorded.status !== 'settled') {
     fights.delete(playerId);
@@ -511,7 +527,7 @@ function playerStrikes(
       `${player.username} brings the ${foe.name} down.`,
       engine,
     );
-    return defeatFoe(foe, pulse, fights, engine);
+    return defeatFoe(target, pulse, fights, engine);
   }
 
   narrate(
@@ -527,7 +543,7 @@ function playerStrikes(
 function foeStrikes(
   foe: IFoe,
   playerId: string,
-  fights: Map<string, string>,
+  fights: Fights,
   engine: IEngineAPI,
 ): Step {
   const player = engine.getPlayer(playerId);
@@ -588,32 +604,35 @@ export function runCombatRound(pulse: number, engine: IEngineAPI): void {
 
   const { fights } = state;
   const faults: string[] = [];
-  const attackers = new Map<string, string[]>();
+  // By creature and not by definition, so two rats each get their own swing.
+  const attackers = new Map<string, { foe: IFoe; strikers: string[] }>();
 
-  for (const [playerId, targetId] of [...fights]) {
+  for (const [playerId, target] of [...fights]) {
     // Ended earlier in this same walk, by somebody else felling the target.
-    if (fights.get(playerId) !== targetId) {
+    if (fights.get(playerId)?.id !== target.id) {
       continue;
     }
 
-    const step = playerStrikes(playerId, targetId, pulse, fights, engine);
+    const step = playerStrikes(playerId, target, pulse, fights, engine);
 
     if (step.status === 'faulty') {
       faults.push(step.message);
     }
 
-    if (fights.get(playerId) === targetId) {
-      attackers.set(targetId, [...(attackers.get(targetId) ?? []), playerId]);
+    if (fights.get(playerId)?.id === target.id) {
+      const entry = attackers.get(target.id) ?? { foe: target.foe, strikers: [] };
+
+      entry.strikers.push(playerId);
+      attackers.set(target.id, entry);
     }
   }
 
-  for (const [targetId, strikers] of attackers) {
-    const foe = foes.get(targetId);
+  for (const [targetId, { foe, strikers }] of attackers) {
     // Filtered again because a later striker may have felled this creature,
     // which ends the fights of those who hit it first.
-    const standing = strikers.filter((playerId) => fights.get(playerId) === targetId);
+    const standing = strikers.filter((playerId) => fights.get(playerId)?.id === targetId);
 
-    if (foe === undefined || foe.damage === 0 || standing.length === 0) {
+    if (foe.damage === 0 || standing.length === 0) {
       continue;
     }
 
@@ -641,18 +660,20 @@ export function runCombatRound(pulse: number, engine: IEngineAPI): void {
 //
 // Stats before placing, because a list set out of the world is held and arrives
 // inside the one room:update that placing sends.
-function returnFoe(foe: IFoe, engine: IEngineAPI): Step {
-  if (engine.getCharacterRoomId(foe.id) !== undefined) {
+function returnFoe(creature: ICreature, engine: IEngineAPI): Step {
+  const { id, foe } = creature;
+
+  if (engine.getCharacterRoomId(id) !== undefined) {
     return { status: 'settled' };
   }
 
-  const recorded = recordHealth(foe, foe.maxHealth, engine);
+  const recorded = recordHealth(creature, foe.maxHealth, engine);
 
   if (recorded.status !== 'settled') {
     return recorded;
   }
 
-  const placed = stepAfterPlacing(foe, engine.placeCharacter(foe.id, foe.home));
+  const placed = stepAfterPlacing(creature, engine.placeCharacter(id, foe.home));
 
   if (placed.status === 'settled') {
     engine.broadcastToRoom(foe.home, {
@@ -669,15 +690,15 @@ function returnFoe(foe: IFoe, engine: IEngineAPI): Step {
 export function runDueReturns(pulse: number, engine: IEngineAPI): void {
   const faults: string[] = [];
 
-  for (const characterId of takeDueReturns(pulse, engine)) {
-    const foe = foes.get(characterId);
+  for (const { characterId, protoId } of takeDueReturns(pulse, engine)) {
+    const foe = foes.get(protoId);
 
     // Only a foe is ever queued, so this is the compiler's case and not a state.
     if (foe === undefined) {
       continue;
     }
 
-    const step = returnFoe(foe, engine);
+    const step = returnFoe({ id: characterId, foe }, engine);
 
     if (step.status === 'faulty') {
       faults.push(step.message);

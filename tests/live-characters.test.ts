@@ -1272,3 +1272,272 @@ describe('character stats over telnet', () => {
     expect(before).not.toContain('character:stats');
   });
 });
+
+// ── Several characters from one definition ───────────
+
+// A room to stand in and one to be sent to, with the same definition placed
+// three times as an NPC and as an enemy.
+function countWorld(): Promise<string> {
+  return writeWorld({
+    rooms: { hub: roomSource('hub', true, { north: 'vault' }), vault: roomSource('vault', false, { south: 'hub' }) },
+    npcs: { sage: characterSource('sage', 'hub', ', count: 3') },
+    enemies: { rat: characterSource('rat', 'hub', ', health: 7, damage: 2, count: 3') },
+  });
+}
+
+const SAGES = ['sage', 'sage#2', 'sage#3'];
+const RATS = ['rat', 'rat#2', 'rat#3'];
+
+describe('a definition with a count', () => {
+  it('places three NPCs with ids x, x#2 and x#3 in order, in the definition room, all with the protoId', async () => {
+    const { engine } = await startEngine(await countWorld());
+
+    const sages = engine.getRoom('hub')?.npcs ?? [];
+
+    expect(sages.map((npc) => npc.id)).toEqual(SAGES);
+    expect(sages.every((npc) => npc.protoId === 'sage' && npc.kind === 'npc')).toBe(true);
+    for (const id of SAGES) {
+      expect(engine.getCharacterRoomId(id)).toBe('hub');
+    }
+  });
+
+  it('places three enemies with ids x, x#2 and x#3 in order, in the definition room, all with the protoId', async () => {
+    const { engine } = await startEngine(await countWorld());
+
+    const rats = engine.getRoom('hub')?.enemies ?? [];
+
+    expect(rats.map((enemy) => enemy.id)).toEqual(RATS);
+    expect(rats.every((enemy) => enemy.protoId === 'rat' && enemy.kind === 'enemy')).toBe(true);
+    for (const id of RATS) {
+      expect(engine.getCharacterRoomId(id)).toBe('hub');
+    }
+  });
+
+  it.each([
+    ['no count', ''],
+    ['count: 1', ', count: 1'],
+    ['count: undefined', ', count: undefined'],
+  ])('places one character whose id is its protoId for %s', async (_label, extra) => {
+    const { engine } = await startEngine(
+      await writeWorld({
+        rooms: { hub: roomSource('hub', true) },
+        npcs: { sage: characterSource('sage', 'hub', extra) },
+        enemies: { rat: characterSource('rat', 'hub', `, health: 7, damage: 2${extra}`) },
+      }),
+    );
+
+    expect(engine.getRoom('hub')?.npcs?.map((npc) => [npc.id, npc.protoId])).toEqual([['sage', 'sage']]);
+    expect(engine.getRoom('hub')?.enemies.map((enemy) => [enemy.id, enemy.protoId])).toEqual([['rat', 'rat']]);
+  });
+
+  it('puts protoId on every character in a room:update a client receives', async () => {
+    const running = await startEngine(await countWorld());
+    const ada = await running.join('Ada');
+    const mark = ada.client.received.length;
+
+    running.engine.removeCharacter('rat#2');
+    running.engine.removeCharacter('sage#3');
+    running.engine.placeCharacter('rat#2', 'hub');
+    await settle();
+
+    const updates = roomUpdates(ada.client, mark);
+    expect(updates.length).toBe(3);
+    const last = updates.at(-1);
+    expect(last?.npcs?.map((npc) => [npc.id, npc.protoId])).toEqual([
+      ['sage', 'sage'],
+      ['sage#2', 'sage'],
+    ]);
+    expect(last?.enemies.map((enemy) => [enemy.id, enemy.protoId])).toEqual([
+      ['rat', 'rat'],
+      ['rat#3', 'rat'],
+      ['rat#2', 'rat'],
+    ]);
+    for (const update of updates) {
+      for (const character of [...(update.npcs ?? []), ...update.enemies]) {
+        expect(typeof character.protoId).toBe('string');
+      }
+    }
+  });
+
+  it('keeps authored health and damage off the wire for every instance', async () => {
+    const { engine } = await startEngine(await countWorld());
+
+    for (const enemy of engine.getRoom('hub')?.enemies ?? []) {
+      expect(enemy).not.toHaveProperty('health');
+      expect(enemy).not.toHaveProperty('damage');
+      expect(enemy).not.toHaveProperty('count');
+    }
+    for (const npc of engine.getRoom('hub')?.npcs ?? []) {
+      expect(npc).not.toHaveProperty('count');
+    }
+  });
+
+  it('keeps values independent between instances', async () => {
+    const { engine } = await startEngine(await countWorld());
+
+    engine.setCharacterValue('rat#2', 'hp', 3);
+    engine.setCharacterValue('sage', 'mood', 'calm');
+
+    expect(engine.getCharacterValue('rat', 'hp')).toBeUndefined();
+    expect(engine.getCharacterValue('rat#2', 'hp')).toBe(3);
+    expect(engine.getCharacterValue('rat#3', 'hp')).toBeUndefined();
+    expect(engine.getCharacterValue('sage#2', 'mood')).toBeUndefined();
+    expect(engine.getCharacterValue('sage', 'mood')).toBe('calm');
+  });
+
+  it('keeps published stats independent between instances', async () => {
+    const running = await startEngine(await countWorld());
+    const ada = await running.join('Ada');
+    const mark = ada.client.received.length;
+
+    expect(running.engine.setCharacterStats('rat#2', [HEALTH])).toEqual({ status: 'set' });
+    await settle();
+
+    const stats = (running.engine.getRoom('hub')?.enemies ?? []).map((enemy) => [enemy.id, enemy.stats]);
+    expect(stats).toEqual([
+      ['rat', undefined],
+      ['rat#2', [HEALTH]],
+      ['rat#3', undefined],
+    ]);
+    expect(statsMessages(ada.client, mark).map((message) => message.characterId)).toEqual(['rat#2']);
+  });
+
+  it('leaves x#2 and x#3 standing when the first is removed', async () => {
+    const { engine } = await startEngine(await countWorld());
+
+    expect(engine.removeCharacter('rat')).toEqual({ status: 'removed' });
+    expect(engine.removeCharacter('sage')).toEqual({ status: 'removed' });
+
+    expect(npcIds(engine, 'hub')).toEqual(['sage#2', 'sage#3']);
+    expect(enemyIds(engine, 'hub')).toEqual(['rat#2', 'rat#3']);
+    expect(engine.getCharacterRoomId('rat')).toBeUndefined();
+    expect(engine.getCharacterRoomId('rat#2')).toBe('hub');
+  });
+
+  it('places one instance elsewhere without moving the others', async () => {
+    const { engine } = await startEngine(await countWorld());
+
+    expect(engine.placeCharacter('rat#2', 'vault')).toEqual({ status: 'placed' });
+
+    expect(enemyIds(engine, 'hub')).toEqual(['rat', 'rat#3']);
+    expect(enemyIds(engine, 'vault')).toEqual(['rat#2']);
+    expect(engine.getCharacterRoomId('rat')).toBe('hub');
+    expect(engine.getCharacterRoomId('rat#3')).toBe('hub');
+  });
+
+  it('restores every instance to the authored room, in order, on a new run', async () => {
+    const { engine } = await startEngine(await countWorld());
+    engine.removeCharacter('rat');
+    engine.placeCharacter('rat#2', 'vault');
+    engine.removeCharacter('sage#3');
+    engine.setCharacterValue('rat#3', 'hp', 1);
+    engine.setCharacterStats('rat#3', [HEALTH]);
+
+    await engine.stop();
+    await engine.start();
+
+    expect(enemyIds(engine, 'hub')).toEqual(RATS);
+    expect(npcIds(engine, 'hub')).toEqual(SAGES);
+    expect(enemyIds(engine, 'vault')).toEqual([]);
+    expect(engine.getCharacterValue('rat#3', 'hp')).toBeUndefined();
+    expect(findEnemy(engine, 'hub', 'rat#3')).not.toHaveProperty('stats');
+  });
+});
+
+describe('a count refused at load', () => {
+  async function loadFails(files: IWorldFiles): Promise<{ error: Error; engine: GameEngine }> {
+    const { engine } = makeEngine(await writeWorld(files));
+    try {
+      await engine.loadWorld();
+    } catch (error) {
+      if (error instanceof Error) {
+        return { error, engine };
+      }
+      throw error;
+    }
+    throw new Error('Expected loadWorld() to throw.');
+  }
+
+  const rooms = { hub: roomSource('hub', true) };
+
+  const badCounts: Array<[string, string]> = [
+    ['0', '0'],
+    ['-1', '-1'],
+    ['1.5', '1.5'],
+    ['NaN', 'Number.NaN'],
+    ['Infinity', 'Infinity'],
+    ['a string', "'3'"],
+    ['null', 'null'],
+  ];
+
+  describe.each(badCounts)('count %s', (_label, source) => {
+    it('is refused for an NPC, naming the file, the id and count', async () => {
+      const { error } = await loadFails({ rooms, npcs: { sage: characterSource('sage', 'hub', `, count: ${source}`) } });
+
+      expect(error.message).toContain('sage.ts');
+      expect(error.message).toContain("'sage'");
+      expect(error.message).toContain('count');
+    });
+
+    it('is refused for an enemy, naming the file, the id and count', async () => {
+      const { error } = await loadFails({
+        rooms,
+        enemies: { rat: characterSource('rat', 'hub', `, health: 7, damage: 2, count: ${source}`) },
+      });
+
+      expect(error.message).toContain('rat.ts');
+      expect(error.message).toContain("'rat'");
+      expect(error.message).toContain('count');
+    });
+  });
+
+  it('refuses an enemy with a bad health and a count, and places nothing', async () => {
+    const { error, engine } = await loadFails({
+      rooms,
+      enemies: { rat: characterSource('rat', 'hub', ', health: 0, damage: 2, count: 3') },
+    });
+
+    expect(error.message).toContain('rat.ts');
+    expect(error.message).toContain("'rat'");
+    expect(error.message).toContain('health');
+    expect(engine.getRoom('hub')?.enemies ?? []).toEqual([]);
+    for (const id of RATS) {
+      expect(engine.getCharacterRoomId(id)).toBeUndefined();
+    }
+  });
+
+  it('reports a generated id another definition already holds, naming both files, within npcs/', async () => {
+    const { error } = await loadFails({
+      rooms,
+      npcs: { first: characterSource('rat', 'hub', ', count: 2'), second: characterSource('rat#2', 'hub') },
+    });
+
+    expect(error.message).toContain("'rat#2'");
+    expect(error.message).toContain('first.ts');
+    expect(error.message).toContain('second.ts');
+  });
+
+  it('reports it across npcs/ and enemies/, with the count on the NPC', async () => {
+    const { error } = await loadFails({
+      rooms,
+      npcs: { first: characterSource('rat', 'hub', ', count: 2') },
+      enemies: { second: characterSource('rat#2', 'hub', ', health: 3, damage: 1') },
+    });
+
+    expect(error.message).toContain("'rat#2'");
+    expect(error.message).toContain('first.ts');
+    expect(error.message).toContain('second.ts');
+  });
+
+  it('reports it across npcs/ and enemies/, with the count on the enemy', async () => {
+    const { error } = await loadFails({
+      rooms,
+      npcs: { first: characterSource('rat#2', 'hub') },
+      enemies: { second: characterSource('rat', 'hub', ', health: 3, damage: 1, count: 2') },
+    });
+
+    expect(error.message).toContain("'rat#2'");
+    expect(error.message).toContain('first.ts');
+    expect(error.message).toContain('second.ts');
+  });
+});

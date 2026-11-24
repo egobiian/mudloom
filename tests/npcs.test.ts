@@ -151,6 +151,7 @@ describe('NPC', () => {
       id: 'old-merchant',
       name: 'Old Merchant',
       kind: 'npc',
+      protoId: 'old-merchant',
       description: 'A thin man behind the only stall whose awning is still up.',
     });
     expect('dialogue' in projected).toBe(false);

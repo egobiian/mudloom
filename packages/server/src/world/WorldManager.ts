@@ -179,7 +179,11 @@ export class WorldManager {
   // file further down the directory is indistinguishable from one that does not
   // exist, and the loader would reject a placement that is perfectly correct.
   async loadNPCs(dirPath: string): Promise<void> {
-    this.npcCount += await this.loadCharacters(dirPath, NPC_KIND, (def) => new NPC(def));
+    this.npcCount += await this.loadCharacters(
+      dirPath,
+      NPC_KIND,
+      (def) => (id) => new NPC(def, id),
+    );
   }
 
   // The same read against game/enemies/, under the same policy. Two entry
@@ -190,13 +194,14 @@ export class WorldManager {
   //
   // The shared path checks what every character has, and IEnemyDef adds health
   // and damage on top, so those two are checked here, in the one step only an
-  // enemy goes through. It runs before the constructor and before placement, so
-  // a refused definition is neither built nor standing in a room, and an NPC
-  // never reaches it: a stray health on one stays a field nothing reads.
+  // enemy goes through. It runs once per definition, before the constructor and
+  // before placement, so a refused definition is neither built nor standing in
+  // a room, and an NPC never reaches it: a stray health on one stays a field
+  // nothing reads.
   async loadEnemies(dirPath: string): Promise<void> {
     this.enemyCount += await this.loadCharacters(dirPath, ENEMY_KIND, (def, file) => {
       assertEnemyNumbers(def, file);
-      return new Enemy(def);
+      return (id) => new Enemy(def, id);
     });
   }
 
@@ -206,13 +211,16 @@ export class WorldManager {
   // word in a message. A second copy would be somewhere for the two policies to
   // drift apart, and the policy is the whole of what this method is.
   //
+  // prepare runs once per definition and answers with what builds one character
+  // of it, so a check on the definition is not repeated for each of its count.
+  //
   // Answers with how many it placed rather than counting for the callers, so
   // each adds to the counter that is its own and neither has to classify what
   // it just built a second time.
   private async loadCharacters(
     dirPath: string,
     kind: ICharacterKind,
-    build: (def: INPCDef, file: string) => NPC,
+    prepare: (def: INPCDef, file: string) => (id: string) => NPC,
   ): Promise<number> {
     const listing = await listContentFiles(dirPath);
 
@@ -231,40 +239,46 @@ export class WorldManager {
     // answered.
     for (const file of listing.files) {
       const def = await importCharacterDef(file, kind);
-      const character = build(def, file);
+      const build = prepare(def, file);
+      const count = def.count ?? 1;
 
-      // Against both kinds, since an NPC and an enemy sharing an id would leave
-      // a world's call addressing whichever happened to load last.
-      const declaredIn = this.characters.get(character.id)?.file;
-      if (declaredIn !== undefined) {
-        throw new Error(
-          `Duplicate character id '${character.id}', declared in ${declaredIn} and in ` +
-            `${file}. An id names exactly one character across game/npcs/ and ` +
-            'game/enemies/; rename one of them.',
-        );
+      for (let ordinal = 1; ordinal <= count; ordinal += 1) {
+        const character = build(ordinal === 1 ? def.id : `${def.id}#${ordinal}`);
+
+        // Against both kinds, since an NPC and an enemy sharing an id would leave
+        // a world's call addressing whichever happened to load last. A generated
+        // id goes through this too, because another file may have written it.
+        const declaredIn = this.characters.get(character.id)?.file;
+        if (declaredIn !== undefined) {
+          throw new Error(
+            `Duplicate character id '${character.id}', declared in ${declaredIn} and in ` +
+              `${file}. An id names exactly one character across game/npcs/ and ` +
+              'game/enemies/; rename one of them.',
+          );
+        }
+
+        const room = this.rooms.get(character.authoredRoomId);
+
+        // The other failure rule, and deliberately not the one above: not
+        // declaring a character is a decision, while declaring one into a room
+        // that is not there is a typo, and the two are not the same mistake. A
+        // world that carried on would leave that character nowhere — no error, an
+        // empty room where the creator put a merchant, and nothing to search for.
+        // Both ids are named because the fix is one of the two: either the room
+        // was renamed or the reference was mistyped, and only the author knows
+        // which.
+        if (room === undefined) {
+          throw new Error(
+            `${file}: ${kind.label} '${character.id}' is placed in room ` +
+              `'${character.authoredRoomId}', which no room in this world declares. ` +
+              "A character's room names one of the rooms loaded from game/rooms/.",
+          );
+        }
+
+        room.addCharacter(character);
+        this.characters.set(character.id, { character, file });
+        placed += 1;
       }
-
-      const room = this.rooms.get(character.authoredRoomId);
-
-      // The other failure rule, and deliberately not the one above: not
-      // declaring a character is a decision, while declaring one into a room
-      // that is not there is a typo, and the two are not the same mistake. A
-      // world that carried on would leave that character nowhere — no error, an
-      // empty room where the creator put a merchant, and nothing to search for.
-      // Both ids are named because the fix is one of the two: either the room
-      // was renamed or the reference was mistyped, and only the author knows
-      // which.
-      if (room === undefined) {
-        throw new Error(
-          `${file}: ${kind.label} '${character.id}' is placed in room ` +
-            `'${character.authoredRoomId}', which no room in this world declares. A character's ` +
-            'room names one of the rooms loaded from game/rooms/.',
-        );
-      }
-
-      room.addCharacter(character);
-      this.characters.set(character.id, { character, file });
-      placed += 1;
     }
 
     return placed;
@@ -743,6 +757,21 @@ function assertCharacterDef(
     );
   }
 
+  // The loader counts up to this, so a fraction would place a number nobody
+  // wrote and NaN would place nobody, in silence. Safe integers only, because
+  // past them adding one stops changing the number and the count never ends.
+  if (
+    'count' in value &&
+    value.count !== undefined &&
+    (typeof value.count !== 'number' || !Number.isSafeInteger(value.count) || value.count <= 0)
+  ) {
+    throw new Error(
+      `${file}: ${kind.label} '${id}' has count set to ${describeNumber(value.count)}, not a ` +
+        'positive whole number. count is how many of this character its room starts with, ' +
+        'such as 3; leave it out for one.',
+    );
+  }
+
   // NPC spreads dialogue into a frozen record, and spreading anything but an
   // object is quiet nonsense in the same way spreading a room's exits is: the
   // string 'Hello.' becomes six lines keyed 0 to 5, none of them the greeting,
@@ -793,7 +822,7 @@ function assertEnemyNumbers(def: INPCDef, file: string): asserts def is IEnemyDe
     (typeof health !== 'number' || !Number.isFinite(health) || health <= 0)
   ) {
     throw new Error(
-      `${file}: enemy '${def.id}' has health set to ${describeEnemyNumber(health)}, not a ` +
+      `${file}: enemy '${def.id}' has health set to ${describeNumber(health)}, not a ` +
         'positive finite number. health is a number above 0, such as 20; leave it out for ' +
         'an enemy without one.',
     );
@@ -806,7 +835,7 @@ function assertEnemyNumbers(def: INPCDef, file: string): asserts def is IEnemyDe
     (typeof damage !== 'number' || !Number.isFinite(damage) || damage < 0)
   ) {
     throw new Error(
-      `${file}: enemy '${def.id}' has damage set to ${describeEnemyNumber(damage)}, not a ` +
+      `${file}: enemy '${def.id}' has damage set to ${describeNumber(damage)}, not a ` +
         'non-negative finite number. damage is 0 or a number above it, such as 4; leave ' +
         'it out for an enemy without one.',
     );
@@ -816,7 +845,7 @@ function assertEnemyNumbers(def: INPCDef, file: string): asserts def is IEnemyDe
 // describe() with the one answer that would read as nonsense here: "health set
 // to a number, not a positive finite number". The value itself stays out for
 // describe()'s reason.
-function describeEnemyNumber(value: unknown): string {
+function describeNumber(value: unknown): string {
   return typeof value === 'number' ? 'an out-of-range number' : describe(value);
 }
 

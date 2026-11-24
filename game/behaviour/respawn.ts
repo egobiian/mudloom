@@ -8,36 +8,54 @@ import type { IEngineAPI } from '@mudloom/shared';
 // engine slows this along with everything else.
 export const RETURN_PULSES = 240;
 
-// Per engine, as fights are, and held weakly for the same reason. Character id to
-// the pulse it is due, so a creature defeated again overwrites its own entry.
+// One creature due back. The definition's id travels with it because a creature
+// out of the world is in no room's list, which is where it would be read from.
+export interface IDueReturn {
+  readonly characterId: string;
+  readonly protoId: string;
+}
+
+interface IQueuedReturn {
+  readonly protoId: string;
+  readonly duePulse: number;
+}
+
+// Per engine, as fights are, and held weakly for the same reason. Keyed by the
+// character's own id, so each creature keeps its own timer and one defeated
+// again overwrites only its own entry.
 //
 // An entry can outlive a run, whose pulse count starts again from zero. That
 // needs no detecting: a new run has already put every character back, and a
 // creature found standing when its entry comes due is left alone.
-const queues = new WeakMap<IEngineAPI, Map<string, number>>();
+const queues = new WeakMap<IEngineAPI, Map<string, IQueuedReturn>>();
 
-export function queueReturn(characterId: string, pulse: number, engine: IEngineAPI): void {
-  const queue = queues.get(engine) ?? new Map<string, number>();
+export function queueReturn(
+  characterId: string,
+  protoId: string,
+  pulse: number,
+  engine: IEngineAPI,
+): void {
+  const queue = queues.get(engine) ?? new Map<string, IQueuedReturn>();
 
-  queue.set(characterId, pulse + RETURN_PULSES);
+  queue.set(characterId, { protoId, duePulse: pulse + RETURN_PULSES });
   queues.set(engine, queue);
 }
 
 // Removes what has come due and hands it over, so an entry is acted on once even
 // if acting on it fails.
-export function takeDueReturns(pulse: number, engine: IEngineAPI): string[] {
+export function takeDueReturns(pulse: number, engine: IEngineAPI): IDueReturn[] {
   const queue = queues.get(engine);
 
   if (queue === undefined) {
     return [];
   }
 
-  const due: string[] = [];
+  const due: IDueReturn[] = [];
 
-  for (const [characterId, duePulse] of queue) {
+  for (const [characterId, { protoId, duePulse }] of queue) {
     if (duePulse <= pulse) {
       queue.delete(characterId);
-      due.push(characterId);
+      due.push({ characterId, protoId });
     }
   }
 

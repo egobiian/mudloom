@@ -22,7 +22,10 @@ import { runHook } from './entity-hooks.js';
 // Internal to the server, and not exported from the package: the client only
 // ever sees the INPCPublic that toPublic() builds.
 export class NPC {
+  // This one character. A definition with a count makes several, so only
+  // protoId is sure to be the id the creator wrote.
   readonly id: string;
+  readonly protoId: string;
   readonly name: string;
   readonly description?: string;
   readonly image?: string;
@@ -59,8 +62,11 @@ export class NPC {
   // values above: everyone in its room is sent this list.
   private stats: IStat[] = [];
 
-  constructor(def: INPCDef) {
-    this.id = def.id;
+  // The id is passed in because which of a definition's characters this is
+  // depends on the loader's count, which nothing in the definition can answer.
+  constructor(def: INPCDef, id: string = def.id) {
+    this.id = id;
+    this.protoId = def.id;
     this.name = def.name;
     // exactOptionalPropertyTypes: `description?: string` does not accept an
     // undefined, so each optional value is assigned only when there is one.
@@ -195,16 +201,16 @@ export class NPC {
     return 'NPC';
   }
 
-  // What this builds is an INPCPublic exactly — the base entity, the kind and
-  // any stats the world published — and the local below is typed as one so the
-  // compiler says so. The signature is the pair, and that is where the sibling
-  // contract shows through into this class: Enemy extends NPC, so a reference
-  // typed NPC may be holding an enemy, and IEnemyPublic is deliberately not an
-  // INPCPublic (§6.1) — an override narrowing the return to IEnemyPublic only
-  // typechecks against a declaration wide enough to contain it. Enemy's is
-  // narrow, so a caller holding an enemy gets IEnemyPublic and nothing else; a
-  // caller holding a character switches on `kind`, which is the whole reason
-  // the field is there.
+  // What this builds is an INPCPublic exactly — the base entity, the kind, the
+  // definition's id and any stats the world published — and the local below is
+  // typed as one so the compiler says so. The signature is the pair, and that
+  // is where the sibling contract shows through into this class: Enemy extends
+  // NPC, so a reference typed NPC may be holding an enemy, and IEnemyPublic is
+  // deliberately not an INPCPublic (§6.1) — an override narrowing the return to
+  // IEnemyPublic only typechecks against a declaration wide enough to contain
+  // it. Enemy's is narrow, so a caller holding an enemy gets IEnemyPublic and
+  // nothing else; a caller holding a character switches on `kind`, which is the
+  // whole reason the field is there.
   //
   // Built as a fresh literal rather than spread from `this`, the way
   // Room.toState() builds its own — and here the spread would do real damage
@@ -219,6 +225,7 @@ export class NPC {
       // are siblings rather than a hierarchy: which array a character arrived
       // in is not something the client should have to rely on.
       kind: 'npc',
+      protoId: this.protoId,
     };
 
     // This literal is the last place absence can still be decided: a key set to

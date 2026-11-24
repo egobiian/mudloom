@@ -13,6 +13,7 @@ import { GameEngine } from '../packages/server/src/engine/GameEngine.ts';
 import type { ILogger } from '../packages/server/src/logging/logger.ts';
 import type { IStores } from '../packages/server/src/persistence/stores.ts';
 import type { ServerMessage } from '../packages/server/src/net/transport.ts';
+import { startFight as beginFight } from '../game/behaviour/combat.ts';
 import { ROUND_PULSES } from '../game/behaviour/rhythm.ts';
 import world from '../game/world.ts';
 import { makeSqliteStores } from '../storage/src/index.ts';
@@ -1274,6 +1275,227 @@ describe('provoking the goblin', () => {
 
     say(client, 'look');
 
+    expect(outputs(client).filter((line) => line.type === 'combat')).toEqual([]);
+  });
+});
+
+// ── The two Cave Rats ────────────────────────────────
+
+const RAT_HEALTH = 8;
+const RAT_STATS = [{ id: 'health', label: 'Health', value: RAT_HEALTH, max: RAT_HEALTH }];
+const RAT_RETURN_PULSES = 240;
+
+// A player on the forest path, one step east of the square, with both rats.
+async function enterForest(
+  running: IRunning,
+  username: string,
+): Promise<{ client: IMemoryClient; id: string }> {
+  const client = await running.join(username);
+  const id = welcomeId(client);
+  say(client, 'east');
+  expect(running.engine.getPlayerRoomId(id)).toBe('forest-path');
+  return { client, id };
+}
+
+function enemyIdsIn(engine: GameEngine, roomId: string): string[] {
+  return (engine.getRoom(roomId)?.enemies ?? []).map((enemy) => enemy.id);
+}
+
+function statListsFor(client: IMemoryClient, characterId: string): IStat[][] {
+  return client.received.flatMap((message: ServerMessage) =>
+    message.type === 'character:stats' && message.data.characterId === characterId
+      ? [message.data.stats]
+      : [],
+  );
+}
+
+function startedFight(
+  running: IRunning,
+  playerId: string,
+  targetId: string,
+): void {
+  expect(beginFight(playerId, targetId, running.engine)).toEqual({ status: 'started' });
+}
+
+describe('the Cave Rats', () => {
+  it('stand two in the forest path, as one definition, and leave the cave as it was', async () => {
+    const running = await start();
+
+    const rats = running.engine.getRoom('forest-path')?.enemies ?? [];
+    expect(rats.map((rat) => [rat.id, rat.protoId, rat.name, rat.kind])).toEqual([
+      ['cave-rat', 'cave-rat', 'Cave Rat', 'enemy'],
+      ['cave-rat#2', 'cave-rat', 'Cave Rat', 'enemy'],
+    ]);
+    for (const rat of rats) {
+      expect(rat).not.toHaveProperty('health');
+      expect(rat).not.toHaveProperty('damage');
+    }
+    const cave = running.engine.getRoom('dark-cave');
+    expect(cave?.enemies.map((enemy) => [enemy.id, enemy.protoId])).toEqual([['goblin', 'goblin']]);
+    expect(cave?.npcs ?? []).toEqual([]);
+  });
+
+  it('keep their own health: hitting one leaves the other untouched, and each publishes its own stats', async () => {
+    const running = await start();
+    const first = await enterForest(running, 'Ansel');
+    const second = await enterForest(running, 'Bram');
+
+    say(first.client, 'attack cave rat');
+    expect(lastOutput(first.client).content).toBe('You attack the Cave Rat.');
+    expect(statListsFor(first.client, 'cave-rat')).toEqual([RAT_STATS]);
+    expect(statListsFor(first.client, 'cave-rat#2')).toEqual([]);
+
+    const spy = stubRandom(LOW, 0, LOW);
+    round(running.engine);
+    expect(spy.calls()).toBe(3);
+    vi.restoreAllMocks();
+
+    expect(running.engine.getCharacterValue('cave-rat', 'health')).toBe(RAT_HEALTH - 4);
+    expect(running.engine.getCharacterValue('cave-rat#2', 'health')).toBeUndefined();
+    expect(statListsFor(first.client, 'cave-rat').at(-1)).toEqual([
+      { id: 'health', label: 'Health', value: RAT_HEALTH - 4, max: RAT_HEALTH },
+    ]);
+    expect(statListsFor(first.client, 'cave-rat#2')).toEqual([]);
+
+    startedFight(running, second.id, 'cave-rat#2');
+
+    expect(statListsFor(second.client, 'cave-rat#2')).toEqual([RAT_STATS]);
+    expect(running.engine.getCharacterValue('cave-rat', 'health')).toBe(RAT_HEALTH - 4);
+    expect(running.engine.getCharacterValue('cave-rat#2', 'health')).toBe(RAT_HEALTH);
+  });
+
+  it('leave the other standing, at its own health, when one is defeated, and attack cave rat then reaches it', async () => {
+    const running = await start();
+    const entered = await enterForest(running, 'Cora');
+    expect(running.engine.setCharacterValue('cave-rat#2', 'health', 5)).toEqual({ status: 'set' });
+    say(entered.client, 'attack cave rat');
+    expect(lastOutput(entered.client).content).toBe('You attack the Cave Rat.');
+
+    const spy = stubRandom(HIGH);
+    round(running.engine);
+    expect(spy.calls()).toBe(1);
+    vi.restoreAllMocks();
+
+    expect(running.engine.getCharacterRoomId('cave-rat')).toBeUndefined();
+    expect(enemyIdsIn(running.engine, 'forest-path')).toEqual(['cave-rat#2']);
+    expect(running.engine.getCharacterValue('cave-rat#2', 'health')).toBe(5);
+    expect(running.engine.getCharacterRoomId('cave-rat#2')).toBe('forest-path');
+
+    say(entered.client, 'attack cave rat');
+    expect(lastOutput(entered.client)).toEqual({ type: 'combat', content: 'You attack the Cave Rat.' });
+    const next = stubRandom(LOW, 0, LOW);
+    world.onPulse?.(ROUND_PULSES * 2, running.engine);
+    expect(next.calls()).toBe(3);
+    expect(running.engine.getCharacterValue('cave-rat#2', 'health')).toBe(1);
+  });
+
+  it('each return on their own timer, 240 pulses after their own defeat, to the forest path at full health', async () => {
+    const running = await start();
+    const entered = await enterForest(running, 'Dov');
+
+    // The first falls on the round at pulse 8, the second on the one at 16.
+    say(entered.client, 'attack cave rat');
+    stubRandom(HIGH);
+    world.onPulse?.(ROUND_PULSES, running.engine);
+    vi.restoreAllMocks();
+    say(entered.client, 'attack cave rat');
+    stubRandom(HIGH);
+    world.onPulse?.(ROUND_PULSES * 2, running.engine);
+    vi.restoreAllMocks();
+    expect(enemyIdsIn(running.engine, 'forest-path')).toEqual([]);
+
+    const firstDue = ROUND_PULSES + RAT_RETURN_PULSES;
+    const secondDue = ROUND_PULSES * 2 + RAT_RETURN_PULSES;
+    world.onPulse?.(firstDue - 1, running.engine);
+    expect(enemyIdsIn(running.engine, 'forest-path')).toEqual([]);
+
+    world.onPulse?.(firstDue, running.engine);
+    expect(enemyIdsIn(running.engine, 'forest-path')).toEqual(['cave-rat']);
+    expect(running.engine.getCharacterValue('cave-rat', 'health')).toBe(RAT_HEALTH);
+    expect(running.engine.getCharacterRoomId('cave-rat#2')).toBeUndefined();
+
+    world.onPulse?.(secondDue - 1, running.engine);
+    expect(enemyIdsIn(running.engine, 'forest-path')).toEqual(['cave-rat']);
+
+    world.onPulse?.(secondDue, running.engine);
+    expect(running.engine.getCharacterRoomId('cave-rat#2')).toBe('forest-path');
+    expect(running.engine.getCharacterValue('cave-rat#2', 'health')).toBe(RAT_HEALTH);
+    expect(enemyIdsIn(running.engine, 'forest-path').sort()).toEqual(['cave-rat', 'cave-rat#2']);
+    for (const rat of running.engine.getRoom('forest-path')?.enemies ?? []) {
+      expect(rat.stats).toEqual(RAT_STATS);
+    }
+  });
+
+  it.each([
+    ['the low end', LOW, 1],
+    ['the high end', HIGH, 2],
+  ] as const)('bite for %s of 1 to 2', async (_end, roll, bite) => {
+    const running = await start();
+    const entered = await enterForest(running, 'Eda');
+    say(entered.client, 'attack cave rat');
+    const spy = stubRandom(LOW, 0, roll);
+
+    round(running.engine);
+
+    expect(spy.calls()).toBe(3);
+    expect(playerHealth(running.engine, entered.id)).toBe(FULL_HEALTH - bite);
+  });
+
+  it('swing each at their own attacker in the same round', async () => {
+    const running = await start();
+    const first = await enterForest(running, 'Finn');
+    const second = await enterForest(running, 'Gil');
+    startedFight(running, first.id, 'cave-rat');
+    startedFight(running, second.id, 'cave-rat#2');
+    // Two blows from the players, then a pick and a bite for each rat in turn:
+    // the first bites for 1 and the second for 2.
+    const spy = stubRandom(LOW, LOW, 0, LOW, 0, HIGH);
+
+    round(running.engine);
+
+    expect(spy.calls()).toBe(6);
+    expect(running.engine.getCharacterValue('cave-rat', 'health')).toBe(RAT_HEALTH - 4);
+    expect(running.engine.getCharacterValue('cave-rat#2', 'health')).toBe(RAT_HEALTH - 4);
+    expect(playerHealth(running.engine, first.id)).toBe(FULL_HEALTH - 1);
+    expect(playerHealth(running.engine, second.id)).toBe(FULL_HEALTH - 2);
+  });
+
+  it('are fought by name only from the first: typing reaches cave-rat, not cave-rat#2', async () => {
+    const running = await start();
+    const first = await enterForest(running, 'Hal');
+    const second = await enterForest(running, 'Ida');
+
+    say(first.client, 'attack cave rat');
+    say(second.client, 'attack cave rat');
+
+    expect(lastOutput(second.client).content).toBe('You attack the Cave Rat.');
+    expect(statListsFor(second.client, 'cave-rat').length).toBeGreaterThan(0);
+    expect(statListsFor(second.client, 'cave-rat#2')).toEqual([]);
+  });
+});
+
+describe('provoking through the definition id', () => {
+  it('still reaches the goblin, whose id is its protoId', async () => {
+    const running = await start();
+    const { client } = await enterCave(running, 'Jory');
+    stubRandom(LOW);
+
+    say(client, 'look');
+
+    expect(outputs(client).filter((line) => line.type === 'combat').at(-1)?.content).toMatch(
+      /comes off the wall/,
+    );
+  });
+
+  it('leaves the rats silent on look and dance, rolling nothing', async () => {
+    const running = await start();
+    const { client } = await enterForest(running, 'Kes');
+    const spy = stubRandom(LOW);
+
+    say(client, 'look');
+    say(client, 'dance');
+
+    expect(spy.calls()).toBe(0);
     expect(outputs(client).filter((line) => line.type === 'combat')).toEqual([]);
   });
 });

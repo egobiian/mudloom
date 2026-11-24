@@ -75,6 +75,7 @@ describe('Enemy', () => {
       id: 'goblin',
       name: 'Goblin',
       kind: 'enemy',
+      protoId: 'goblin',
       description: 'A crouched shape at the edge of the light.',
     });
     expect('health' in projected).toBe(false);
@@ -171,6 +172,7 @@ describe('a throwaway world loading an enemy extended with fields of its own', (
         id: 'goblin',
         name: 'Goblin',
         kind: 'enemy',
+        protoId: 'goblin',
         description: 'A crouched shape at the edge of the light.',
       },
     ]);

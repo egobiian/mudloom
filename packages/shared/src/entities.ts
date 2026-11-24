@@ -81,6 +81,11 @@ export interface IStat {
 
 export interface INPCDef extends IEntityBase {
   room: string;
+  // How many characters this one definition places in its room: a positive
+  // whole number, checked at load, one when absent. Each is a separate
+  // character with its own values, stats and placement. Their ids are this
+  // definition's id for the first, then `id#2`, `id#3` and so on.
+  count?: number;
   dialogue?: Record<string, string>;
   onInteract?: (playerId: string, engine: IEngineAPI) => void;
 }
@@ -89,6 +94,10 @@ export interface INPCDef extends IEntityBase {
 // this apart from IEnemyPublic without relying on which array it arrived in.
 export interface INPCPublic extends IEntityBase {
   kind: 'npc';
+  // The id of the definition this character was made from, always set, equal
+  // to id for a definition that places one. It is what a world joins on to
+  // find a character's definition, because id names one instance.
+  protoId: string;
   // What a world chose to show about this character to everyone in its room,
   // such as a health bar. Absent when it has none.
   stats?: IStat[];
@@ -106,6 +115,10 @@ export interface IEnemyDef extends INPCDef {
 // switches on to draw a threat differently from a shopkeeper.
 export interface IEnemyPublic extends IEntityBase {
   kind: 'enemy';
+  // The id of the definition this character was made from, always set, equal
+  // to id for a definition that places one. It is what a world joins on to
+  // find a character's definition, because id names one instance.
+  protoId: string;
   // What a world chose to show about this character to everyone in its room,
   // such as a health bar. Absent when it has none.
   stats?: IStat[];
