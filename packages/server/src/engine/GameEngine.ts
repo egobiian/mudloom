@@ -30,7 +30,7 @@ import { CommandRegistry } from '../commands/CommandRegistry.js';
 import { createHelp } from '../commands/session/help.js';
 import { createQuit } from '../commands/session/quit.js';
 import { createWho } from '../commands/session/who.js';
-import { isHookRunning } from '../entities/entity-hooks.js';
+import { isHookRunning, isOwnAction } from '../entities/entity-hooks.js';
 import { Item } from '../entities/Item.js';
 import type { Player } from '../entities/Player.js';
 import type { Room } from '../entities/Room.js';
@@ -220,13 +220,21 @@ export class GameEngine implements IEngineAPI {
   // one step per pulse, and what is wrong with it is not a stack but a player
   // who never gets a turn, which is the quantity counted here.
   //
+  // The pulse of the last request is kept beside the count because a pulse that
+  // asks nothing for this player means the chain is over. Without that, somebody
+  // stopped at the limit in a room with no exits could take no step of their own
+  // and the world could never move them again.
+  //
   // Keyed by the session itself and held weakly, so a count lives exactly as
   // long as the player it belongs to: the end of a session drops the last
   // reference to their Player and takes the count with it, rather than leaving
   // an entry for something to remember to delete. Per player because a chain
   // belongs to one — two players being carried at once must not spend each
   // other's allowance.
-  private readonly consecutiveWorldMoves = new WeakMap<Player, number>();
+  private readonly consecutiveWorldMoves = new WeakMap<
+    Player,
+    { moves: number; lastPulse: number }
+  >();
   // The moves hooks have asked for and the pulse has not carried out yet, in
   // the order they were asked for, so a world that schedules two steps gets
   // them in the order it wrote them. Empty on a resting engine: an entry lives
@@ -1110,24 +1118,24 @@ export class GameEngine implements IEngineAPI {
       return { status: 'scheduled' };
     }
 
-    // Running and not deferred: the player moving themselves, and that
-    // is the one thing that clears the count the drain keeps against them. A
-    // move and not any command at all: the count bounds how far the world may
+    // Running and not deferred, so this happens now. Only a step that really
+    // took the player somewhere, and that they asked for themselves, clears the
+    // count the drain keeps against them: the count bounds how far the world may
     // carry somebody from where they chose to be, and only a step they chose
-    // says where that is now — `look` and `who` are answered from wherever the
-    // world has just put them, and a player typing either while two rooms
-    // throw them about would be resetting the guard that is there to stop it.
-    // Cleared on the call and not on a move that succeeded, because what is
-    // being asked is where the call came from and not whether it found an exit.
+    // says where that is now. `look`, `who`, a direction with no exit and another
+    // player's command all leave it standing, because any of them repeated while
+    // two rooms throw the player about would reset the guard meant to stop it.
     //
     // Two reads of one map, this and performMove's own: the count is kept
     // against the session, and a move is asked for by id.
     const player = this.connections?.getPlayer(playerId);
-    if (player !== undefined) {
+    const result = this.performMove(playerId, direction, options);
+
+    if (result.status === 'moved' && player !== undefined && isOwnAction(playerId)) {
       this.consecutiveWorldMoves.delete(player);
     }
 
-    return this.performMove(playerId, direction, options);
+    return result;
   }
 
   // The move itself, with neither the deferral above it nor the count the
@@ -1205,15 +1213,22 @@ export class GameEngine implements IEngineAPI {
       return { status: 'scheduled' };
     }
 
-    // Running and not deferred, so this is the player's own action, and it clears
-    // the count on the call for the reason movePlayer gives: what matters is
-    // where the call came from, not whether it went anywhere.
+    // Clears the count on the terms movePlayer gives. A request for the room they
+    // are already in answers `moved` and took them nowhere, so it is not a step.
     const player = this.connections?.getPlayer(playerId);
-    if (player !== undefined) {
+    const origin = player?.currentRoomId;
+    const result = this.performTeleport(playerId, roomId, options);
+
+    if (
+      result.status === 'moved' &&
+      player !== undefined &&
+      roomId !== origin &&
+      isOwnAction(playerId)
+    ) {
       this.consecutiveWorldMoves.delete(player);
     }
 
-    return this.performTeleport(playerId, roomId, options);
+    return result;
   }
 
   private performTeleport(playerId: string, roomId: string, options?: MoveOptions): TeleportResult {
@@ -1399,7 +1414,16 @@ export class GameEngine implements IEngineAPI {
       // whichever of them they are standing in. Both kinds share the one count,
       // because a loop that alternates an exit with a teleport is still a player
       // who never gets a turn.
-      const ordered = (this.consecutiveWorldMoves.get(player) ?? 0) + 1;
+      //
+      // The count carries over only from this pulse or the one before it. Any
+      // request keeps the chain alive, including one that moves nobody or is
+      // refused below, so a world cannot free itself by alternating a real move
+      // with a failed one; only a pulse asking nothing for this player ends it.
+      const chain = this.consecutiveWorldMoves.get(player);
+      const moves = chain !== undefined && chain.lastPulse >= this.pulseCount - 1 ? chain.moves : 0;
+      this.consecutiveWorldMoves.set(player, { moves, lastPulse: this.pulseCount });
+
+      const ordered = moves + 1;
       if (!staysPut && ordered > MAX_CONSECUTIVE_WORLD_MOVES) {
         this.reportStuckPlayer(player, move);
         continue;
@@ -1416,7 +1440,7 @@ export class GameEngine implements IEngineAPI {
       // spend a legitimate trapdoor's allowance on somebody else's typo. A
       // staysPut request answers moved and carried nobody either.
       if (result.status === 'moved' && !staysPut) {
-        this.consecutiveWorldMoves.set(player, ordered);
+        this.consecutiveWorldMoves.set(player, { moves: ordered, lastPulse: this.pulseCount });
       }
     }
   }

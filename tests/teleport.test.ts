@@ -1191,3 +1191,354 @@ export default {
     expect(logger.errors).toEqual([]);
   });
 });
+
+// When the count of consecutive world moves clears. It clears on a real step
+// the player took themselves, and when a pulse passes with no world move
+// requested for them. It does not clear on a failed move, a move to the room
+// the player already stands in, or another player's command — even one that
+// really relocates them.
+describe('what clears the count of consecutive world moves', () => {
+  const LIMIT_AND_ONE = 1 + WORLD_MOVE_LIMIT;
+
+  interface PolicyProbe extends Probe {
+    victimId: string;
+    // Room moves another player's command really carried out on the victim.
+    external: number;
+    // How many times the world's pulse hook has ordered something.
+    orders: number;
+    active: boolean;
+    teleportTo: string | undefined;
+    // A chain the hub's onEnter starts once, when armed.
+    armed: boolean;
+    // The hop count the moment a command really relocated its own caller.
+    hopsAtShove: number;
+  }
+
+  function policyProbe(): { key: string; probe: PolicyProbe } {
+    const { key, probe } = installProbe();
+    const extended = Object.assign(probe, {
+      victimId: '',
+      external: 0,
+      orders: 0,
+      active: false,
+      teleportTo: undefined as string | undefined,
+      armed: false,
+      hopsAtShove: -1,
+    });
+    return { key, probe: extended };
+  }
+
+  // A room that counts every onEnter and hands the player to the other room,
+  // stopping of its own accord at HOP_CAP so a bound that fails cannot hang.
+  function chainRoom(id: string, other: string, key: string, exits: string): string {
+    return roomSource(`
+      id: '${id}', name: '${id}', exits: ${exits},
+      onEnter(playerId, engine) {
+        const probe = globalThis['${key}'];
+        probe.hops += 1;
+        if (probe.hops >= ${HOP_CAP}) return;
+        engine.movePlayerTo(playerId, '${other}');
+      },
+    `);
+  }
+
+  // A room that only counts its arrivals.
+  function countingRoom(id: string, key: string): string {
+    return roomSource(`
+      id: '${id}', name: '${id}', exits: {},
+      onEnter() { globalThis['${key}'].hops += 1; },
+    `);
+  }
+
+  // One command, three things it can do to whoever it names (the caller when
+  // no name is given): ask for a missing exit, ask for the room they are in,
+  // or really relocate them to the other chain room.
+  function pokeCommand(key: string): string {
+    return `
+export default {
+  name: 'poke',
+  description: 'Does one thing to a player.',
+  usage: 'poke <missing|same|shove|walk> [name]',
+  execute(playerId, args, engine) {
+    const probe = globalThis['${key}'];
+    const target = args[1] === undefined ? engine.getPlayer(playerId) : engine.getPlayers().find((p) => p.username === args[1]);
+    if (target === undefined) return;
+    const here = engine.getPlayerRoomId(target.id);
+    if (args[0] === 'missing') engine.movePlayer(target.id, 'nowhere');
+    if (args[0] === 'same') engine.movePlayerTo(target.id, here);
+    if (args[0] === 'walk') engine.movePlayer(target.id, 'out');
+    if (args[0] === 'shove') {
+      probe.hopsAtShove = probe.hops;
+      const result = engine.movePlayerTo(target.id, here === 'ping' ? 'pong' : 'ping');
+      if (result.status === 'moved') probe.external += 1;
+    }
+  },
+};
+`;
+  }
+
+  function worldSource(key: string): string {
+    return `
+export default {
+  onPulse(pulse, engine) {
+    const probe = globalThis['${key}'];
+    if (probe.teleportTo !== undefined) {
+      const target = probe.teleportTo;
+      probe.teleportTo = undefined;
+      engine.movePlayerTo(probe.victimId, target);
+    }
+    if (!probe.active || probe.orders >= ${HOP_CAP}) return;
+    probe.orders += 1;
+    const here = engine.getPlayerRoomId(probe.victimId);
+    const real = () => engine.movePlayerTo(probe.victimId, here === 'a' ? 'b' : 'a');
+    if (probe.mode === 'every') real();
+    if (probe.mode === 'alternate') {
+      if (probe.orders % 2 === 1) real();
+      else engine.movePlayer(probe.victimId, 'nowhere');
+    }
+  },
+};
+`;
+  }
+
+  async function world(
+    key: string,
+    rooms: Record<string, string>,
+    withWorldHook = false,
+  ): Promise<string> {
+    const dir = await writeWorld({ hub: HUB_PLAIN, ...rooms });
+    await writeFile(join(dir, 'commands', 'poke.ts'), pokeCommand(key), 'utf8');
+    if (withWorldHook) {
+      await writeFile(join(dir, 'world.ts'), worldSource(key), 'utf8');
+    }
+    return dir;
+  }
+
+  // Runs `act` once per pulse for as long as the chain is alive, then lets a
+  // few more pulses pass so whatever is still in flight has landed.
+  async function actWhileChaining(
+    engine: GameEngine,
+    logger: RecordingLogger,
+    probe: Probe,
+    act: () => void,
+  ): Promise<void> {
+    const over = (): boolean => stuckReportsOf(logger).length > 0 || probe.hops >= HOP_CAP;
+    await waitUntil(() => engine.getPulseCount() > 0, 'the first pulse');
+    while (!over()) {
+      act();
+      const target = engine.getPulseCount() + 1;
+      await waitUntil(() => engine.getPulseCount() >= target || over(), 'the next pulse');
+    }
+    await pulses(engine, 5);
+  }
+
+  describe.each([
+    { what: 'a missing exit', input: 'poke missing' },
+    { what: 'the room they are already in', input: 'poke same' },
+  ])('the player\'s own command asking for $what', ({ input }) => {
+    it('does not extend a chain of world moves', async () => {
+      const { key, probe } = policyProbe();
+      const dir = await world(key, {
+        ping: chainRoom('ping', 'pong', key, `{ out: 'hub' }`),
+        pong: chainRoom('pong', 'ping', key, `{ out: 'hub' }`),
+      });
+      const { engine, logger, join } = await run(dir, 3);
+      const ada = await join('Ada');
+
+      expectMoved(engine.movePlayerTo(ada.id, 'ping'));
+      await actWhileChaining(engine, logger, probe, () => {
+        ada.client.send({ type: 'player:command', input });
+      });
+
+      expect(probe.hops).toBe(LIMIT_AND_ONE);
+      expect(stuckReportsOf(logger)).toHaveLength(1);
+    });
+  });
+
+  describe.each([
+    { what: 'a missing exit', input: 'poke missing Ada' },
+    { what: 'the room the victim is already in', input: 'poke same Ada' },
+  ])('another player\'s command asking for $what', ({ input }) => {
+    it('does not extend a chain of world moves', async () => {
+      const { key, probe } = policyProbe();
+      const dir = await world(key, {
+        ping: chainRoom('ping', 'pong', key, `{ out: 'hub' }`),
+        pong: chainRoom('pong', 'ping', key, `{ out: 'hub' }`),
+      });
+      const { engine, logger, join } = await run(dir, 3);
+      const ada = await join('Ada');
+      const bob = await join('Bob');
+
+      expectMoved(engine.movePlayerTo(ada.id, 'ping'));
+      await actWhileChaining(engine, logger, probe, () => {
+        bob.client.send({ type: 'player:command', input });
+      });
+
+      expect(probe.hops).toBe(LIMIT_AND_ONE);
+      expect(stuckReportsOf(logger)).toHaveLength(1);
+    });
+  });
+
+  it('is not cleared by another player\'s command that really relocates the victim', async () => {
+    const { key, probe } = policyProbe();
+    const dir = await world(key, {
+      ping: chainRoom('ping', 'pong', key, `{ out: 'hub' }`),
+      pong: chainRoom('pong', 'ping', key, `{ out: 'hub' }`),
+    });
+    const { engine, logger, join } = await run(dir, 3);
+    const ada = await join('Ada');
+    const bob = await join('Bob');
+
+    expectMoved(engine.movePlayerTo(ada.id, 'ping'));
+    await actWhileChaining(engine, logger, probe, () => {
+      bob.client.send({ type: 'player:command', input: 'poke shove Ada' });
+    });
+
+    // Every relocation is an onEnter, the command's included, so the world's
+    // own moves are what is left once the player's first step (one hop) and
+    // the relocations the command really carried out (probe.external) are
+    // taken off the hops the rooms counted.
+    const worldMoves = probe.hops - 1 - probe.external;
+    expect(worldMoves).toBe(WORLD_MOVE_LIMIT);
+    expect(stuckReportsOf(logger).length).toBeGreaterThan(0);
+  });
+
+  it('is cleared by the player\'s own command that walks them out, so a later chain gets the full allowance', async () => {
+    const { key, probe } = policyProbe();
+    // The hub starts the second chain from its own onEnter, once armed, so
+    // nothing but the walk stands between the two chains.
+    const hub = roomSource(`
+      id: 'hub', name: 'Hub', start: true, exits: {},
+      onEnter(playerId, engine) {
+        const probe = globalThis['${key}'];
+        if (!probe.armed) return;
+        probe.armed = false;
+        engine.movePlayerTo(playerId, 'ping');
+      },
+    `);
+    const dir = await world(key, {
+      hub,
+      ping: chainRoom('ping', 'pong', key, `{ out: 'hub' }`),
+      pong: chainRoom('pong', 'ping', key, `{ out: 'hub' }`),
+    });
+    const { engine, logger, join } = await run(dir, 3);
+    const ada = await join('Ada');
+
+    expectMoved(engine.movePlayerTo(ada.id, 'ping'));
+    await waitUntil(() => stuckReportsOf(logger).length > 0 || probe.hops >= HOP_CAP, 'the first chain to stop');
+    await pulses(engine, 3);
+    expect(probe.hops).toBe(LIMIT_AND_ONE);
+
+    probe.armed = true;
+    ada.client.send({ type: 'player:command', input: 'poke walk' });
+    await waitUntil(
+      () => stuckReportsOf(logger).length > 1 || probe.hops >= HOP_CAP,
+      'the second chain to stop',
+    );
+    await pulses(engine, 5);
+
+    // The full allowance again: exactly the limit's worth of world moves.
+    expect(probe.hops - LIMIT_AND_ONE).toBe(WORLD_MOVE_LIMIT);
+    expect(stuckReportsOf(logger)).toHaveLength(2);
+  });
+
+  it('is cleared by the player\'s own real step in the middle of a live chain, with no quiet pulse anywhere', async () => {
+    const { key, probe } = policyProbe();
+    const dir = await world(key, {
+      ping: chainRoom('ping', 'pong', key, `{ out: 'hub' }`),
+      pong: chainRoom('pong', 'ping', key, `{ out: 'hub' }`),
+    });
+    const { engine, logger, join } = await run(dir, 10);
+    const ada = await join('Ada');
+
+    expectMoved(engine.movePlayerTo(ada.id, 'ping'));
+    await waitUntil(() => probe.hops >= 20, 'the chain to be partway through its allowance');
+    // Her own command, outside any hook: ping to pong, or pong to ping.
+    ada.client.send({ type: 'player:command', input: 'poke shove' });
+    await waitUntil(
+      () => stuckReportsOf(logger).length > 0 || probe.hops >= HOP_CAP,
+      'the chain to be stopped or to reach the test cap',
+    );
+    await pulses(engine, 5);
+
+    // How this is counted. Every relocation is one onEnter, one hop. The
+    // command recorded the hop count just before its step, so hopsAtShove - 1
+    // world moves were carried out before it (the first hop is the player's
+    // own direct call), the step itself is one more hop, and every hop after
+    // that is a world move. The step landed in the room the pending request
+    // already asked for, which carries nobody and so adds no hop.
+    expect(probe.external).toBe(1);
+    expect(probe.hopsAtShove).toBeGreaterThanOrEqual(20);
+    expect(probe.hopsAtShove).toBeLessThan(WORLD_MOVE_LIMIT);
+    const worldMovesBefore = probe.hopsAtShove - 1;
+    const worldMovesAfter = probe.hops - probe.hopsAtShove - 1;
+
+    expect(worldMovesAfter).toBe(WORLD_MOVE_LIMIT);
+    expect(worldMovesBefore + worldMovesAfter).toBeGreaterThan(WORLD_MOVE_LIMIT);
+    expect(stuckReportsOf(logger)).toHaveLength(1);
+  });
+
+  it('clears after a quiet pulse, so a world teleport from a pulse hook lands from a room with no exits', async () => {
+    const { key, probe } = policyProbe();
+    const dir = await world(
+      key,
+      {
+        ping: chainRoom('ping', 'pong', key, '{}'),
+        pong: chainRoom('pong', 'ping', key, '{}'),
+      },
+      true,
+    );
+    const { engine, logger, join } = await run(dir, 3);
+    const ada = await join('Ada');
+    probe.victimId = ada.id;
+
+    expectMoved(engine.movePlayerTo(ada.id, 'ping'));
+    await waitUntil(() => stuckReportsOf(logger).length > 0 || probe.hops >= HOP_CAP, 'the chain to stop');
+    // The pulse after the refusal asks for nothing for this player.
+    await pulses(engine, 3);
+    const reportsBefore = stuckReportsOf(logger).length;
+
+    probe.teleportTo = 'hub';
+    await pulses(engine, 5);
+
+    expect(engine.getPlayerRoomId(ada.id)).toBe('hub');
+    expect(stuckReportsOf(logger)).toHaveLength(reportsBefore);
+  });
+
+  it('is not freed by its own refusals when a pulse hook orders a real move on every pulse', async () => {
+    const { key, probe } = policyProbe();
+    const dir = await world(key, { a: countingRoom('a', key), b: countingRoom('b', key) }, true);
+    const { engine, logger, join } = await run(dir, 3);
+    const ada = await join('Ada');
+    probe.victimId = ada.id;
+    Reflect.set(probe, 'mode', 'every');
+    probe.active = true;
+
+    await waitUntil(() => probe.hops >= WORLD_MOVE_LIMIT, 'the limit to be reached');
+    await pulses(engine, 3);
+    const stoppedIn = engine.getPlayerRoomId(ada.id);
+    await waitUntil(() => probe.orders >= HOP_CAP, 'the world to stop ordering');
+    await pulses(engine, 3);
+
+    // The player was relocated exactly the limit's worth, and nothing after.
+    expect(probe.hops).toBe(WORLD_MOVE_LIMIT);
+    expect(engine.getPlayerRoomId(ada.id)).toBe(stoppedIn);
+    expect(stuckReportsOf(logger).length).toBeGreaterThan(0);
+  });
+
+  it('is not freed by a failed request alternating with real moves from a pulse hook', async () => {
+    const { key, probe } = policyProbe();
+    const dir = await world(key, { a: countingRoom('a', key), b: countingRoom('b', key) }, true);
+    const { engine, logger, join } = await run(dir, 3);
+    const ada = await join('Ada');
+    probe.victimId = ada.id;
+    Reflect.set(probe, 'mode', 'alternate');
+    probe.active = true;
+
+    await waitUntil(() => probe.orders >= HOP_CAP, 'the world to stop ordering');
+    await pulses(engine, 3);
+
+    expect(probe.hops).toBe(WORLD_MOVE_LIMIT);
+    expect(stuckReportsOf(logger).length).toBeGreaterThan(0);
+  });
+});

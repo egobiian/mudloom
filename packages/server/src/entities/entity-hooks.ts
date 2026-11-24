@@ -25,6 +25,18 @@ export interface RunCommandOptions {
   logger: ILogger;
 }
 
+// Who typed the command now running, across its awaits too. A command receives
+// any player's id to act on, so this is what tells a player's own step from one
+// player moving another.
+const commandActor = new AsyncLocalStorage<string>();
+
+// Whether a move of this player is theirs. Outside any command nobody else is
+// acting for them, so a direct call from the code hosting the engine counts.
+export function isOwnAction(playerId: string): boolean {
+  const actor = commandActor.getStore();
+  return actor === undefined || actor === playerId;
+}
+
 export function runCommand(options: RunCommandOptions): void {
   const { command, playerId, args, input, engine, logger } = options;
 
@@ -51,7 +63,7 @@ export function runCommand(options: RunCommandOptions): void {
   let result: unknown;
 
   try {
-    result = command.execute(playerId, args, engine);
+    result = commandActor.run(playerId, () => command.execute(playerId, args, engine));
   } catch (error) {
     // A synchronous throw: a typo in one file of game/commands/, costing that
     // one command and nothing else.
