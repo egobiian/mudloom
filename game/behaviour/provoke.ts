@@ -1,5 +1,6 @@
 import type { IEnemyDef, IEngineAPI } from '@mudloom/shared';
 
+import caveRat from '../enemies/cave-rat.ts';
 import goblin from '../enemies/goblin.ts';
 
 // Whether a creature turns on somebody, written where that decision belongs.
@@ -34,9 +35,9 @@ import goblin from '../enemies/goblin.ts';
 
 // The world extending the contract for itself. IEnemyDef is what the loader
 // reads out of game/enemies/, and a definition is free to carry more than it:
-// the engine takes the id, the name, the room and the description, and a field
-// it was never told about goes untouched and unmentioned. It never learns a
-// reaction exists, and does not have to for one to run.
+// the engine takes the fields IEnemyDef declares, and a field it was never told
+// about goes untouched and unmentioned. It never learns a reaction exists, and
+// does not have to for one to run.
 //
 // Declared here rather than on the creature, because two files have to agree
 // about this shape — whoever writes a reaction, and this one, which calls it.
@@ -52,16 +53,16 @@ export interface IReactive extends IEnemyDef {
 }
 
 // The world's own enemies, as definitions rather than as the projections a
-// client receives: getRoom hands back an IEnemyPublic — a name, a description
-// and a kind — and a reaction was never going to be on it. The id that is on it
-// is the whole join between the two halves.
+// client receives: getRoom hands back an IEnemyPublic, and a reaction was never
+// going to be on it. Its protoId is the whole join between the two halves: its
+// id names one creature, and every creature from a definition shares a reaction.
 //
 // Named one at a time and not read off game/enemies/: that directory walk is
 // the engine's, and a second one here would be a loader to keep in step with
 // the first, disagreeing the first time only one of them was taught about a
 // file. The import going back the other way is type-only and erased before Node
 // sees it, so this is a plain edge and not a cycle.
-const enemies: readonly IEnemyDef[] = [goblin];
+const enemies: readonly IEnemyDef[] = [caveRat, goblin];
 
 // Sorted once, at load, into the ones that answer and the ones that stand
 // there. The predicate classifies rather than validates: an enemy without a
@@ -94,7 +95,7 @@ export function provoke(playerId: string, engine: IEngineAPI, action: string): v
   // standing in — which is what a walk of the map would have it do the day this
   // world has a second cave.
   for (const present of room.enemies) {
-    const reactive = reactions.get(present.id);
+    const reactive = reactions.get(present.protoId);
 
     if (reactive === undefined) {
       continue;

@@ -10,10 +10,10 @@ import { runHook } from './entity-hooks.js';
 import type { Item } from './Item.js';
 import type { NPC } from './NPC.js';
 
-// A room as the engine holds it: what the creator authored, plus who is
-// standing in it — the players, which is the one thing about a room that
-// changes while the game runs, and the characters, which their own definitions
-// placed here and nothing moves.
+// A room as the engine holds it: what the creator authored, plus who and what
+// is in it now — the players, the items on its floor, and the characters, which
+// start where their own definitions put them and which a world may move or take
+// out during a run.
 //
 // Internal to the server, and not exported from the package: the client only
 // ever sees the IRoomState that toState() builds.
@@ -35,11 +35,12 @@ export class Room {
   // no-op by construction. Ids, not players: there is no Player class yet.
   private readonly players = new Set<string>();
   // Who else stands here, and stored differently from the players above on
-  // purpose. A character's placement is declared by its own definition and the
-  // definition is the source of truth (§9.1), so these fill as the world loads
-  // and nothing ever takes from them again: none of what makes `players` a Set
-  // applies — nobody leaves mid-run, and no reconnect offers the same character
-  // a second time. A list fixed for the run is an array.
+  // purpose. A character's definition declares where it starts and is the source
+  // of truth (§9.1), so these fill as the world loads and change afterwards only
+  // when a world moves a character. Arrays rather than Sets because no reconnect
+  // offers the same character twice: WorldManager.moveCharacter is the one route
+  // between rooms, and it takes a character out of one before adding it to the
+  // next.
   //
   // Two lists rather than one, split where the character arrives instead of on
   // the way out: see addCharacter.
@@ -49,9 +50,9 @@ export class Room {
   // whose stored holder is this room. The engine deals them out once, at load,
   // and from then on this list is the record — a take edits it and writes the
   // change through, and nothing ever asks the store where an item is between
-  // boots. Not a Set like the players and not fixed like the characters,
-  // because two instances of one prototype are distinct objects that come and
-  // go: an array, removed from by id.
+  // boots. Not a Set like the players, because two instances of one prototype
+  // are distinct objects that come and go: an array, removed from by id, as the
+  // character lists are.
   private readonly items: Item[] = [];
   // The two hooks the definition declared, and the only part of a room that is
   // code rather than data. Private, unlike every field above: the room is what
@@ -136,6 +137,21 @@ export class Room {
     }
 
     this.npcs.push(character);
+  }
+
+  // By id, and through both lists because an id does not say which kind it
+  // names. Quiet on an id this room does not hold, as removeItem is.
+  removeCharacter(characterId: string): void {
+    const npcIndex = this.npcs.findIndex((npc) => npc.id === characterId);
+    if (npcIndex !== -1) {
+      this.npcs.splice(npcIndex, 1);
+      return;
+    }
+
+    const enemyIndex = this.enemies.findIndex((enemy) => enemy.id === characterId);
+    if (enemyIndex !== -1) {
+      this.enemies.splice(enemyIndex, 1);
+    }
   }
 
   // A fresh array each call, exactly as getPlayers() hands one back and for the

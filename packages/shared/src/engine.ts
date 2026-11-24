@@ -37,6 +37,19 @@ export interface MoveOptions {
   announce?: boolean;
 }
 
+// What became of an attempted movePlayerTo. The same answers as MoveResult
+// with one difference: no-room replaces no-exit, because there is no exit to
+// list. The target id names no room in this world, and that is a mistake in
+// whoever supplied the id, so it carries nothing for a player to act on.
+// no-player, broken-world and scheduled mean what they mean on MoveResult,
+// scheduled included: seen only by a hook, and nothing has moved yet.
+export type TeleportResult =
+  | { status: 'moved'; room: IRoomState }
+  | { status: 'no-room' }
+  | { status: 'no-player' }
+  | { status: 'broken-world' }
+  | { status: 'scheduled' };
+
 // What became of an attempted interaction. Two failures, not one boolean or
 // a nullable character, because each needs a different answer: not-found
 // carries present, the names of who is actually standing there, so a
@@ -84,13 +97,30 @@ export type DropResult =
   | { status: 'no-player' }
   | { status: 'broken-world' };
 
-// What became of an attempted setPlayerStats. no-target is a player who is
-// not connected; invalid-stats is a list the engine refused, and nothing was
+// What became of an attempted setPlayerStats or setCharacterStats. no-target
+// is a player who is not connected, or a character id the world does not
+// have; invalid-stats is a list the engine refused, and nothing was
 // changed.
 export type SetStatsResult =
   | { status: 'set' }
   | { status: 'no-target' }
   | { status: 'invalid-stats' };
+
+// What became of an attempted removeCharacter. Two failures, so a world can
+// tell a typo from a creature that is already gone: not-found is an id no
+// character in this world has; not-placed is a character that exists and is
+// already out of the world.
+export type RemoveCharacterResult =
+  | { status: 'removed' }
+  | { status: 'not-found' }
+  | { status: 'not-placed' };
+
+// What became of an attempted placeCharacter. not-found is an id no character
+// in this world has; no-room is a room id this world does not declare.
+export type PlaceCharacterResult =
+  | { status: 'placed' }
+  | { status: 'not-found' }
+  | { status: 'no-room' };
 
 // IEngineAPI is a surface of capabilities, not one method per shipped
 // command. It grows a method at a time, as the engine gains more to offer
@@ -129,6 +159,15 @@ export interface IEngineAPI {
   // of this would have to touch that bookkeeping itself, and keeping it
   // out of world-authored code is what this interface is for.
   movePlayer(playerId: string, direction: string, options?: MoveOptions): MoveResult;
+
+  // The same move, reached by room id instead of by walking an exit: a world
+  // uses it to send a defeated player to a respawn point, where no exit
+  // leads. From inside a hook it defers to the next pulse exactly as
+  // movePlayer does, and consecutive moves the world orders count against
+  // the same limit. Asking for the room the player already stands in
+  // answers moved with its state, runs no hooks and notifies nobody, since
+  // nothing changed. MoveOptions means what it means for movePlayer.
+  movePlayerTo(playerId: string, roomId: string, options?: MoveOptions): TeleportResult;
 
   // The whole interaction: resolving target against who is actually in the
   // player's room, then running the world's own hook for what that
@@ -170,6 +209,48 @@ export interface IEngineAPI {
   // may set a value on every pulse without writing on every pulse, and a
   // crash can lose the changes of the last interval.
   setPlayerValue(playerId: string, key: string, value: JsonValue): SetValueResult;
+
+  // A character is an NPC or an enemy, addressed by its id. Values are
+  // opaque to the engine, the same as a player's: the world keys and shapes
+  // them, and this is where it keeps something like a creature's current
+  // hit points. Undefined for an unknown character and for a key that was
+  // never set. What comes back is frozen.
+  getCharacterValue(characterId: string, key: string): JsonValue | undefined;
+
+  // no-target for an unknown character, invalid-key for a blank key,
+  // invalid-value for something that is not JSON or whose expanded JSON
+  // exceeds 64 KiB. The check runs at runtime because world files run
+  // type-stripped. Unlike player values these are never stored: characters
+  // are authored, so their values live in memory and start empty on every
+  // run of the engine.
+  setCharacterValue(characterId: string, key: string, value: JsonValue): SetValueResult;
+
+  // The room a character currently stands in, by id. Undefined for an unknown
+  // character and for one currently out of the world.
+  getCharacterRoomId(characterId: string): string | undefined;
+
+  // Takes a character out of the world. It stops appearing in getRoom and
+  // cannot be interacted with, but its values are kept, so a world can read
+  // them or bring it back. Clients in its room receive the updated room.
+  // Takes effect immediately, including from inside a hook: unlike a player's
+  // move there is no step in progress for it to wait on. It lasts for the
+  // current run only, since every run of the engine starts with each
+  // character back where its definition put it.
+  removeCharacter(characterId: string): RemoveCharacterResult;
+
+  // Puts a character in a room, including one that was removed. A character
+  // already in another room moves there, and each room that changed is sent
+  // its updated state. Placing it in the room it already stands in changes
+  // nothing and notifies nobody. Immediate and per-run, the same as
+  // removeCharacter.
+  placeCharacter(characterId: string, roomId: string): PlaceCharacterResult;
+
+  // The list replaces what the character shows, and an empty list clears it.
+  // no-target for an unknown character; invalid-stats under the same rules
+  // as setPlayerStats. A character out of the world keeps the list and shows
+  // it when placed again, with nothing sent meanwhile. Stats are not stored
+  // and start empty on every run of the engine.
+  setCharacterStats(characterId: string, stats: readonly IStat[]): SetStatsResult;
 
   // The list replaces the whole of what that player's client holds, and an
   // empty list is valid: it clears it. no-target for a player who is not

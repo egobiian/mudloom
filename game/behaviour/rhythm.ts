@@ -15,9 +15,10 @@
 // slow the engine down and the whole world slows together, still in step with
 // itself, because nothing here was written in seconds.
 //
-// One period so far. A world wanting several writes several, and each is a
-// line: combat rounds, a wandering trader, a season turning all count off the
-// same number, and completesPeriod answers for whichever is being asked about.
+// Two periods so far, the tick and the combat round. A world wanting more writes
+// more, and each is a line: a wandering trader, a season turning all count off
+// the same number, and completesPeriod answers for whichever is being asked
+// about.
 
 // The long period of this world, the one a MUD traditionally calls a tick. 120
 // pulses is thirty seconds at the engine's default rate: long enough that
@@ -25,6 +26,11 @@
 // short enough to land while a player who stopped to look around is still
 // standing there.
 export const TICK_PULSES = 120;
+
+// One exchange of blows. 8 pulses is two seconds at the engine's default rate:
+// quick enough that a fight has a pulse of its own, slow enough to read each
+// line and decide whether to stay.
+export const ROUND_PULSES = 8;
 
 // Against the engine's count rather than a tally of our own. A room keeping its
 // own would start counting from the first pulse it saw and drift away from

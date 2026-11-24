@@ -1,6 +1,6 @@
 import type { ICommandDef } from '@mudloom/shared';
 
-import { reportMove } from '../behaviour/movement.ts';
+import { step } from '../behaviour/movement.ts';
 
 // Movement with the direction as an argument, beside the eight compass files
 // that carry theirs in the name. Both spellings are here because players use
@@ -28,8 +28,7 @@ const go: ICommandDef = {
       return;
     }
 
-    const result = engine.movePlayer(playerId, direction, { announce: true });
-    reportMove(playerId, direction, result, engine);
+    step(playerId, direction, engine);
   },
 };
 

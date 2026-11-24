@@ -65,6 +65,9 @@ export interface ConnectionHandlerOptions {
   // runs against the engine. No room in the signature, because the hook is about
   // the world and the player entering it rather than about where they stand.
   runJoinHook: (playerId: string) => void;
+  // The world's own onPlayerLeave, withheld and shaped like the one above. Named
+  // apart from runLeaveHook, which is the room's.
+  runPlayerLeaveHook: (playerId: string) => void;
   // The inventory mirror changing hands, in both directions. A Player object
   // lives exactly as long as its session, while the item instances a player
   // holds outlive every session — so the engine keeps the inventories of
@@ -105,6 +108,7 @@ export class ConnectionHandler {
   private readonly runEnterHook: (room: Room, playerId: string) => void;
   private readonly runLeaveHook: (room: Room, playerId: string) => void;
   private readonly runJoinHook: (playerId: string) => void;
+  private readonly runPlayerLeaveHook: (playerId: string) => void;
   private readonly attachInventory: (player: Player) => void;
   private readonly detachInventory: (player: Player) => void;
   private readonly flushPlayerValues: (playerId: string) => void;
@@ -161,6 +165,11 @@ export class ConnectionHandler {
   // which may be a later turn. Weak, so that a mark cannot outlive the Player it
   // is on and nothing has to remember to remove it when a session ends.
   private readonly ending = new WeakSet<Player>();
+  // The sessions whose onPlayerJoin has run, which are the only ones owed an
+  // onPlayerLeave: a world never cleans up after a player it did not set up. On
+  // the Player, which a takeover keeps and a new session does not share, and weak
+  // for the reason `ending` is.
+  private readonly joinHookRan = new WeakSet<Player>();
   // Set once and never unset, because a handler lasts one run: the next start()
   // builds another. From here on no disconnect is held, since there would be no
   // pulse left to expire it and no write queue left to record it.
@@ -176,6 +185,7 @@ export class ConnectionHandler {
     this.runEnterHook = options.runEnterHook;
     this.runLeaveHook = options.runLeaveHook;
     this.runJoinHook = options.runJoinHook;
+    this.runPlayerLeaveHook = options.runPlayerLeaveHook;
     this.attachInventory = options.attachInventory;
     this.detachInventory = options.detachInventory;
     this.flushPlayerValues = options.flushPlayerValues;
@@ -425,7 +435,7 @@ export class ConnectionHandler {
   // it would produce a disconnected() to act on, and closing it could cut a wire
   // that now carries somebody else. Their session is finished here instead.
   //
-  // The check before the close covers the remaining case: an onLeave calling
+  // The check before the close covers the remaining case: a leave hook calling
   // quit while its own hold is being expired. The hold is gone by then, the
   // teardown is already running, and the connection is just as dead, so there
   // is nothing left to do. A live connection is still indexed, including one
@@ -445,9 +455,9 @@ export class ConnectionHandler {
 
   // The first thing a stopping engine does to its sessions, ahead of closing the
   // transports. Held sessions have no connection for a transport to close, so
-  // nothing else would run their onLeave or write their last_seen_at and values
-  // while the queue can still take them. The flag goes first, so a leave hook
-  // that drops somebody during this walk cannot start a new hold behind it.
+  // nothing else would run their leave hooks or write their last_seen_at and
+  // values while the queue can still take them. The flag goes first, so a leave
+  // hook that drops somebody during this walk cannot start a new hold behind it.
   beginShutdown(): void {
     this.shuttingDown = true;
 
@@ -462,12 +472,12 @@ export class ConnectionHandler {
   // world: the rooms outlive the transport, and a room still holding yesterday's
   // occupants would greet the next session with a crowd of ghosts.
   //
-  // No onLeave, unlike the teardown below. beginShutdown() has already finished
-  // every held session and closing the transport ends every connection, so a
-  // player who was in the world has already left through one of those two paths
-  // with their room told and their hook run; whatever this still finds is the
-  // residue of a server stopping, and a server stopping is not somebody walking
-  // out of a room (§8.1).
+  // No leave hook, unlike the teardown below. beginShutdown() has already
+  // finished every held session and closing the transport ends every connection,
+  // so a player who was in the world has already left through one of those two
+  // paths with their room told and their hooks run; whatever this still finds is
+  // the residue of a server stopping, and a server stopping is not somebody
+  // walking out of a room (§8.1).
   clear(): void {
     for (const player of this.byPlayerId.values()) {
       this.roomOf(player)?.removePlayer(player.id);
@@ -731,6 +741,10 @@ export class ConnectionHandler {
     // The world's before the room's, so that an onEnter reads whatever state
     // onPlayerJoin initialized. Here and not in takeOver(), because a player
     // reclaiming their own session never left.
+    //
+    // Marked first, so a hook that throws or ends its own session from inside
+    // still counts as having run: it may have set up state before it stopped.
+    this.joinHookRan.add(player);
     this.runJoinHook(player.id);
 
     // The join hook can end this session: it can reach the quit command through
@@ -963,19 +977,28 @@ export class ConnectionHandler {
   // Apart from noticing a dead connection, because this is the one path that
   // ends a session, whatever triggered it.
   private finishSession(player: Player): void {
-    // Read before the leave hook runs, so a hook cannot change which entry is
+    // Read before the leave hooks run, so a hook cannot change which entry is
     // deleted below.
     const connection = player.connection;
 
     const room = this.roomOf(player);
-    if (room !== undefined) {
-      // Before any part of the departure, and the three indexes below are
-      // cleared after this whole block for the same reason: the player is still
-      // in the occupant list and still reachable by id, so a hook that asks the
-      // engine where they are is answered with this room rather than with
-      // nothing (§8.1).
-      this.runLeaveHook(room, player.id);
 
+    // Before any part of the departure, and the three indexes below are cleared
+    // after it for the same reason: the player is still in the occupant list and
+    // still reachable by id, so a hook that asks the engine where they are is
+    // answered with this room rather than with nothing (§8.1).
+    if (room !== undefined) {
+      this.runLeaveHook(room, player.id);
+    }
+
+    // Outside that check, because a player standing in a room the world no longer
+    // declares is leaving too. The mark is consumed before the call, so nothing
+    // the hook reaches, quit included, can run it a second time.
+    if (this.joinHookRan.delete(player)) {
+      this.runPlayerLeaveHook(player.id);
+    }
+
+    if (room !== undefined) {
       room.removePlayer(player.id);
       // Nobody left out: the line above took the leaver out of the occupant
       // list, so the fan-out already reaches exactly the people staying. No
@@ -991,17 +1014,17 @@ export class ConnectionHandler {
     this.byPlayerId.delete(player.id);
     this.byFoldedName.delete(player.username.toLowerCase());
 
-    // After the leave hook above, which still read a carried inventory, and
+    // After the leave hooks above, which still read a carried inventory, and
     // before the Player object goes out of reach with the indexes: the items
     // it holds mirror rows that still name this player, so they go back to the
     // engine's keeping rather than out with the session.
     this.detachInventory(player);
 
-    // Outside the room block above, so a player standing in a room the world no
-    // longer declares still has their values saved, and after the leave hook
-    // inside it, so whatever an onLeave set goes out with the rest. A player who
-    // reconnected never reaches here: a takeover removed the old connection from
-    // the index and cleared any hold first, because they have not left.
+    // Whether or not they stand in a room the world still declares, and after
+    // both leave hooks, so whatever either one set goes out with the rest. A
+    // player who reconnected never reaches here: a takeover removed the old
+    // connection from the index and cleared any hold first, because they have
+    // not left.
     this.flushPlayerValues(player.id);
 
     // The last thing the record hears about this session, and the reason it is

@@ -14,6 +14,7 @@ import type { IEnemyPublic, INPCPublic, WelcomePayload } from '@mudloom/shared';
 import { Enemy } from '../packages/server/src/entities/Enemy.ts';
 import { Room } from '../packages/server/src/entities/Room.ts';
 import { GameEngine } from '../packages/server/src/engine/GameEngine.ts';
+import { WorldManager } from '../packages/server/src/world/WorldManager.ts';
 import type { ILogger } from '../packages/server/src/logging/logger.ts';
 import type { ServerMessage } from '../packages/server/src/net/transport.ts';
 // Every engine in this file gets its own in-memory database: isolation with
@@ -74,6 +75,7 @@ describe('Enemy', () => {
       id: 'goblin',
       name: 'Goblin',
       kind: 'enemy',
+      protoId: 'goblin',
       description: 'A crouched shape at the edge of the light.',
     });
     expect('health' in projected).toBe(false);
@@ -170,6 +172,7 @@ describe('a throwaway world loading an enemy extended with fields of its own', (
         id: 'goblin',
         name: 'Goblin',
         kind: 'enemy',
+        protoId: 'goblin',
         description: 'A crouched shape at the edge of the light.',
       },
     ]);
@@ -355,6 +358,169 @@ describe("the shipped world's own reaction, wired through provoke()", () => {
       // whether the try block returned normally or threw.
       Math.random = originalRandom;
     }
+  });
+});
+
+// Drives WorldManager directly on real throwaway files: the refusal under test
+// is a throw from loadEnemies, which a whole engine would only wrap. Values are
+// spelled as expressions because the world file is source text, so NaN and
+// Infinity reach the loader exactly as a creator would have written them.
+describe('enemy health and damage validation at load', () => {
+  const dirs: string[] = [];
+
+  afterAll(async () => {
+    await Promise.all(dirs.map((dir) => rm(dir, { recursive: true, force: true })));
+  });
+
+  // A fresh directory per call, because Node caches imports by URL and every
+  // case has to be imported for real.
+  async function makeWorld(
+    characterDir: 'enemies' | 'npcs',
+    fields: readonly string[],
+  ): Promise<{ world: WorldManager; characterPath: string; file: string }> {
+    const dir = await mkdtemp(join(tmpdir(), 'mudloom-enemy-numbers-'));
+    dirs.push(dir);
+
+    const roomsPath = join(dir, 'rooms');
+    const characterPath = join(dir, characterDir);
+    await mkdir(roomsPath);
+    await mkdir(characterPath);
+    await writeFile(
+      join(roomsPath, 'cave.ts'),
+      "export default { id: 'cave', name: 'Cave', start: true, exits: {} };\n",
+      'utf8',
+    );
+
+    const file = join(characterPath, 'goblin.ts');
+    await writeFile(
+      file,
+      [
+        'export default {',
+        "  id: 'goblin',",
+        "  name: 'Goblin',",
+        "  room: 'cave',",
+        ...fields.map((field) => `  ${field},`),
+        '};',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const world = new WorldManager();
+    await world.loadRooms(roomsPath);
+    return { world, characterPath, file };
+  }
+
+  async function loadError(promise: Promise<unknown>): Promise<Error> {
+    try {
+      await promise;
+    } catch (error) {
+      if (error instanceof Error) {
+        return error;
+      }
+      throw error;
+    }
+    throw new Error('Expected loadEnemies to throw, but it resolved.');
+  }
+
+  function enemiesIn(world: WorldManager): readonly unknown[] {
+    const room = world.getRoom('cave');
+    if (room === undefined) {
+      throw new Error('Expected the cave to have loaded.');
+    }
+    return room.getEnemies();
+  }
+
+  const badHealth: ReadonlyArray<readonly [string, string]> = [
+    ['0', '0'],
+    ['a negative number', '-5'],
+    ['NaN', 'NaN'],
+    ['Infinity', 'Infinity'],
+    ['-Infinity', '-Infinity'],
+    ['a string', "'20'"],
+    ['null', 'null'],
+  ];
+
+  const badDamage: ReadonlyArray<readonly [string, string]> = [
+    ['a negative number', '-1'],
+    ['NaN', 'NaN'],
+    ['Infinity', 'Infinity'],
+    ['a string', "'4'"],
+    ['null', 'null'],
+  ];
+
+  const refusals: ReadonlyArray<readonly [string, string, string]> = [
+    ...badHealth.map(([label, expr]) => ['health', label, expr] as const),
+    ...badDamage.map(([label, expr]) => ['damage', label, expr] as const),
+  ];
+
+  it.each(refusals)(
+    'refuses an enemy whose %s is %s, naming the file, the id and the field',
+    async (field, _label, expression) => {
+      const { world, characterPath, file } = await makeWorld('enemies', [`${field}: ${expression}`]);
+
+      const error = await loadError(world.loadEnemies(characterPath));
+
+      expect(error.message).toContain(file);
+      expect(error.message).toContain('goblin');
+      expect(error.message).toContain(field);
+    },
+  );
+
+  it.each(refusals)(
+    'does not place an enemy whose %s is %s',
+    async (field, _label, expression) => {
+      const { world, characterPath } = await makeWorld('enemies', [`${field}: ${expression}`]);
+
+      await loadError(world.loadEnemies(characterPath));
+
+      expect(enemiesIn(world)).toEqual([]);
+    },
+  );
+
+  it('accepts an enemy with neither health nor damage', async () => {
+    const { world, characterPath } = await makeWorld('enemies', []);
+
+    await world.loadEnemies(characterPath);
+
+    expect(enemiesIn(world)).toHaveLength(1);
+  });
+
+  it('accepts a damage of 0', async () => {
+    const { world, characterPath } = await makeWorld('enemies', ['health: 20', 'damage: 0']);
+
+    await world.loadEnemies(characterPath);
+
+    expect(enemiesIn(world)).toHaveLength(1);
+  });
+
+  it('accepts a fractional health', async () => {
+    const { world, characterPath } = await makeWorld('enemies', ['health: 0.5', 'damage: 1.5']);
+
+    await world.loadEnemies(characterPath);
+
+    expect(enemiesIn(world)).toHaveLength(1);
+  });
+
+  it('treats health: undefined as absent', async () => {
+    const { world, characterPath } = await makeWorld('enemies', [
+      'health: undefined',
+      'damage: undefined',
+    ]);
+
+    await world.loadEnemies(characterPath);
+
+    expect(enemiesIn(world)).toHaveLength(1);
+  });
+
+  it('still loads an NPC carrying a bad health, since only enemies are checked', async () => {
+    const { world, characterPath } = await makeWorld('npcs', ['health: -1']);
+
+    await world.loadNPCs(characterPath);
+
+    const room = world.getRoom('cave');
+    expect(room?.getNPCs()).toHaveLength(1);
+    expect(room?.getEnemies()).toEqual([]);
   });
 });
 

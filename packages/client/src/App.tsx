@@ -1,9 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
 import type {
+  CharacterStatsPayload,
   ChatMessage,
   GameOutput,
+  IEnemyPublic,
   IItemPublic,
+  INPCPublic,
   IPlayerPublic,
   IRoomState,
   IStat,
@@ -25,6 +28,23 @@ import type { VisitedRoom } from './components/Minimap.js';
 import { RoomPanel } from './components/RoomPanel.js';
 import { Sidebar } from './components/Sidebar.js';
 import { useSocket } from './hooks/useSocket.js';
+
+// A copy of the character with its stats replaced. Overloaded so that each of
+// the room's two lists gets its own type back.
+function withStats(character: INPCPublic, stats: IStat[]): INPCPublic;
+function withStats(character: IEnemyPublic, stats: IStat[]): IEnemyPublic;
+function withStats(
+  character: INPCPublic | IEnemyPublic,
+  stats: IStat[],
+): INPCPublic | IEnemyPublic {
+  const next = { ...character };
+  if (stats.length > 0) {
+    next.stats = stats;
+  } else {
+    delete next.stats;
+  }
+  return next;
+}
 
 export default function App() {
   const { socket, connected } = useSocket();
@@ -223,6 +243,33 @@ export default function App() {
       setStats(next);
     };
 
+    // Patches one character's stats in the room held. Searched in both lists
+    // by id, since the payload does not say which kind it is. An empty list
+    // drops the key rather than storing [], because absent is how the contract
+    // says "none". Nobody held, or nobody matching (a late message for someone
+    // who has already left), returns the same state so React skips the render.
+    const handleCharacterStats = (payload: CharacterStatsPayload): void => {
+      setRoom((previous) => {
+        if (previous === undefined) {
+          return previous;
+        }
+        const isNpc = previous.npcs.some((npc) => npc.id === payload.characterId);
+        const isEnemy = previous.enemies.some((enemy) => enemy.id === payload.characterId);
+        if (!isNpc && !isEnemy) {
+          return previous;
+        }
+        return {
+          ...previous,
+          npcs: previous.npcs.map((npc) =>
+            npc.id === payload.characterId ? withStats(npc, payload.stats) : npc,
+          ),
+          enemies: previous.enemies.map((enemy) =>
+            enemy.id === payload.characterId ? withStats(enemy, payload.stats) : enemy,
+          ),
+        };
+      });
+    };
+
     // The other half of §6.3: everybody who did not move patches their own
     // occupant list from a notification. The same notification also becomes a
     // log line, built in ChatLog rather than here — turning it into a sentence
@@ -257,6 +304,7 @@ export default function App() {
     socket.on('room:update', handleRoomUpdate);
     socket.on('inventory:update', handleInventory);
     socket.on('player:stats', handleStats);
+    socket.on('character:stats', handleCharacterStats);
     socket.on('room:playerJoined', handleJoined);
     socket.on('room:playerLeft', handleLeft);
 
@@ -271,6 +319,7 @@ export default function App() {
       socket.off('room:update', handleRoomUpdate);
       socket.off('inventory:update', handleInventory);
       socket.off('player:stats', handleStats);
+      socket.off('character:stats', handleCharacterStats);
       socket.off('room:playerJoined', handleJoined);
       socket.off('room:playerLeft', handleLeft);
     };

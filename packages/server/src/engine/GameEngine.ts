@@ -15,9 +15,12 @@ import type {
   JsonValue,
   MoveOptions,
   MoveResult,
+  PlaceCharacterResult,
+  RemoveCharacterResult,
   SetStatsResult,
   SetValueResult,
   TakeResult,
+  TeleportResult,
 } from '@mudloom/shared';
 import { matchByName } from '@mudloom/shared';
 
@@ -30,6 +33,7 @@ import { createWho } from '../commands/session/who.js';
 import { isHookRunning } from '../entities/entity-hooks.js';
 import { Item } from '../entities/Item.js';
 import type { Player } from '../entities/Player.js';
+import type { Room } from '../entities/Room.js';
 import type { ILogger } from '../logging/logger.js';
 import { consoleLogger } from '../logging/logger.js';
 import { ConnectionHandler } from '../net/ConnectionHandler.js';
@@ -121,13 +125,12 @@ export interface GameEngineConfig {
 }
 
 // A move a hook asked for, waiting for the pulse that will carry it out. The
-// three arguments as they were given and not a destination worked out in
-// advance: a pulse is a whole beat away, in which the player may disconnect or
-// be moved somewhere else entirely, so what is replayed is the request and the
-// room it leads to is decided when it runs.
-interface ScheduledMove {
+// arguments as they were given and not a destination worked out in advance: a
+// pulse is a whole beat away, in which the player may disconnect or be moved
+// somewhere else entirely, so what is replayed is the request, and whether it
+// leads anywhere is decided when it runs.
+interface ScheduledRequest {
   playerId: string;
-  direction: string;
   // Required, with the undefined in the type rather than in the question mark.
   // Under exactOptionalPropertyTypes an absent property and one holding
   // undefined are different things, and this has to carry the argument exactly
@@ -136,6 +139,18 @@ interface ScheduledMove {
   // conditional spread to build.
   options: MoveOptions | undefined;
 }
+
+interface ScheduledExitMove extends ScheduledRequest {
+  kind: 'exit';
+  direction: string;
+}
+
+interface ScheduledRoomMove extends ScheduledRequest {
+  kind: 'room';
+  roomId: string;
+}
+
+type ScheduledMove = ScheduledExitMove | ScheduledRoomMove;
 
 export class GameEngine implements IEngineAPI {
   private readonly name: string;
@@ -671,10 +686,13 @@ export class GameEngine implements IEngineAPI {
       runLeaveHook: (room, playerId) => {
         room.runLeaveHook(playerId, this, this.logger);
       },
-      // Closed over this engine for the same reason, and landing on the world
-      // manager's own method, which is the one route to this hook's containment.
+      // Closed over this engine for the same reason, each landing on the world
+      // manager's own method, which is the one route to that hook's containment.
       runJoinHook: (playerId) => {
         this.world.runJoinHook(playerId, this, this.logger);
+      },
+      runPlayerLeaveHook: (playerId) => {
+        this.world.runPlayerLeaveHook(playerId, this, this.logger);
       },
       // The inventory mirror changing hands at the two edges of a session.
       // Closures over offlineInventories rather than the map itself, for the
@@ -724,6 +742,13 @@ export class GameEngine implements IEngineAPI {
     // pulses its last run reached, which is a fact worth reading, and the next
     // start() is what discards it.
     this.pulseCount = 0;
+
+    // Here rather than in stop(), because the leave hooks stop() runs may still
+    // set a value, publish stats or move a character, and those belong to the
+    // run that is ending. Before the timer below, so no hook of this run can see
+    // any of them.
+    this.world.clearCharacterRuntimeState();
+    this.world.restoreCharacterPlacement();
 
     // Started on the same synchronous stretch as the flag above and cleared by
     // the same stop(), which is the whole of why there can never be two. The
@@ -924,8 +949,8 @@ export class GameEngine implements IEngineAPI {
 
     // After the teardown above rather than beside the clearInterval at the top,
     // because that teardown can still add to this: ending the held sessions and
-    // closing the transport each run the room's onLeave for whoever they end,
-    // and a hook that moves the player schedules like any other. Emptied for the
+    // closing the transport each run the leave hooks of whoever they end, and a
+    // hook that moves the player schedules like any other. Emptied for the
     // reason the occupant lists are — the loop that would have drained these
     // was stopped at the top of this method, so what is left is work nothing
     // will ever run, naming players who are already gone. Carried across, the
@@ -934,13 +959,13 @@ export class GameEngine implements IEngineAPI {
 
     // Every value still unsaved, on the last turn the queue will accept it. Here
     // and not beside the timer at the top, because ending the held sessions and
-    // closing the transports ran every onLeave above, and any of them may have
+    // closing the transports ran every leave hook above, and any of them may have
     // set a value.
     this.flushDirtyValues();
 
     // Drained here, after everything above that could still add to it and before
-    // the stores close under it. Every session has ended by now, each through a
-    // room's onLeave, and what a hook does is the world's business — so this is
+    // the stores close under it. Every session has ended by now, each through its
+    // leave hooks, and what a hook does is the world's business — so this is
     // the last moment at which a write can arrive. A queue abandoned instead
     // would lose a change a player was already told about, and one drained after
     // the close would fail every write it was holding.
@@ -1060,7 +1085,7 @@ export class GameEngine implements IEngineAPI {
     // the two, because there is nothing to pick: it is the same call, and
     // where it was made from is the answer.
     if (isHookRunning()) {
-      this.scheduledMoves.push({ playerId, direction, options });
+      this.scheduledMoves.push({ kind: 'exit', playerId, direction, options });
       // The status and nothing else, because nothing has happened yet. A room
       // here would have to be the one they are standing in, which is precisely
       // the answer that went stale between being handed over and being read.
@@ -1148,10 +1173,86 @@ export class GameEngine implements IEngineAPI {
       return { status: 'broken-world' };
     }
 
-    // Below every failure above and above every change below, which is both
-    // halves of when a farewell is owed: the move is certain from here, so a
-    // no-exit or a dangling exit never says goodbye for a player who did not
-    // go, and nothing has moved yet, so the hook still finds them in the
+    const room = this.relocate(connections, player, origin, destination, options);
+
+    return { status: 'moved', room };
+  }
+
+  // movePlayer's division of labour for a destination named by id: the deferral
+  // and the reset are decided here, and the move itself is performTeleport's, so
+  // the drain can carry one out without being read as the player acting.
+  movePlayerTo(playerId: string, roomId: string, options?: MoveOptions): TeleportResult {
+    if (isHookRunning()) {
+      this.scheduledMoves.push({ kind: 'room', playerId, roomId, options });
+      return { status: 'scheduled' };
+    }
+
+    // No hook is on the stack, so this is the player's own action, and it clears
+    // the count on the call for the reason movePlayer gives: what matters is
+    // where the call came from, not whether it went anywhere.
+    const player = this.connections?.getPlayer(playerId);
+    if (player !== undefined) {
+      this.consecutiveWorldMoves.delete(player);
+    }
+
+    return this.performTeleport(playerId, roomId, options);
+  }
+
+  private performTeleport(playerId: string, roomId: string, options?: MoveOptions): TeleportResult {
+    const connections = this.connections;
+
+    // The same single answer performMove gives for a session that ended and for
+    // an engine that is not started.
+    const player = connections?.getPlayer(playerId);
+    if (connections === undefined || player === undefined) {
+      return { status: 'no-player' };
+    }
+
+    const originId = player.currentRoomId;
+    const origin = originId === undefined ? undefined : this.world.getRoom(originId);
+    if (origin === undefined) {
+      this.logger.error('Cannot move a player who is not in a room this world declares', {
+        player: player.username,
+        room: originId,
+      });
+      return { status: 'broken-world' };
+    }
+
+    // Not logged, unlike the case above: this answer goes to whoever supplied
+    // the id, and they are the one who can act on it. The drain logs it for a
+    // scheduled move, which has nobody left to answer.
+    const destination = this.world.getRoom(roomId);
+    if (destination === undefined) {
+      return { status: 'no-room' };
+    }
+
+    // Nothing changes, so nothing is owed: no hook, no write, no notice, and no
+    // announce even if one was asked for, because the client already holds this
+    // room and naming it again would read as an arrival that did not happen.
+    if (destination === origin) {
+      return { status: 'moved', room: connections.stateOf(origin) };
+    }
+
+    const room = this.relocate(connections, player, origin, destination, options);
+
+    return { status: 'moved', room };
+  }
+
+  // The steps of a move that do not depend on how the destination was chosen,
+  // which is why they stand apart from what performMove and performTeleport each
+  // validate. The handler is a parameter because the caller has already narrowed
+  // it. Answers with the state it sent, leaving the result type to the caller.
+  private relocate(
+    connections: ConnectionHandler,
+    player: Player,
+    origin: Room,
+    destination: Room,
+    options: MoveOptions | undefined,
+  ): IRoomState {
+    // Past every failure the caller answers and above every change below, which
+    // is both halves of when a farewell is owed: the move is certain from here,
+    // so a refused move never says goodbye for a player who did not go, and
+    // nothing has moved yet, so the hook still finds them in the
     // origin's occupant list, which is where a room's messages find them
     // (§8.1).
     origin.runLeaveHook(player.id, this, this.logger);
@@ -1160,15 +1261,15 @@ export class GameEngine implements IEngineAPI {
     destination.addPlayer(player.id);
     player.currentRoomId = destination.id;
 
-    // Below the three lines that moved them and below every failure above, so
-    // only a move that actually happened is written: a no-exit or a dangling
-    // exit left the player where they were, and a row saying otherwise would
-    // put them through a wall at the next start.
+    // Below the three lines that moved them and past every failure the caller
+    // answers, so only a move that actually happened is written: a refused move
+    // left the player where they were, and a row saying otherwise would put them
+    // through a wall at the next start.
     //
-    // Queued rather than awaited, because this method is synchronous by
-    // contract and every command in game/ depends on that. What it costs is
-    // named in WriteQueue's own comment: a failure here is logged with the two
-    // ids, and until the next start memory and storage disagree about one room.
+    // Queued rather than awaited, because a move is synchronous by contract and
+    // every command in game/ depends on that. What it costs is named in
+    // WriteQueue's own comment: a failure here is logged with the two ids, and
+    // until the next start memory and storage disagree about one room.
     this.writes?.enqueue(
       'players.setRoom',
       { player: player.id, room: destination.id },
@@ -1231,7 +1332,7 @@ export class GameEngine implements IEngineAPI {
     // narrating after this line, and no command could put itself in front of it.
     destination.runEnterHook(player.id, this, this.logger);
 
-    return { status: 'moved', room };
+    return room;
   }
 
   // Everything the hooks of one pulse asked for, carried out at the start of
@@ -1259,6 +1360,14 @@ export class GameEngine implements IEngineAPI {
         continue;
       }
 
+      // Whether this asks for the room the player is already in, read now
+      // because an earlier move in this same drain may have just put them there.
+      // Such a request runs no hook, so no chain can grow from it: it neither
+      // spends the count nor is refused by it. Room moves only, because an exit
+      // leading back to its own room does run its hooks, and a self-loop that
+      // stopped counting would never be stopped.
+      const staysPut = move.kind === 'room' && move.roomId === player.currentRoomId;
+
       // What this move would make it. Refused here rather than where the hook
       // asked, and for the same reason the destination is worked out here: this
       // is where the move is, and the state a pulse-old request was made
@@ -1269,77 +1378,152 @@ export class GameEngine implements IEngineAPI {
       //
       // Only the world's moves are counted, so the player is never the one
       // refused: somebody being thrown between two rooms can still walk out of
-      // whichever of them they are standing in.
+      // whichever of them they are standing in. Both kinds share the one count,
+      // because a loop that alternates an exit with a teleport is still a player
+      // who never gets a turn.
       const ordered = (this.consecutiveWorldMoves.get(player) ?? 0) + 1;
-      if (ordered > MAX_CONSECUTIVE_WORLD_MOVES) {
-        this.reportStuckPlayer(player, move.direction);
+      if (!staysPut && ordered > MAX_CONSECUTIVE_WORLD_MOVES) {
+        this.reportStuckPlayer(player, move);
         continue;
       }
 
-      // performMove and not movePlayer, which would read a call with no hook
-      // on the stack as the player moving themselves and clear the very count
-      // being kept. That reset is the only thing this call goes without: the
-      // deferral above it cannot apply to a move already being carried out.
-      const result = this.performMove(move.playerId, move.direction, move.options);
+      const result =
+        move.kind === 'exit'
+          ? this.carryOutExitMove(player, move)
+          : this.carryOutRoomMove(player, move);
 
       // Counted once the move has happened and not before, so what is counted
       // is a player who was carried somewhere. A scheduled move that named an
-      // exit the room does not have moved nobody, and counting it would spend
-      // a legitimate trapdoor's allowance on somebody else's typo.
-      if (result.status === 'moved') {
+      // exit or a room that does not exist moved nobody, and counting it would
+      // spend a legitimate trapdoor's allowance on somebody else's typo. A
+      // staysPut request answers moved and carried nobody either.
+      if (result.status === 'moved' && !staysPut) {
         this.consecutiveWorldMoves.set(player, ordered);
       }
+    }
+  }
 
-      // Nobody is waiting on this: the hook that asked returned a pulse ago,
-      // and the player never asked at all, so nothing here writes to a connection.
-      // Four of the five answers are done with by now. moved was counted just
-      // above. broken-world was logged by the code that found the world broken,
-      // and a line here would double every one of them. Neither scheduled nor
-      // no-player can arrive: no hook is running on this stack, and the player
-      // was found a few lines above with nothing since able to end their
-      // session.
-      if (result.status === 'no-exit') {
-        // The answer that is a mistake in a file: a hook asked for a way out
-        // the room does not have. Named with enough to open that file — the
-        // room the player is standing in, which is the room the hook moved them
-        // from since nothing moved, the direction it asked for, and the exits
-        // that room does declare, so the creator reads the typo rather than
-        // going looking for it.
+  // The two below carry out one scheduled move each and report what only the
+  // drain can. performMove and performTeleport and not the public methods, which
+  // would read a call with no hook on the stack as the player moving themselves
+  // and clear the very count being kept. That reset is the only thing these
+  // calls go without: the deferral cannot apply to a move already being carried
+  // out.
+  //
+  // Nobody is waiting on the answer: the hook that asked returned a pulse ago,
+  // and the player never asked at all, so nothing here writes to a connection.
+  // Each kind has one answer to report, a mistake in a file. Of the rest, moved
+  // is counted by the drain, and broken-world was logged by the code that found
+  // the world broken, where a line here would double it. Neither scheduled nor
+  // no-player can arrive: no hook is running on this stack, and the drain found
+  // the player just before the call with nothing since able to end their
+  // session.
+  private carryOutExitMove(player: Player, move: ScheduledExitMove): MoveResult {
+    const result = this.performMove(move.playerId, move.direction, move.options);
+
+    switch (result.status) {
+      case 'no-exit':
+        // A hook asked for a way out the room does not have. Named with enough
+        // to open that file — the room the player is standing in, which is the
+        // room the hook moved them from since nothing moved, the direction it
+        // asked for, and the exits that room does declare, so the creator reads
+        // the typo rather than going looking for it.
         this.logger.error('A scheduled move asked for an exit the room does not have', {
           player: player.username,
           room: player.currentRoomId,
           direction: move.direction,
           exits: result.exits,
         });
+        break;
+
+      case 'moved':
+      case 'broken-world':
+      case 'no-player':
+      case 'scheduled':
+        break;
+
+      default: {
+        // Unreachable while every member has a case above, and the assignment
+        // turns the next member added to the contract into a compile error here.
+        const unreported: never = result;
+        this.logger.error('A scheduled move ended in an unknown answer', {
+          player: player.username,
+          result: unreported,
+        });
       }
     }
+
+    return result;
+  }
+
+  private carryOutRoomMove(player: Player, move: ScheduledRoomMove): TeleportResult {
+    const result = this.performTeleport(move.playerId, move.roomId, move.options);
+
+    switch (result.status) {
+      case 'no-room':
+        // A hook named a room this world does not have, and performTeleport left
+        // the report to whoever received the answer, which here is nobody else.
+        this.logger.error('A scheduled move asked for a room this world does not declare', {
+          player: player.username,
+          room: player.currentRoomId,
+          target: move.roomId,
+        });
+        break;
+
+      case 'moved':
+      case 'broken-world':
+      case 'no-player':
+      case 'scheduled':
+        break;
+
+      default: {
+        // The same compile-time check as the exit move above, for this union.
+        const unreported: never = result;
+        this.logger.error('A scheduled move ended in an unknown answer', {
+          player: player.username,
+          result: unreported,
+        });
+      }
+    }
+
+    return result;
   }
 
   // What a creator needs in order to find a world that will not let a player
   // stand still, which is a pair of rooms and not one: the refused move is the
   // way out of the room they are standing in now, and that file read alone
   // holds one ordinary trapdoor with nothing about it to explain this. The room
-  // on the other side is the rest of the loop, so the exit is resolved once
-  // more here for the sole purpose of naming it. The direction is the word the
-  // hook asked for rather than the exit it matched, because that word is what
-  // is written in the file about to be opened, and the limit is here so the
-  // number they ran into is not one they have to go and find.
+  // on the other side is the rest of the loop. A room move names it outright
+  // and has no direction to report; for an exit it is resolved once more here
+  // for the sole purpose of naming it. The direction is the word the hook asked
+  // for rather than the exit it matched, because that word is what is written
+  // in the file about to be opened, and the limit is here so the number they
+  // ran into is not one they have to go and find.
   //
   // Logged and nothing else, because there is nobody to answer: the hook that
   // asked returned a pulse ago and the player never asked for any of this. It
   // is broken-world by every measure that matters — the player cannot cause it
   // and cannot fix it — and with no caller left to hand that answer to, the
   // line below is the whole of the report.
-  private reportStuckPlayer(player: Player, direction: string): void {
+  private reportStuckPlayer(player: Player, move: ScheduledMove): void {
     const roomId = player.currentRoomId;
     const room = roomId === undefined ? undefined : this.world.getRoom(roomId);
-    const exit = room === undefined ? undefined : resolveDirection(direction, room.exits);
+
+    let route: { direction?: string; target: string | undefined };
+    if (move.kind === 'room') {
+      route = { target: move.roomId };
+    } else {
+      const exit = room === undefined ? undefined : resolveDirection(move.direction, room.exits);
+      route = {
+        direction: move.direction,
+        target: room === undefined || exit === undefined ? undefined : room.exits[exit],
+      };
+    }
 
     this.logger.error('Stopped a chain of moves the world kept ordering for one player', {
       player: player.username,
       room: roomId,
-      direction,
-      target: room === undefined || exit === undefined ? undefined : room.exits[exit],
+      ...route,
       limit: MAX_CONSECUTIVE_WORLD_MOVES,
     });
   }
@@ -1414,8 +1598,8 @@ export class GameEngine implements IEngineAPI {
 
     // The public projection and not the character, which is the same boundary
     // toState() keeps: dialogue, the hook, the spawn room and an enemy's
-    // health stay on this side of it, and `kind` is what tells a command which
-    // of the two it reached.
+    // authored health stay on this side of it, and `kind` is what tells a
+    // command which of the two it reached.
     return { status: 'interacted', character: character.toPublic() };
   }
 
@@ -1423,7 +1607,7 @@ export class GameEngine implements IEngineAPI {
   // instances to their rooms, carried ones to the sessions and to the offline
   // keeping — and every question they answer is a memory read: nothing here
   // ever asks the store where anything is. Two of them also change that
-  // mirror, and they change it in performMove's order — memory first, then the
+  // mirror, and they change it in relocate's order — memory first, then the
   // row behind it handed to the queue, then the people who can see the
   // difference told. The store is written through and never read back, which
   // is what lets these stay synchronous by contract like everything else on
@@ -1697,6 +1881,95 @@ export class GameEngine implements IEngineAPI {
     }
   }
 
+  // Asks nothing of the connections, because a character exists whether or not
+  // anyone is there to see it, and keeps its values while out of the world. The
+  // frozen value itself, as getPlayerValue hands one out.
+  getCharacterValue(characterId: string, key: string): JsonValue | undefined {
+    return this.world.getCharacter(characterId)?.getValue(key);
+  }
+
+  // setPlayerValue's checks, and for its reason: world files are type-stripped.
+  // Unlike there, nothing is marked for a flush, because characters are authored
+  // and their values are never stored, and no client is told about a change to
+  // state it is not shown.
+  setCharacterValue(characterId: string, key: string, value: JsonValue): SetValueResult {
+    const character = this.world.getCharacter(characterId);
+    if (character === undefined) {
+      return { status: 'no-target' };
+    }
+
+    if (typeof key !== 'string' || key.trim() === '') {
+      return { status: 'invalid-key' };
+    }
+
+    const frozen = toFrozenJson(value);
+    if (frozen === undefined) {
+      return { status: 'invalid-value' };
+    }
+
+    character.setValue(key, frozen);
+
+    return { status: 'set' };
+  }
+
+  getCharacterRoomId(characterId: string): string | undefined {
+    return this.world.getCharacter(characterId)?.roomId;
+  }
+
+  // Neither this nor placeCharacter defers inside a hook, unlike a player's
+  // move: no character is ever midway through a step for the call to land in.
+  // Each validates, changes memory, then tells the clients, so a refusal has
+  // changed nothing and every state sent is the settled one.
+  removeCharacter(characterId: string): RemoveCharacterResult {
+    const character = this.world.getCharacter(characterId);
+    if (character === undefined) {
+      return { status: 'not-found' };
+    }
+
+    if (character.roomId === undefined) {
+      return { status: 'not-placed' };
+    }
+
+    const origin = this.world.moveCharacter(character, undefined);
+    this.sendRoomUpdate(origin);
+
+    return { status: 'removed' };
+  }
+
+  placeCharacter(characterId: string, roomId: string): PlaceCharacterResult {
+    const character = this.world.getCharacter(characterId);
+    if (character === undefined) {
+      return { status: 'not-found' };
+    }
+
+    const destination = this.world.getRoom(roomId);
+    if (destination === undefined) {
+      return { status: 'no-room' };
+    }
+
+    if (character.roomId === destination.id) {
+      return { status: 'placed' };
+    }
+
+    const origin = this.world.moveCharacter(character, destination);
+    this.sendRoomUpdate(origin);
+    this.sendRoomUpdate(destination);
+
+    return { status: 'placed' };
+  }
+
+  // Everybody in the room gets its whole state, read here so it is never older
+  // than the change. No handler means an engine not started, whose memory still
+  // changed and which has nobody to tell.
+  private sendRoomUpdate(room: Room | undefined): void {
+    const connections = this.connections;
+    if (connections === undefined || room === undefined) {
+      return;
+    }
+
+    connections.sendToRoom(room.id, { type: 'room:update', data: connections.stateOf(room) });
+  }
+
   // Validated whole before anything changes, so a refused list leaves the
   // player's stats and their screen exactly as they were. Nothing is queued:
   // stats belong to the session, and a world that wants them to last keeps the
@@ -1724,6 +1997,38 @@ export class GameEngine implements IEngineAPI {
     // Read back rather than sending `own`, so the object a transport is handed
     // shares nothing with the list the Player keeps.
     connections.deliver(player, { type: 'player:stats', data: player.getStats() });
+
+    return { status: 'set' };
+  }
+
+  // Validated whole before anything changes, as setPlayerStats is. Where the
+  // character stands is read only afterwards, because validating can run a
+  // world's getter and a getter can move it. Never a room:update: a value that
+  // changes on every hit must not resend the whole room.
+  setCharacterStats(characterId: string, stats: readonly IStat[]): SetStatsResult {
+    const character = this.world.getCharacter(characterId);
+    if (character === undefined) {
+      return { status: 'no-target' };
+    }
+
+    const own = toOwnStats(stats);
+    if (own === undefined) {
+      return { status: 'invalid-stats' };
+    }
+
+    character.setStats(own);
+
+    // Out of the world there is no room to tell, and placing the character
+    // again shows the list through that room's own update.
+    const roomId = character.roomId;
+    if (roomId !== undefined) {
+      // Read back for setPlayerStats' reason: what a transport is handed shares
+      // nothing with the list the character keeps.
+      this.connections?.sendToRoom(roomId, {
+        type: 'character:stats',
+        data: { characterId: character.id, stats: character.getStats() },
+      });
+    }
 
     return { status: 'set' };
   }
@@ -1819,7 +2124,7 @@ function toOwnStats(stats: unknown): IStat[] | undefined {
     const entries: readonly unknown[] = stats;
     // Read once and checked, because on a Proxy this is an answer from a trap: a
     // NaN here would end the loop at once and turn a bad list into a valid empty
-    // one, which clears the player's stats.
+    // one, which clears whatever its target was showing.
     const length = entries.length;
     if (!Number.isSafeInteger(length) || length < 0) {
       return undefined;
