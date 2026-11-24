@@ -309,6 +309,17 @@ describe('resolving pulseMs at construction', () => {
     expectRefusedPulseMs(NODE_TIMER_MS_CEILING + 1);
   });
 
+  it.each([0.999, 0.5, Number.MIN_VALUE])(
+    'refuses %d, a fraction below one millisecond',
+    (rate) => {
+      expectRefusedPulseMs(rate);
+    },
+  );
+
+  it('still accepts a fraction above one millisecond', () => {
+    expect(constructWithPulseMs(1.5)).not.toThrow();
+  });
+
   it('accepts the smallest positive rate, one millisecond', () => {
     expect(constructWithPulseMs(1)).not.toThrow();
   });

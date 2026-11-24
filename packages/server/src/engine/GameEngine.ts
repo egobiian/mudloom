@@ -2109,7 +2109,7 @@ export class GameEngine implements IEngineAPI {
 // production. Failing here also fails before start() has bound anything, so
 // there is nothing half-running to unwind.
 //
-// Zero and negative are refused because setInterval reads them as "as soon as
+// Anything below 1 is refused because setInterval reads it as "as soon as
 // possible", which is a busy loop wearing the costume of a period; NaN is
 // refused for the same reason, since it is what a delay that could not be parsed
 // arrives as; and anything past the ceiling is refused because Node's own answer
@@ -2119,7 +2119,7 @@ export class GameEngine implements IEngineAPI {
 function resolvePulseMs(configured: number | undefined, name: string): number {
   const pulseMs = configured ?? DEFAULT_PULSE_MS;
 
-  if (!Number.isFinite(pulseMs) || pulseMs <= 0 || pulseMs > MAX_PULSE_MS) {
+  if (!Number.isFinite(pulseMs) || pulseMs < 1 || pulseMs > MAX_PULSE_MS) {
     throw new Error(
       `Engine '${name}' was given a pulseMs of ${pulseMs}, which is not a rate it can ` +
         `beat at. Give it a number of milliseconds between 1 and ${MAX_PULSE_MS}, or leave it ` +
