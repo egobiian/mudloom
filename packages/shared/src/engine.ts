@@ -1,5 +1,5 @@
 import type { ICommandDef } from './commands.js';
-import type { IEnemyPublic, IItemPublic, INPCPublic, IPlayerPublic, IRoomState, IStat, ItemPlace } from './entities.js';
+import type { IEnemyPublic, IGroupPublic, IItemPublic, INPCPublic, IPlayerPublic, IRoomState, IStat, ItemPlace } from './entities.js';
 import type { ChatMessage, GameOutput } from './events.js';
 import type { JsonValue, SetValueResult } from './values.js';
 
@@ -139,6 +139,44 @@ export type PlaceCharacterResult =
   | { status: 'placed' }
   | { status: 'not-found' }
   | { status: 'no-room' };
+
+// What became of an attempted createGroup. Two failures, because each needs a
+// different answer: no-player means they disconnected before the command ran,
+// which the player cannot fix; already-grouped means they are in a group
+// already, which they can, by leaving it first. A player is in at most one
+// group, so the answer is never to make a second.
+export type CreateGroupResult =
+  | { status: 'created'; group: IGroupPublic }
+  | { status: 'no-player' }
+  | { status: 'already-grouped' };
+
+// What became of an attempted joinGroup. no-group is an id that names no
+// current group, whether it never existed or the group has since dissolved,
+// so a command can say the group is gone rather than that the player erred.
+// no-player and already-grouped mean what they mean on CreateGroupResult.
+export type JoinGroupResult =
+  | { status: 'joined'; group: IGroupPublic }
+  | { status: 'no-player' }
+  | { status: 'no-group' }
+  | { status: 'already-grouped' };
+
+// What became of an attempted leaveGroup. not-grouped is a connected player
+// who is in no group, told apart from no-player because the first is a plain
+// answer to "leave what?" and the second is a player who is no longer there.
+export type LeaveGroupResult =
+  | { status: 'left' }
+  | { status: 'no-player' }
+  | { status: 'not-grouped' };
+
+// What became of an attempted setGroupLeader. no-group is an id that names no
+// current group; not-member is a player who is not in that group, which
+// covers one who is not connected, since a player who is gone is in no group.
+// Two answers because the first is a stale group and the second a wrong
+// choice of person.
+export type SetLeaderResult =
+  | { status: 'set'; group: IGroupPublic }
+  | { status: 'no-group' }
+  | { status: 'not-member' };
 
 // IEngineAPI is a surface of capabilities, not one method per shipped
 // command. It grows a method at a time, as the engine gains more to offer
