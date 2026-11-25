@@ -2,6 +2,7 @@ import type {
   CharacterStatsPayload,
   ChatMessage,
   GameOutput,
+  IGroupPublic,
   IItemPublic,
   IRoomState,
   IStat,
@@ -58,6 +59,12 @@ export type ServerMessage =
   // room: what a world publishes about a character is public there. Apart from
   // room:update so that a value changing on every hit does not resend the room.
   | { type: 'character:stats'; data: CharacterStatsPayload }
+  // The whole group on inventory:update's rule, so a client that missed one is
+  // put right by the next. Sent to each member a change affects, one by one,
+  // and never to a room: a group is spread over whatever rooms its members
+  // stand in, and those rooms are full of people who are not in it. null is a
+  // player in no group, which is what somebody who has just left is sent.
+  | { type: 'group:update'; data: IGroupPublic | null }
   | { type: 'room:playerJoined'; data: PlayerNotification }
   | { type: 'room:playerLeft'; data: PlayerNotification }
   // The one member with no `data`, and the absence is the contract's rather

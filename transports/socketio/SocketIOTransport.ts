@@ -370,6 +370,10 @@ class SocketConnection implements IPlayerConnection {
           this.socket.emit('room:playerLeft', message.data);
           return;
 
+        case 'group:update':
+          this.socket.emit('group:update', message.data);
+          return;
+
         case 'game:ended':
           // Emitted bare, like the event's own signature: there is nothing on
           // this message to carry over.

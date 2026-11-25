@@ -1,4 +1,4 @@
-import type { IItemPublic, IPlayerPublic, IRoomState, IStat } from './entities.js';
+import type { IGroupPublic, IItemPublic, IPlayerPublic, IRoomState, IStat } from './entities.js';
 
 // ── Payloads ────────────────────────────────────────
 
@@ -74,6 +74,11 @@ export interface ServerToClientEvents {
   'player:stats': (data: IStat[]) => void;
   // Sent to everyone in the character's room; see CharacterStatsPayload.
   'character:stats': (data: CharacterStatsPayload) => void;
+  // The whole group, authoritative and replacing what the client holds — the
+  // same rule inventory:update follows. Sent to every member a change
+  // affects. null tells a client its player is in no group, and it is what
+  // someone who left is sent.
+  'group:update': (data: IGroupPublic | null) => void;
   'room:playerJoined': (data: PlayerNotification) => void;
   'room:playerLeft': (data: PlayerNotification) => void;
   // No payload: today a session only ends because the player asked, by

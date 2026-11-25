@@ -199,6 +199,39 @@ export interface IEngineAPI {
   // change it without affecting the engine.
   getPlayers(): IPlayerPublic[];
 
+  // Groups: the engine owns who is with whom and how to reach them. Size
+  // limits, invitations, who may lead and anything a group does together
+  // are the world's rules, written from these calls. Every change takes
+  // effect immediately, including from inside a hook, since no step is in
+  // progress for it to wait on — like removeCharacter. Every member whose
+  // view a change affects is sent the whole group on group:update, and a
+  // player who leaves is sent null. Groups live in memory: they survive a
+  // reconnection within the grace period and never a restart. Ids, not
+  // names: these are calls from world code, and resolving a name a player
+  // typed is matchByName's job over getPlayers().
+
+  // Undefined for a player who is not connected and for one in no group.
+  // Members come in join order, and a member held for reconnection is still
+  // a member.
+  getGroup(playerId: string): IGroupPublic | undefined;
+
+  // The creator leads and is its only member.
+  createGroup(playerId: string): CreateGroupResult;
+
+  joinGroup(playerId: string, groupId: string): JoinGroupResult;
+
+  // A leader leaving hands the lead to the longest-standing member left. A
+  // group nobody is left in ceases to exist, and its id names nothing
+  // afterwards.
+  leaveGroup(playerId: string): LeaveGroupResult;
+
+  // Naming the current leader answers set and changes nothing.
+  setGroupLeader(groupId: string, playerId: string): SetLeaderResult;
+
+  // To every member wherever they stand. An id that names no group reaches
+  // nobody, the way broadcastToRoom does for an unknown room.
+  broadcastToGroup(groupId: string, output: GameOutput): void;
+
   // The room as data, and deliberately nothing more. There is no
   // describeRoom: how a room reads is the world's to write, and IRoomState
   // is already exactly what every client receives on room:update.
