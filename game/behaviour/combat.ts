@@ -428,6 +428,14 @@ export function isFighting(playerId: string, engine: IEngineAPI): boolean {
   return currentTarget(playerId, engine) !== undefined;
 }
 
+// Down and not yet landed in the recovery room. The set and not the stored
+// mark, for the reason startFight reads the set: it is what every rule in this
+// file answers to, and resumeRecovery puts a returning player back in it before
+// anything they type can run.
+export function isRecovering(playerId: string, engine: IEngineAPI): boolean {
+  return states.get(engine)?.recovering.has(playerId) === true;
+}
+
 // All in one step, so no later blow this round can find the creature half gone.
 // Queued only once it is really out, since a return is what follows a removal.
 function defeatFoe(
