@@ -31,6 +31,11 @@ const PLAYER_MAX_DAMAGE = 8;
 // Where a defeated player comes to.
 const RECOVERY_ROOM = 'town-square';
 
+// A stored mark for a defeated player whose move there has not landed. Stored
+// because that move is lost if the session or the engine ends first, and the
+// next join is what has to finish it.
+const RECOVERING_KEY = 'recovering';
+
 // Under one key because a creature's hit points are one number. Character values
 // start empty on every run, so an absent one means untouched rather than dead.
 const HEALTH_KEY = 'health';
@@ -82,6 +87,9 @@ type Fights = Map<string, ICreature>;
 
 interface ICombatState {
   readonly fights: Fights;
+  // Who is down and on their way to the recovery room, for the one pulse that
+  // takes. Read by every attack, so it is kept apart from the stored mark.
+  readonly recovering: Set<string>;
 }
 
 // Per engine, because one process can run several and a fight in one is no fact
@@ -95,7 +103,7 @@ function stateOf(engine: IEngineAPI): ICombatState {
     return existing;
   }
 
-  const created: ICombatState = { fights: new Map() };
+  const created: ICombatState = { fights: new Map(), recovering: new Set() };
   states.set(engine, created);
   return created;
 }
@@ -345,6 +353,12 @@ export function startFight(
     return { status: 'no-player' };
   }
 
+  // Still standing where they fell for one pulse. A fight begun now would be
+  // dropped the moment the move lands, with no blow ever struck.
+  if (states.get(engine)?.recovering.has(playerId) === true) {
+    return { status: 'player-down' };
+  }
+
   const current = currentTarget(playerId, engine);
 
   if (current?.id === targetId) {
@@ -468,17 +482,83 @@ function defeatPlayer(
     engine,
   );
 
-  const moved = stepAfterTeleport(
-    player.id,
-    engine.movePlayerTo(player.id, RECOVERY_ROOM, { announce: true }),
-  );
-  const faults = [published, moved].flatMap((step) =>
+  const teleport = engine.movePlayerTo(player.id, RECOVERY_ROOM, { announce: true });
+  const moved = stepAfterTeleport(player.id, teleport);
+  // Only a move still on its way leaves a pulse to cover.
+  const marked: Step =
+    teleport.status === 'scheduled'
+      ? markRecovering(player.id, engine)
+      : { status: 'settled' };
+  const faults = [published, moved, marked].flatMap((step) =>
     step.status === 'faulty' ? [step.message] : [],
   );
 
   return faults.length > 0
     ? { status: 'faulty', message: faults.join('; ') }
     : { status: 'settled' };
+}
+
+function markRecovering(playerId: string, engine: IEngineAPI): Step {
+  stateOf(engine).recovering.add(playerId);
+
+  return stepAfterWrite(
+    `${playerId}'s recovery`,
+    engine.setPlayerValue(playerId, RECOVERING_KEY, true),
+  );
+}
+
+// Runs first on every pulse, after the engine has carried out the moves owed from
+// the last one, so whoever was marked has landed. A player who has left keeps the
+// stored mark for their next join. Cleared whatever room they are in: a move the
+// engine refused must not leave somebody unable to fight for the whole session.
+export function settleRecoveries(engine: IEngineAPI): void {
+  const recovering = states.get(engine)?.recovering;
+
+  if (recovering === undefined || recovering.size === 0) {
+    return;
+  }
+
+  const faults: string[] = [];
+
+  for (const playerId of [...recovering]) {
+    recovering.delete(playerId);
+
+    if (engine.getPlayerRoomId(playerId) === undefined) {
+      continue;
+    }
+
+    const step = stepAfterWrite(
+      `${playerId}'s recovery`,
+      engine.setPlayerValue(playerId, RECOVERING_KEY, false),
+    );
+
+    if (step.status === 'faulty') {
+      faults.push(step.message);
+    }
+  }
+
+  if (faults.length > 0) {
+    throw new Error(`Recovery failed: ${faults.join('; ')}`);
+  }
+}
+
+// Finishes a recovery the last session or run did not get to. Marked again so
+// they stay out of a fight until this move lands too.
+export function resumeRecovery(playerId: string, engine: IEngineAPI): void {
+  if (engine.getPlayerValue(playerId, RECOVERING_KEY) !== true) {
+    return;
+  }
+
+  stateOf(engine).recovering.add(playerId);
+
+  const moved = stepAfterTeleport(
+    playerId,
+    engine.movePlayerTo(playerId, RECOVERY_ROOM, { announce: true }),
+  );
+
+  if (moved.status === 'faulty') {
+    throw new Error(moved.message);
+  }
 }
 
 // One player's blow. Every check a fight has to pass is made here, on the beat
@@ -655,8 +735,8 @@ export function runCombatRound(pulse: number, engine: IEngineAPI): void {
 }
 
 // One creature coming back. Found already standing, it is left exactly as it is:
-// a restarted engine puts everyone back, and an entry from the run before must
-// not reset a creature mid-fight.
+// the world may have put it back itself, and a return must not reset a creature
+// mid-fight.
 //
 // Stats before placing, because a list set out of the world is held and arrives
 // inside the one room:update that placing sends.
@@ -686,7 +766,10 @@ function returnFoe(creature: ICreature, engine: IEngineAPI): Step {
 }
 
 // Every creature due on this pulse, with a fault held to the end as a round holds
-// one, so a return that fails costs no other creature theirs.
+// one, so a return that fails costs no other creature theirs. A failed one goes
+// back in the queue for a whole period, so a creature that cannot return is
+// retried and costs the log one line per period. One whose character no longer
+// exists answers `gone` and is dropped, since no retry could bring it back.
 export function runDueReturns(pulse: number, engine: IEngineAPI): void {
   const faults: string[] = [];
 
@@ -698,9 +781,19 @@ export function runDueReturns(pulse: number, engine: IEngineAPI): void {
       continue;
     }
 
-    const step = returnFoe({ id: characterId, foe }, engine);
+    let step: Step;
+
+    // Caught here because the entries are already out of the queue: a throw
+    // leaving this loop would lose every creature due behind this one.
+    try {
+      step = returnFoe({ id: characterId, foe }, engine);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      step = { status: 'faulty', message: `Could not return ${characterId}: ${message}` };
+    }
 
     if (step.status === 'faulty') {
+      queueReturn(characterId, protoId, pulse, engine);
       faults.push(step.message);
     }
   }

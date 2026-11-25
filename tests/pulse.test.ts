@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import type { GameOutput, WelcomePayload } from '@mudloom/shared';
 import { PROTOCOL_VERSION } from '@mudloom/shared';
@@ -16,6 +16,7 @@ import type { Socket } from 'socket.io-client';
 import { GameEngine } from '../packages/server/src/engine/GameEngine.ts';
 import type { ILogger } from '../packages/server/src/logging/logger.ts';
 import type { ITransport } from '../packages/server/src/net/transport.ts';
+import type { IPlayerStore } from '../packages/server/src/persistence/stores.ts';
 import { WorldManager } from '../packages/server/src/world/WorldManager.ts';
 // The stores every engine below is handed. Nothing here ever reaches the
 // project's own data/.
@@ -24,6 +25,7 @@ import { makeSqliteStores } from '../storage/src/index.ts';
 // Imported by its real .ts extension, the same reasoning as every relative
 // import above: this file runs as authored, and tests/tsconfig.json allows
 // the extension.
+import { MemoryTransport } from '../transports/memory/index.ts';
 import { SocketIOTransport } from '../transports/socketio/index.ts';
 
 // This file owns the engine's heartbeat: pulseMs, the loop start() runs and
@@ -305,6 +307,17 @@ describe('resolving pulseMs at construction', () => {
 
   it("refuses a rate past the ceiling Node's own timers hold", () => {
     expectRefusedPulseMs(NODE_TIMER_MS_CEILING + 1);
+  });
+
+  it.each([0.999, 0.5, Number.MIN_VALUE])(
+    'refuses %d, a fraction below one millisecond',
+    (rate) => {
+      expectRefusedPulseMs(rate);
+    },
+  );
+
+  it('still accepts a fraction above one millisecond', () => {
+    expect(constructWithPulseMs(1.5)).not.toThrow();
   });
 
   it('accepts the smallest positive rate, one millisecond', () => {
@@ -842,5 +855,220 @@ describe('an engine that has been stopped', () => {
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('the pulse hooks while the world is still loading', () => {
+  interface Probe {
+    world: number[];
+    rooms: number[];
+    // Set by the world hook the first time it runs, for the one connected player.
+    sets: number;
+  }
+
+  interface Gate {
+    entered: boolean;
+    release(): void;
+    // Release with a rejection instead of an answer.
+    fail(): void;
+  }
+
+  const directories: string[] = [];
+  const cleanups: (() => Promise<void>)[] = [];
+  let counter = 0;
+
+  afterEach(async () => {
+    for (const cleanup of cleanups.splice(0)) {
+      await cleanup();
+    }
+    for (const dir of directories.splice(0)) {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  async function makeWorld(): Promise<{ dir: string; probe: Probe }> {
+    counter += 1;
+    const key = `__mudloomPulseLoad_${process.pid}_${counter}`;
+    const probe: Probe = { world: [], rooms: [], sets: 0 };
+    Reflect.set(globalThis, key, probe);
+    cleanups.push(async () => {
+      Reflect.deleteProperty(globalThis, key);
+    });
+    const dir = await mkdtemp(join(tmpdir(), 'mudloom-pulse-load-'));
+    directories.push(dir);
+    await mkdir(join(dir, 'rooms'));
+    await mkdir(join(dir, 'commands'));
+    await writeFile(
+      join(dir, 'rooms', 'hub.ts'),
+      `export default {
+  id: 'hub', name: 'Hub', start: true, exits: {},
+  onPulse(pulse) { globalThis['${key}'].rooms.push(pulse); },
+};
+`,
+      'utf8',
+    );
+    await writeFile(
+      join(dir, 'world.ts'),
+      `export default {
+  onPulse(pulse, engine) {
+    const probe = globalThis['${key}'];
+    probe.world.push(pulse);
+    const player = engine.getPlayers()[0];
+    if (player !== undefined && probe.sets === 0) {
+      probe.sets += 1;
+      engine.setPlayerValue(player.id, 'k', 'from-pulse');
+    }
+  },
+};
+`,
+      'utf8',
+    );
+    return { dir, probe };
+  }
+
+  // An engine whose store parks listValues, the last read of a load, until the
+  // test lets it go. start() is called by the test, before or after loadWorld().
+  function makeGatedEngine(dir: string): { engine: GameEngine; gate: Gate; transport: MemoryTransport } {
+    const raw = makeSqliteStores({ dbPath: ':memory:', logger: silentLogger });
+    let release: () => void = () => {};
+    let fail: () => void = () => {};
+    let failing = false;
+    const parked = new Promise<void>((resolve, reject) => {
+      release = resolve;
+      fail = () => {
+        failing = true;
+        reject(new Error('the store failed on purpose'));
+      };
+    });
+    // Never left unhandled if a test finishes without releasing it.
+    parked.catch(() => {});
+    const gate: Gate = {
+      entered: false,
+      release: () => release(),
+      fail: () => fail(),
+    };
+    const players: IPlayerStore = {
+      listAll: () => raw.players.listAll(),
+      findByUsername: (username) => raw.players.findByUsername(username),
+      create: (player) => raw.players.create(player),
+      setRoom: (playerId, roomId) => raw.players.setRoom(playerId, roomId),
+      touch: (playerId) => raw.players.touch(playerId),
+      async listValues() {
+        gate.entered = true;
+        await parked;
+        if (failing) {
+          throw new Error('unreachable');
+        }
+        return raw.players.listValues();
+      },
+      setValue: (playerId, key, value) => raw.players.setValue(playerId, key, value),
+    };
+    const transport = new MemoryTransport();
+    const engine = new GameEngine({
+      name: 'Pulse Load World',
+      gamePath: dir,
+      logger: silentLogger,
+      pulseMs: 5,
+      stores: { ...raw, players },
+      transports: [transport],
+    });
+    cleanups.push(async () => {
+      gate.release();
+      await engine.stop();
+    });
+    return { engine, gate, transport };
+  }
+
+  it('runs neither the world nor a room onPulse while the load is parked, though the pulse keeps counting', async () => {
+    const { dir, probe } = await makeWorld();
+    const { engine, gate } = makeGatedEngine(dir);
+    await engine.start();
+    const loading = engine.loadWorld();
+    await waitUntil(() => gate.entered, 'the load to reach the store');
+
+    await waitForPulseCount(engine, engine.getPulseCount() + 5, 'five more pulses');
+    const during = { world: [...probe.world], rooms: [...probe.rooms] };
+
+    gate.release();
+    await loading;
+
+    expect(during).toEqual({ world: [], rooms: [] });
+  });
+
+  it('keeps what a world onPulse sets for a player who joined during the load', async () => {
+    const { dir, probe } = await makeWorld();
+    const { engine, gate, transport } = makeGatedEngine(dir);
+    await engine.start();
+    const loading = engine.loadWorld();
+    await waitUntil(() => gate.entered, 'the load to reach the store');
+
+    const client = transport.connect();
+    cleanups.push(async () => {
+      client.close();
+    });
+    client.send({ type: 'player:join', username: 'Ada' });
+    await waitUntil(() => client.received.some((m) => m.type === 'game:welcome'), 'the welcome');
+    const welcome = client.received.find((m) => m.type === 'game:welcome');
+    if (welcome === undefined || welcome.type !== 'game:welcome') {
+      throw new Error('Expected a game:welcome.');
+    }
+    const id = welcome.data.playerId;
+
+    await waitForPulseCount(engine, engine.getPulseCount() + 5, 'five more pulses');
+    const setsWhileParked = probe.sets;
+
+    gate.release();
+    await loading;
+    await waitUntil(() => probe.sets > 0, 'the world hook to run after the load');
+    await waitForPulseCount(engine, engine.getPulseCount() + 3, 'three more pulses');
+
+    expect(setsWhileParked).toBe(0);
+    expect(engine.getPlayerValue(id, 'k')).toBe('from-pulse');
+  });
+
+  it('rejects the load and never runs either onPulse when the load fails after the world was read', async () => {
+    const { dir, probe } = await makeWorld();
+    const { engine, gate } = makeGatedEngine(dir);
+    await engine.start();
+    const loading = engine.loadWorld();
+    const outcome = loading.then(
+      () => 'resolved',
+      () => 'rejected',
+    );
+    await waitUntil(() => gate.entered, 'the load to reach the store');
+    await waitForPulseCount(engine, engine.getPulseCount() + 3, 'three more pulses');
+
+    gate.fail();
+    expect(await outcome).toBe('rejected');
+    await waitForPulseCount(engine, engine.getPulseCount() + 5, 'five more pulses');
+
+    expect(probe).toEqual({ world: [], rooms: [], sets: 0 });
+  });
+
+  it('runs both hooks on later pulses once a load that began after start() has finished', async () => {
+    const { dir, probe } = await makeWorld();
+    const { engine, gate } = makeGatedEngine(dir);
+    await engine.start();
+    const loading = engine.loadWorld();
+    await waitUntil(() => gate.entered, 'the load to reach the store');
+
+    gate.release();
+    await loading;
+    await waitUntil(() => probe.world.length >= 3 && probe.rooms.length >= 3, 'both hooks to run');
+
+    expect(probe.world.length).toBeGreaterThanOrEqual(3);
+    expect(probe.rooms.length).toBeGreaterThanOrEqual(3);
+  });
+
+  it('runs both hooks from the first pulse, numbered as the count says, when the world loads before start()', async () => {
+    const { dir, probe } = await makeWorld();
+    const { engine, gate } = makeGatedEngine(dir);
+    gate.release();
+    await engine.loadWorld();
+    await engine.start();
+    await waitUntil(() => probe.world.length >= 3 && probe.rooms.length >= 3, 'three pulses of both hooks');
+
+    expect(probe.world.slice(0, 3)).toEqual([1, 2, 3]);
+    expect(probe.rooms.slice(0, 3)).toEqual([1, 2, 3]);
   });
 });

@@ -24,10 +24,17 @@ interface IQueuedReturn {
 // character's own id, so each creature keeps its own timer and one defeated
 // again overwrites only its own entry.
 //
-// An entry can outlive a run, whose pulse count starts again from zero. That
-// needs no detecting: a new run has already put every character back, and a
-// creature found standing when its entry comes due is left alone.
-const queues = new WeakMap<IEngineAPI, Map<string, IQueuedReturn>>();
+// The last pulse read is kept because an entry can outlive a run, whose count
+// starts again from zero. A count going backwards is a new run, which has put
+// every character back itself, and an old entry would otherwise return a
+// creature that run's world removed on purpose. Discarding is safe because no
+// defeat can happen before a run's first pulse.
+interface IReturnQueue {
+  readonly entries: Map<string, IQueuedReturn>;
+  lastPulse: number;
+}
+
+const queues = new WeakMap<IEngineAPI, IReturnQueue>();
 
 export function queueReturn(
   characterId: string,
@@ -35,14 +42,17 @@ export function queueReturn(
   pulse: number,
   engine: IEngineAPI,
 ): void {
-  const queue = queues.get(engine) ?? new Map<string, IQueuedReturn>();
+  const queue = queues.get(engine) ?? {
+    entries: new Map<string, IQueuedReturn>(),
+    lastPulse: pulse,
+  };
 
-  queue.set(characterId, { protoId, duePulse: pulse + RETURN_PULSES });
+  queue.entries.set(characterId, { protoId, duePulse: pulse + RETURN_PULSES });
   queues.set(engine, queue);
 }
 
-// Removes what has come due and hands it over, so an entry is acted on once even
-// if acting on it fails.
+// Removes what has come due and hands it over. A caller whose return fails
+// queues it again, which is what spaces a retry a whole period from the last.
 export function takeDueReturns(pulse: number, engine: IEngineAPI): IDueReturn[] {
   const queue = queues.get(engine);
 
@@ -50,11 +60,17 @@ export function takeDueReturns(pulse: number, engine: IEngineAPI): IDueReturn[] 
     return [];
   }
 
+  if (pulse < queue.lastPulse) {
+    queue.entries.clear();
+  }
+
+  queue.lastPulse = pulse;
+
   const due: IDueReturn[] = [];
 
-  for (const [characterId, { protoId, duePulse }] of queue) {
+  for (const [characterId, { protoId, duePulse }] of queue.entries) {
     if (duePulse <= pulse) {
-      queue.delete(characterId);
+      queue.entries.delete(characterId);
       due.push({ characterId, protoId });
     }
   }

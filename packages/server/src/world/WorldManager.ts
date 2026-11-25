@@ -3,7 +3,6 @@ import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 import type {
-  IEnemyDef,
   IEngineAPI,
   IItemDef,
   INPCDef,
@@ -12,6 +11,7 @@ import type {
 } from '@mudloom/shared';
 
 import { Enemy } from '../entities/Enemy.js';
+import type { IEnemyNumbers } from '../entities/Enemy.js';
 import { runHook } from '../entities/entity-hooks.js';
 import { NPC } from '../entities/NPC.js';
 import { Room } from '../entities/Room.js';
@@ -200,8 +200,8 @@ export class WorldManager {
   // nothing reads.
   async loadEnemies(dirPath: string): Promise<void> {
     this.enemyCount += await this.loadCharacters(dirPath, ENEMY_KIND, (def, file) => {
-      assertEnemyNumbers(def, file);
-      return (id) => new Enemy(def, id);
+      const numbers = readEnemyNumbers(def, file);
+      return (id) => new Enemy(def, id, numbers);
     });
   }
 
@@ -814,7 +814,11 @@ function assertCharacterDef(
 // Zero is refused for health and accepted for damage: a creature with no health
 // is a contradiction, while one that deals no damage is a thing a world can
 // want. NaN and Infinity are typeof 'number', so the type alone would pass them.
-function assertEnemyNumbers(def: INPCDef, file: string): asserts def is IEnemyDef {
+//
+// Answers with what it checked, because a definition can hold a getter and a
+// second read could return a number nobody validated. Only the two numbers are
+// copied: the definition stays whole, with whatever else the world put on it.
+function readEnemyNumbers(def: INPCDef, file: string): IEnemyNumbers {
   const health: unknown = 'health' in def ? def.health : undefined;
 
   if (
@@ -840,6 +844,17 @@ function assertEnemyNumbers(def: INPCDef, file: string): asserts def is IEnemyDe
         'it out for an enemy without one.',
     );
   }
+
+  const numbers: IEnemyNumbers = {};
+
+  if (typeof health === 'number') {
+    numbers.health = health;
+  }
+  if (typeof damage === 'number') {
+    numbers.damage = damage;
+  }
+
+  return numbers;
 }
 
 // describe() with the one answer that would read as nonsense here: "health set

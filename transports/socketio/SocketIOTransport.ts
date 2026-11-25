@@ -314,10 +314,12 @@ class SocketConnection implements IPlayerConnection {
   }
 
   send(message: ServerMessage): void {
-    // (4) Nothing at all after close(). An emit on a socket socket.io has
-    // already disconnected does nothing anyway; the flag is what makes that a
-    // promise this class keeps rather than a property of the library under it.
-    if (this.closed) {
+    // (4) Nothing at all after close(), and nothing once the socket has left
+    // either. A client can leave the namespace and keep the wire open, and an
+    // emit on that socket still writes to the wire, where a later session may
+    // be listening. socket.io clears `connected` before it fires `disconnect`,
+    // so a leave hook running inside that event is refused here too.
+    if (this.closed || !this.socket.connected) {
       return;
     }
 

@@ -30,7 +30,7 @@ import { CommandRegistry } from '../commands/CommandRegistry.js';
 import { createHelp } from '../commands/session/help.js';
 import { createQuit } from '../commands/session/quit.js';
 import { createWho } from '../commands/session/who.js';
-import { isHookRunning } from '../entities/entity-hooks.js';
+import { isHookRunning, isOwnAction } from '../entities/entity-hooks.js';
 import { Item } from '../entities/Item.js';
 import type { Player } from '../entities/Player.js';
 import type { Room } from '../entities/Room.js';
@@ -220,13 +220,21 @@ export class GameEngine implements IEngineAPI {
   // one step per pulse, and what is wrong with it is not a stack but a player
   // who never gets a turn, which is the quantity counted here.
   //
+  // The pulse of the last request is kept beside the count because a pulse that
+  // asks nothing for this player means the chain is over. Without that, somebody
+  // stopped at the limit in a room with no exits could take no step of their own
+  // and the world could never move them again.
+  //
   // Keyed by the session itself and held weakly, so a count lives exactly as
   // long as the player it belongs to: the end of a session drops the last
   // reference to their Player and takes the count with it, rather than leaving
   // an entry for something to remember to delete. Per player because a chain
   // belongs to one — two players being carried at once must not spend each
   // other's allowance.
-  private readonly consecutiveWorldMoves = new WeakMap<Player, number>();
+  private readonly consecutiveWorldMoves = new WeakMap<
+    Player,
+    { moves: number; lastPulse: number }
+  >();
   // The moves hooks have asked for and the pulse has not carried out yet, in
   // the order they were asked for, so a world that schedules two steps gets
   // them in the order it wrote them. Empty on a resting engine: an entry lives
@@ -251,10 +259,10 @@ export class GameEngine implements IEngineAPI {
   // value is frozen, which is what lets a reader be handed it without a copy.
   private readonly playerValues = new Map<string, Map<string, JsonValue>>();
   // The (player, key) pairs changed in memory since they were last handed to the
-  // queue. A set only marks one of these, which is what keeps a world changing a
-  // value on every pulse off the disk until the next flush. Nested rather than
-  // one set of joined strings, because a key is the world's to choose and no
-  // separator is safe from it.
+  // queue, or whose write failed. A set only marks one of these, which is what
+  // keeps a world changing a value on every pulse off the disk until the next
+  // flush. Nested rather than one set of joined strings, because a key is the
+  // world's to choose and no separator is safe from it.
   private readonly dirtyValues = new Map<string, Set<string>>();
   // The pairs with a write already in the queue, nested for the same reason.
   // That write reads the latest value when its turn comes, so a flush finding
@@ -750,6 +758,10 @@ export class GameEngine implements IEngineAPI {
     this.world.clearCharacterRuntimeState();
     this.world.restoreCharacterPlacement();
 
+    // An async hook from the last run can resume after stop() emptied this
+    // queue, and its move must not be carried out on a player of this run.
+    this.scheduledMoves.length = 0;
+
     // Started on the same synchronous stretch as the flag above and cleared by
     // the same stop(), which is the whole of why there can never be two. The
     // only way past the throw at the top of this method is with that flag
@@ -794,6 +806,16 @@ export class GameEngine implements IEngineAPI {
       // this beat acts on a session whose time ran out on it. The handler
       // contains each teardown, because nothing above this timer would catch.
       this.connections?.expireHeld(this.pulseCount);
+
+      // start() before loadWorld() is a supported order, so this timer can fire
+      // on a world still being read. Its hooks wait for the whole of it: one
+      // running now would see half a world, what it set could be wiped by the
+      // value load, and after a load that failed it would never stop. The count
+      // above still advances, because the beat is the engine's and not the
+      // world's.
+      if (!this.worldLoaded) {
+        return;
+      }
 
       // The world before its rooms, so that anything the world changes on this
       // beat is already true when a room's hook reads it. The drain has already
@@ -1084,7 +1106,11 @@ export class GameEngine implements IEngineAPI {
     // inside the one that is still returning. The creator never picks between
     // the two, because there is nothing to pick: it is the same call, and
     // where it was made from is the answer.
-    if (isHookRunning()) {
+    //
+    // Only while started: on a stopped engine nothing will ever drain the queue,
+    // so `scheduled` would promise a move that cannot happen, and the call falls
+    // through to the no-player answer.
+    if (isHookRunning() && this.connections !== undefined) {
       this.scheduledMoves.push({ kind: 'exit', playerId, direction, options });
       // The status and nothing else, because nothing has happened yet. A room
       // here would have to be the one they are standing in, which is precisely
@@ -1092,24 +1118,24 @@ export class GameEngine implements IEngineAPI {
       return { status: 'scheduled' };
     }
 
-    // Nothing was running, so this is the player moving themselves, and that
-    // is the one thing that clears the count the drain keeps against them. A
-    // move and not any command at all: the count bounds how far the world may
+    // Running and not deferred, so this happens now. Only a step that really
+    // took the player somewhere, and that they asked for themselves, clears the
+    // count the drain keeps against them: the count bounds how far the world may
     // carry somebody from where they chose to be, and only a step they chose
-    // says where that is now — `look` and `who` are answered from wherever the
-    // world has just put them, and a player typing either while two rooms
-    // throw them about would be resetting the guard that is there to stop it.
-    // Cleared on the call and not on a move that succeeded, because what is
-    // being asked is where the call came from and not whether it found an exit.
+    // says where that is now. `look`, `who`, a direction with no exit and another
+    // player's command all leave it standing, because any of them repeated while
+    // two rooms throw the player about would reset the guard meant to stop it.
     //
     // Two reads of one map, this and performMove's own: the count is kept
     // against the session, and a move is asked for by id.
     const player = this.connections?.getPlayer(playerId);
-    if (player !== undefined) {
+    const result = this.performMove(playerId, direction, options);
+
+    if (result.status === 'moved' && player !== undefined && isOwnAction(playerId)) {
       this.consecutiveWorldMoves.delete(player);
     }
 
-    return this.performMove(playerId, direction, options);
+    return result;
   }
 
   // The move itself, with neither the deferral above it nor the count the
@@ -1182,20 +1208,27 @@ export class GameEngine implements IEngineAPI {
   // and the reset are decided here, and the move itself is performTeleport's, so
   // the drain can carry one out without being read as the player acting.
   movePlayerTo(playerId: string, roomId: string, options?: MoveOptions): TeleportResult {
-    if (isHookRunning()) {
+    if (isHookRunning() && this.connections !== undefined) {
       this.scheduledMoves.push({ kind: 'room', playerId, roomId, options });
       return { status: 'scheduled' };
     }
 
-    // No hook is on the stack, so this is the player's own action, and it clears
-    // the count on the call for the reason movePlayer gives: what matters is
-    // where the call came from, not whether it went anywhere.
+    // Clears the count on the terms movePlayer gives. A request for the room they
+    // are already in answers `moved` and took them nowhere, so it is not a step.
     const player = this.connections?.getPlayer(playerId);
-    if (player !== undefined) {
+    const origin = player?.currentRoomId;
+    const result = this.performTeleport(playerId, roomId, options);
+
+    if (
+      result.status === 'moved' &&
+      player !== undefined &&
+      roomId !== origin &&
+      isOwnAction(playerId)
+    ) {
       this.consecutiveWorldMoves.delete(player);
     }
 
-    return this.performTeleport(playerId, roomId, options);
+    return result;
   }
 
   private performTeleport(playerId: string, roomId: string, options?: MoveOptions): TeleportResult {
@@ -1381,7 +1414,16 @@ export class GameEngine implements IEngineAPI {
       // whichever of them they are standing in. Both kinds share the one count,
       // because a loop that alternates an exit with a teleport is still a player
       // who never gets a turn.
-      const ordered = (this.consecutiveWorldMoves.get(player) ?? 0) + 1;
+      //
+      // The count carries over only from this pulse or the one before it. Any
+      // request keeps the chain alive, including one that moves nobody or is
+      // refused below, so a world cannot free itself by alternating a real move
+      // with a failed one; only a pulse asking nothing for this player ends it.
+      const chain = this.consecutiveWorldMoves.get(player);
+      const moves = chain !== undefined && chain.lastPulse >= this.pulseCount - 1 ? chain.moves : 0;
+      this.consecutiveWorldMoves.set(player, { moves, lastPulse: this.pulseCount });
+
+      const ordered = moves + 1;
       if (!staysPut && ordered > MAX_CONSECUTIVE_WORLD_MOVES) {
         this.reportStuckPlayer(player, move);
         continue;
@@ -1398,7 +1440,7 @@ export class GameEngine implements IEngineAPI {
       // spend a legitimate trapdoor's allowance on somebody else's typo. A
       // staysPut request answers moved and carried nobody either.
       if (result.status === 'moved' && !staysPut) {
-        this.consecutiveWorldMoves.set(player, ordered);
+        this.consecutiveWorldMoves.set(player, { moves: ordered, lastPulse: this.pulseCount });
       }
     }
   }
@@ -1545,8 +1587,8 @@ export class GameEngine implements IEngineAPI {
   // second call to nest inside. A move is mid-flight while a hook runs — the
   // player belongs to one room and is on their way to another — whereas an
   // interaction moves nobody and edits no list, so one asked for from inside a
-  // hook settles before it returns, and the hook depth runHook keeps is a
-  // count precisely so a nested hook is ordinary rather than a case.
+  // hook settles before it returns, and the scope runHook opens restores the
+  // outer one when it returns, so a nested hook is ordinary rather than a case.
   interactWith(playerId: string, target: string): InteractResult {
     // The guard performMove opens with, and the same answer for the same two
     // cases: a player whose session ended between typing a name and this
@@ -1868,7 +1910,24 @@ export class GameEngine implements IEngineAPI {
         return;
       }
 
-      await this.stores.players.setValue(playerId, key, latest);
+      try {
+        await this.stores.players.setValue(playerId, key, latest);
+      } catch (error) {
+        // Marked again and left for the next flush, because the mark was consumed
+        // to queue this write and storage would otherwise stay behind until the
+        // world happened to set this key again. Never retried from here: one
+        // attempt per interval is what a store that stays down costs, and stop()
+        // drains this queue once and discards the marks without waiting on it.
+        const dirtyKeys = this.dirtyValues.get(playerId);
+        if (dirtyKeys === undefined) {
+          this.dirtyValues.set(playerId, new Set([key]));
+        } else {
+          dirtyKeys.add(key);
+        }
+
+        // Rethrown so the queue reports it like any other failed write.
+        throw error;
+      }
     });
   }
 
@@ -2050,7 +2109,7 @@ export class GameEngine implements IEngineAPI {
 // production. Failing here also fails before start() has bound anything, so
 // there is nothing half-running to unwind.
 //
-// Zero and negative are refused because setInterval reads them as "as soon as
+// Anything below 1 is refused because setInterval reads it as "as soon as
 // possible", which is a busy loop wearing the costume of a period; NaN is
 // refused for the same reason, since it is what a delay that could not be parsed
 // arrives as; and anything past the ceiling is refused because Node's own answer
@@ -2060,7 +2119,7 @@ export class GameEngine implements IEngineAPI {
 function resolvePulseMs(configured: number | undefined, name: string): number {
   const pulseMs = configured ?? DEFAULT_PULSE_MS;
 
-  if (!Number.isFinite(pulseMs) || pulseMs <= 0 || pulseMs > MAX_PULSE_MS) {
+  if (!Number.isFinite(pulseMs) || pulseMs < 1 || pulseMs > MAX_PULSE_MS) {
     throw new Error(
       `Engine '${name}' was given a pulseMs of ${pulseMs}, which is not a rate it can ` +
         `beat at. Give it a number of milliseconds between 1 and ${MAX_PULSE_MS}, or leave it ` +

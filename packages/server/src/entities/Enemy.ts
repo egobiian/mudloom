@@ -26,6 +26,13 @@ import { NPC } from './NPC.js';
 // combat enters the engine, as a visible change to IEnemyDef — wired here first
 // it would be a field nothing reads, and nobody reviewing the contract would
 // see that it exists.
+// The two numbers an enemy keeps, apart from the definition so that a loader
+// which has already read and checked them can hand over exactly what it checked.
+export interface IEnemyNumbers {
+  health?: number;
+  damage?: number;
+}
+
 export class Enemy extends NPC {
   // Server-side, like every other field a definition brings that the client has
   // no use for. The engine holds no combat rules, so nothing here moves either
@@ -34,16 +41,19 @@ export class Enemy extends NPC {
   readonly health?: number;
   readonly damage?: number;
 
-  constructor(def: IEnemyDef, id: string = def.id) {
+  constructor(def: IEnemyDef, id: string = def.id, numbers: IEnemyNumbers = def) {
     super(def, id);
+    // Read once each: on a definition with a getter, a second read could answer
+    // something other than the value just tested.
+    const { health, damage } = numbers;
     // exactOptionalPropertyTypes, as in every constructor here: an optional
     // property does not accept an undefined, so each is assigned only when the
     // definition carried a value.
-    if (def.health !== undefined) {
-      this.health = def.health;
+    if (health !== undefined) {
+      this.health = health;
     }
-    if (def.damage !== undefined) {
-      this.damage = def.damage;
+    if (damage !== undefined) {
+      this.damage = damage;
     }
   }
 

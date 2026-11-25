@@ -228,10 +228,30 @@ export class ConnectionHandler {
           // death must not be closed again: whatever carried it may be carrying
           // another session by now.
           const seated = this.sessionBehind(connection);
-          if (seated === undefined) {
-            connection.close();
-          } else {
-            this.endSession(seated);
+          try {
+            if (seated === undefined) {
+              connection.close();
+            } else {
+              this.endSession(seated);
+            }
+          } catch (closeError) {
+            // Contained because this runs inside a promise's .catch, where a
+            // throw is an unhandled rejection that ends the process for everyone.
+            //
+            // A connection whose close threw cannot be relied on to report
+            // disconnected(), so a session still seated is ended here, or it
+            // would hold its name forever. The identity check is for a transport
+            // that reported the death and then threw: that session is already
+            // gone and must not be torn down twice. finishHeld because it is the
+            // contained route into finishSession; clearing a hold that does not
+            // exist costs nothing.
+            this.logger.error('A connection could not be closed after a failed join', {
+              connection: connection.id,
+              error: messageOf(closeError),
+            });
+            if (seated !== undefined && this.byPlayerId.get(seated.id) === seated) {
+              this.finishHeld(seated.id);
+            }
           }
         });
         return;
@@ -486,6 +506,12 @@ export class ConnectionHandler {
       // the stop the way the rooms' floors do — in the engine's keeping,
       // waiting for the next session that claims it.
       this.detachInventory(player);
+      // Anyone still here is someone a transport failed to report, so this is
+      // the last chance to record when they were seen. Queued because stop()
+      // drains the queue after this call and before the stores close.
+      this.writes.enqueue('players.touch', { player: player.id }, async () => {
+        await this.players.touch(player.id);
+      });
     }
 
     this.byConnection.clear();
@@ -606,6 +632,18 @@ export class ConnectionHandler {
     const startRoom = this.world.getStartRoom();
 
     const found = await this.players.findByUsername(username);
+
+    // Before the first write: the stores may already belong to the next run, and
+    // a row created there by this attempt could refuse that run's own join for
+    // the same name at the unique index.
+    if (this.shuttingDown) {
+      this.logger.info('Abandoned a join: the engine stopped while the store answered', {
+        connection: connection.id,
+        player: username,
+      });
+      return;
+    }
+
     // A name nobody has claimed becomes a player, in the start room. A name
     // somebody has is that player, wherever they left off.
     const stored = found ?? (await this.players.create({ username, roomId: startRoom.id }));
@@ -648,6 +686,19 @@ export class ConnectionHandler {
     // and where they left off — true whether or not they got in.
     if (this.diedJoining.has(connection)) {
       this.logger.info('Abandoned a join: the connection died while the store answered', {
+        connection: connection.id,
+        player: stored.username,
+      });
+      return;
+    }
+
+    // Once the engine is stopping, clear() may already have emptied the records
+    // the check above reads, and the rooms outlive this handler, so a player
+    // seated now would stand in the next run's occupant list with nothing able
+    // to remove them. The flag and not the records, because it is set once and
+    // survives clear(), and this handler is never reused for another run.
+    if (this.shuttingDown) {
+      this.logger.info('Abandoned a join: the engine stopped while the store answered', {
         connection: connection.id,
         player: stored.username,
       });
@@ -729,6 +780,13 @@ export class ConnectionHandler {
     );
 
     this.logger.info('Player joined', { player: player.username, room: room.id });
+
+    // A transport may report a death synchronously inside the welcome's send.
+    // With no grace that teardown has already run, so onPlayerJoin would
+    // initialize somebody who is gone, with no onPlayerLeave ever to follow it.
+    if (this.byPlayerId.get(player.id) !== player) {
+      return;
+    }
 
     // The two hooks come last of everything above, and the welcome is the part
     // that matters: a hook speaks to the player through game:output, and a
@@ -823,7 +881,18 @@ export class ConnectionHandler {
     // very wire that connection used, and closing it could cut the session this
     // call is in the middle of rescuing.
     if (!wasHeld) {
-      previous.close();
+      // Contained, because the player has already left the connection index: a
+      // throw here would strand them with no connection and no hold, so nothing
+      // could ever end the session and the name would stay taken.
+      try {
+        previous.close();
+      } catch (error) {
+        this.logger.error('The previous connection could not be closed on a takeover', {
+          player: player.username,
+          connection: previous.id,
+          error: messageOf(error),
+        });
+      }
     }
 
     player.attach(connection);
