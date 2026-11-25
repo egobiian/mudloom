@@ -18,11 +18,13 @@ import type {
 import { PROTOCOL_VERSION } from '@mudloom/shared';
 
 import { CharacterPanel } from './components/CharacterPanel.js';
-import { ChatLog, arrivalEntry, chatEntry, departureEntry, outputEntry } from './components/ChatLog.js';
+import { ChatLog, arrivalEntry, chatEntry, departureEntry, locationEntry, outputEntry } from './components/ChatLog.js';
 import type { LogEntry } from './components/ChatLog.js';
 import { CommandInput } from './components/CommandInput.js';
 import { GameLayout } from './components/GameLayout.js';
+import { GroupPanel } from './components/GroupPanel.js';
 import { Header } from './components/Header.js';
+import { Inventory } from './components/Inventory.js';
 import { describeRejection, LoginScreen } from './components/LoginScreen.js';
 import { directionOf, Minimap, placeRoom } from './components/Minimap.js';
 import type { VisitedRoom } from './components/Minimap.js';
@@ -89,6 +91,12 @@ export default function App() {
   // a stale direction would place the next room in the wrong square.
   const pendingDirectionRef = useRef<string | undefined>(undefined);
   const currentRoomIdRef = useRef<string | undefined>(undefined);
+  // The name of the room just arrived in, held only until the next
+  // game:output. The engine sends a walked move's room:update and then, right
+  // behind it on the same connection, the destination's name as a plain
+  // narrative line; this is what lets handleOutput tell that one line from
+  // any other narrative.
+  const arrivedAtRef = useRef<string | undefined>(undefined);
   // The exits of the room the player is currently standing in, so sendCommand
   // can read a direction the way the engine does — against those names first —
   // without depending on room and being rebuilt on every arrival.
@@ -96,6 +104,12 @@ export default function App() {
 
   const append = useCallback((entry: LogEntry): void => {
     setEntries((previous) => [...previous, entry]);
+  }, []);
+
+  // Local only: it empties what is on screen and tells the server nothing.
+  // Room, inventory, stats, group and the map are not part of the log.
+  const clearLog = useCallback((): void => {
+    setEntries([]);
   }, []);
 
   const sendCommand = useCallback(
@@ -127,6 +141,12 @@ export default function App() {
       const from = currentRoomIdRef.current;
       const direction = pendingDirectionRef.current;
       pendingDirectionRef.current = undefined;
+      // Only a change of room arms the waypoint check in handleOutput: a
+      // room:update for the room already held, or a reconnection resuming in
+      // it, must not.
+      if (next.id !== from) {
+        arrivedAtRef.current = next.name;
+      }
       currentRoomIdRef.current = next.id;
       currentExitsRef.current = next.exits;
       setVisited((previous) => placeRoom(previous, next, from, direction));
@@ -182,6 +202,7 @@ export default function App() {
       pendingNameRef.current = undefined;
       pendingDirectionRef.current = undefined;
       currentRoomIdRef.current = undefined;
+      arrivedAtRef.current = undefined;
       currentExitsRef.current = [];
       setPlayerId(undefined);
       setRoom(undefined);
@@ -219,7 +240,24 @@ export default function App() {
       socket.connect();
     };
 
+    // Only the output immediately after an arrival can be the engine's
+    // announcement of the room, so the pending name is spent on the first one
+    // whether it matches or not. That leaves a teleport's own text, and a later
+    // `look` that merely starts with the room's name, as ordinary narrative.
+    // This is an inference from state and order, not a parse of what the
+    // server said.
     const handleOutput = (output: GameOutput): void => {
+      const arrivedAt = arrivedAtRef.current;
+      arrivedAtRef.current = undefined;
+      if (
+        arrivedAt !== undefined &&
+        output.type === 'narrative' &&
+        output.from === undefined &&
+        output.content === arrivedAt
+      ) {
+        append(locationEntry(arrivedAt));
+        return;
+      }
       append(outputEntry(output));
     };
 
@@ -355,34 +393,32 @@ export default function App() {
 
   return (
     <GameLayout
-      header={<Header onCommand={sendCommand} />}
+      header={<Header onCommand={sendCommand} connected={connected} />}
       left={
         <>
           <CharacterPanel player={me} stats={stats} />
+          <GroupPanel group={group} playerId={playerId} />
+          <Inventory items={inventory} onCommand={sendCommand} />
+        </>
+      }
+      centre={
+        <>
           <RoomPanel room={room} onCommand={sendCommand} />
+          <ChatLog entries={entries} roomName={room.name} onClear={clearLog} />
+          <CommandInput onCommand={sendCommand} disabled={!connected} />
+        </>
+      }
+      right={
+        <>
           <Minimap
             visited={visited}
             currentRoomId={room.id}
             currentExits={room.exits}
             onCommand={sendCommand}
           />
+          <Sidebar room={room} playerId={playerId} onCommand={sendCommand} />
         </>
       }
-      centre={
-        <>
-          <ChatLog entries={entries} roomName={room.name} />
-          <CommandInput onCommand={sendCommand} disabled={!connected} />
-        </>
-      }
-      right={(
-        <Sidebar
-          room={room}
-          inventory={inventory}
-          group={group}
-          playerId={playerId}
-          onCommand={sendCommand}
-        />
-      )}
     />
   );
 }

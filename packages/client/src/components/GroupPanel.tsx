@@ -29,9 +29,14 @@ export function GroupPanel({ group, playerId }: GroupPanelProps) {
       </div>
       {group.members.map((member) => (
         <div key={member.id} className="presence-row">
-          <span className="presence-name">{member.username}</span>
-          {member.id === group.leaderId && <span className="group-tag">leader</span>}
-          {member.id === playerId && <span className="group-tag">you</span>}
+          <span className="presence-marker presence-marker-dot" aria-hidden="true">●</span>
+          <div className="presence-body presence-line">
+            <span className="presence-name">
+              {member.username}
+              {member.id === playerId && <span className="presence-self">{' (you)'}</span>}
+            </span>
+            {member.id === group.leaderId && <span className="presence-tag">leader</span>}
+          </div>
         </div>
       ))}
     </div>

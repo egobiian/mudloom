@@ -1,63 +1,87 @@
 /* Mudloom client — global stylesheet.
  *
- * Values are copied verbatim from the design ("Interfaz MUD en React"). Every
- * colour is oklch, kept unconverted: the palette holds together through
- * lightness and chroma relationships that a hex conversion would destroy.
- * Class names below are the ones the components already render — none is
- * invented here, and none they carry is left unstyled.
+ * The tokens started from the design ("Interfaz MUD en React") and have been
+ * tuned since; the layout is the project's own and departs from that design.
+ * Components reference tokens only: a colour or a spacing step that is not in
+ * :root belongs there first. Every class a component renders has a rule here,
+ * and no rule is left for a class nothing renders.
  */
 
 /* ── Tokens ─────────────────────────────────────────── */
 
 :root {
   /* Surfaces */
-  --bg: oklch(0.17 0.012 265);
-  --panel: oklch(0.213 0.013 265);
-  --panel-log: oklch(0.203 0.013 265);
-  --panel-input: oklch(0.19 0.013 265);
-  --track: oklch(0.26 0.014 265);
+  --bg: #14181e; /* main area */
+  --bg-side: #0f1217; /* side columns */
+  --panel: #191c23; /* headers and the login card */
+  --panel-log: var(--bg);
+  --panel-input: var(--bg-side);
+  --track: #232830;
 
   /* Borders */
-  --border: oklch(0.27 0.014 265);
-  --border-soft: oklch(0.25 0.014 265);
-  --border-row: oklch(0.24 0.013 265);
+  --border: #262b33;
+  --border-soft: #21262d;
+  --border-row: #1f242b;
 
   /* Text */
-  --text: oklch(0.86 0.01 265);
-  --text-strong: oklch(0.9 0.01 265);
-  --text-body: oklch(0.72 0.01 265);
-  --muted: oklch(0.55 0.012 265);
-  --muted-dim: oklch(0.52 0.012 265);
-  --muted-dimmer: oklch(0.48 0.012 265);
-  --time: oklch(0.44 0.012 265);
+  --text: #d5dce3;
+  --text-strong: #e8edf2;
+  --text-body: #969da8; /* secondary */
+  --muted: #737c88; /* auxiliary */
+  --muted-dim: #68717d;
+  --muted-dimmer: #5d6672;
+  --time: #66707c;
 
   /* Accents */
-  --accent: oklch(0.72 0.06 200);
-  --accent-bright: oklch(0.79 0.08 200);
-  --accent-room: oklch(0.9 0.02 200);
-  --logo-a: oklch(0.78 0.04 200);
-  --logo-b: oklch(0.66 0.09 305);
-  --npc: oklch(0.76 0.07 115);
-  --enemy: oklch(0.7 0.1 25);
-  --item: oklch(0.78 0.1 95);
-  --group: oklch(0.74 0.08 305);
-  --hp-text: oklch(0.76 0.09 25);
-  --hp-fill: oklch(0.62 0.13 25);
-  --scrollbar: oklch(0.32 0.014 265);
+  --accent: #8fc5cb; /* interaction */
+  --accent-bright: #a9d6db;
+  --accent-rule: color-mix(in srgb, var(--accent) 45%, transparent);
+  --danger: #d97873; /* health and combat */
+  --reward: #c9b37c; /* gold */
+  --magic: #a68cc9; /* experience */
+  --npc: #a9c27c;
+  --enemy: var(--danger);
+  --item: var(--reward);
+  --group: var(--magic);
+  --ok: #7fbf8f;
+  --logo-a: #9ab9bf;
+  --logo-b: #a68cc9;
+  --scrollbar: #2f353e;
+
+  /* Derived surfaces for the controls */
+  --accent-bg: color-mix(in srgb, var(--accent) 8%, var(--bg-side));
+  --accent-bg-hover: color-mix(in srgb, var(--accent) 16%, var(--bg-side));
+  --accent-border: color-mix(in srgb, var(--accent) 32%, var(--border));
+  --danger-bg: color-mix(in srgb, var(--danger) 10%, var(--panel));
+  --danger-bg-hover: color-mix(in srgb, var(--danger) 18%, var(--panel));
+  --danger-border: color-mix(in srgb, var(--danger) 35%, var(--border));
+  --on-accent: #10161a;
 
   /* Log message colours, one per OutputType, plus chat. `error` is amber and
-     not red on purpose: the mock spends its one red on combat, and a player
-     scanning a busy log can only spot the moment something turned on them at
-     a glance if red means danger and nothing else. A mistyped command is a
-     different kind of event entirely, and amber is the terminal convention
-     for it. */
-  --out-narrative: oklch(0.78 0.05 200);
-  --out-dialogue: oklch(0.74 0.08 305);
-  --out-system: oklch(0.62 0.012 265);
-  --out-info: oklch(0.76 0.07 115);
-  --out-combat: oklch(0.74 0.09 25);
-  --out-error: oklch(0.8 0.1 75);
-  --out-chat: oklch(0.84 0.01 265);
+     not red on purpose: red means danger and nothing else, so a player
+     scanning a busy log can spot the moment something turned on them at a
+     glance. A mistyped command is a different kind of event entirely, and
+     amber is the terminal convention for it. */
+  --out-narrative: #b3bac4;
+  --out-dialogue: #b7a2d6;
+  --out-system: #7f8895;
+  --out-info: var(--accent);
+  --out-combat: var(--danger);
+  --out-error: #e0b25c;
+  --out-chat: var(--text);
+
+  /* Spacing */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+
+  /* Shape and motion */
+  --radius: 4px;
+  --radius-lg: 6px;
+  --ease: 0.12s ease;
 
   /* Typography */
   --font-sans: 'IBM Plex Sans', system-ui, sans-serif;
@@ -84,6 +108,10 @@ body {
   color: var(--text);
 }
 
+p {
+  margin: 0;
+}
+
 button {
   font-family: inherit;
   font-size: inherit;
@@ -102,7 +130,7 @@ input {
 }
 
 input::placeholder {
-  color: var(--muted-dim);
+  color: var(--muted);
 }
 
 ::-webkit-scrollbar {
@@ -112,7 +140,7 @@ input::placeholder {
 
 ::-webkit-scrollbar-thumb {
   background: var(--scrollbar);
-  border-radius: 4px;
+  border-radius: var(--radius);
 }
 
 ::-webkit-scrollbar-track {
@@ -127,16 +155,16 @@ input::placeholder {
 }
 
 /* A dark theme that drops the browser's default outline is unusable by
-   keyboard unless something replaces it. This covers every button and input,
-   including the command input field, whose resting state below sets
-   `outline: none` the way the design does. */
+   keyboard unless something replaces it. This covers every button and input;
+   the command input's field draws none of its own, and its bar shows focus
+   through :focus-within instead. */
 button:focus-visible,
 input:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
 
-/* ── Shared panel treatment ─────────────────────────── */
+/* ── Shared section treatment ───────────────────────── */
 
 .section-label {
   font-family: var(--font-mono);
@@ -146,64 +174,115 @@ input:focus-visible {
   color: var(--muted);
 }
 
+/* A section of a side column: flush, separated from the next by a rule
+   rather than floated as a card. */
 .panel {
-  background: var(--panel);
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 14px;
+  padding: var(--space-3) var(--space-4);
+  border-bottom: 1px solid var(--border);
   display: flex;
   flex-direction: column;
-  gap: 11px;
+  gap: var(--space-2);
 }
 
 /* ── Layout ─────────────────────────────────────────── */
 
 .game-layout {
-  min-height: 100vh;
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-  padding: 14px;
+  height: 100dvh;
+  overflow: hidden;
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+}
+
+.game-layout-header {
+  border-bottom: 1px solid var(--border);
+  background: var(--panel);
 }
 
 .game-layout-main {
-  flex: 1;
   min-height: 0;
-  display: flex;
-  flex-wrap: wrap;
-  gap: 12px;
-  align-items: stretch;
+  display: grid;
+  grid-template-columns: 240px minmax(0, 1fr) 310px;
 }
 
-/* flex-wrap plus these bases is the entire responsive story: on a narrow
-   screen the three columns stack in source order with no media query. */
+/* Each side column scrolls on its own; min-height: 0 is what lets a grid
+   item shrink below its content instead of stretching the shell. */
+.game-layout-left,
+.game-layout-right {
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-side);
+}
+
 .game-layout-left {
-  flex: 1 1 250px;
-  min-width: 240px;
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-
-.game-layout-centre {
-  flex: 999 1 420px;
-  min-width: 320px;
-  min-height: 420px;
-  display: flex;
-  flex-direction: column;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  /* Load-bearing: the log and the command bar are flush rectangles inside
-     this card, and only this clips them to the card's rounded corners. */
-  overflow: hidden;
+  border-right: 1px solid var(--border);
 }
 
 .game-layout-right {
-  flex: 1 1 230px;
-  min-width: 220px;
+  border-left: 1px solid var(--border);
+}
+
+/* The last section of a column needs no rule under it. */
+.game-layout-left > :last-child,
+.game-layout-right > :last-child {
+  border-bottom: none;
+}
+
+/* Room bar, log and command bar stacked. min-height: 0 and overflow: hidden
+   are load-bearing: they are what keep the log scrolling inside the column
+   instead of growing it. */
+.game-layout-centre {
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  background: var(--bg);
+}
+
+@media (max-width: 1100px) {
+  .game-layout-main {
+    grid-template-columns: 210px minmax(0, 1fr) 266px;
+  }
+}
+
+/* One column, and the page scrolls: three stacked scroll areas on a phone
+   would leave no room to read any of them. */
+@media (max-width: 820px) {
+  .game-layout {
+    height: auto;
+    overflow: visible;
+    grid-template-rows: auto auto;
+  }
+
+  .game-layout-main {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .game-layout-centre {
+    order: 1;
+    overflow: visible;
+  }
+
+  .game-layout-centre .log {
+    flex: none;
+    min-height: 60vh;
+  }
+
+  .game-layout-left {
+    order: 2;
+    overflow-y: visible;
+    border-right: none;
+    border-top: 1px solid var(--border);
+  }
+
+  .game-layout-right {
+    order: 3;
+    overflow-y: visible;
+    border-left: none;
+    border-top: 1px solid var(--border);
+  }
 }
 
 /* ── Header ─────────────────────────────────────────── */
@@ -212,9 +291,40 @@ input:focus-visible {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
-  flex-wrap: wrap;
-  padding: 0 4px;
+  gap: var(--space-4);
+  min-height: 44px;
+  padding: 0 var(--space-4);
+}
+
+.app-header-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+}
+
+.app-header-status {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  color: var(--muted);
+}
+
+.app-header-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--muted-dimmer);
+}
+
+.app-header-status-online .app-header-dot {
+  background: var(--ok);
+}
+
+.app-header-status-offline .app-header-dot {
+  background: var(--out-error);
 }
 
 .app-header-logo,
@@ -244,60 +354,95 @@ input:focus-visible {
   font-size: 11px;
   letter-spacing: 0.1em;
   text-transform: uppercase;
-  color: oklch(0.72 0.06 25);
-  background: oklch(0.23 0.02 25);
-  border: 1px solid oklch(0.33 0.04 25);
-  border-radius: 5px;
-  padding: 7px 13px;
+  color: var(--danger);
+  background: var(--danger-bg);
+  border: 1px solid var(--danger-border);
+  border-radius: var(--radius);
+  padding: var(--space-1) var(--space-3);
+  transition: background var(--ease), color var(--ease);
 }
 
 .app-header-disconnect:hover {
-  background: oklch(0.29 0.04 25);
-  color: oklch(0.85 0.08 25);
+  background: var(--danger-bg-hover);
+  color: var(--text-strong);
 }
 
 /* ── Character panel ────────────────────────────────── */
 
-.character-panel-portrait {
-  width: 56px;
-  height: 56px;
-  border-radius: 6px;
-  border: 1px solid oklch(0.29 0.014 265);
-  /* The hatched stand-in for every entity with no image — there is no
-     portrait in the contract for a player, so none is invented. */
-  background: repeating-linear-gradient(
-    135deg,
-    oklch(0.25 0.013 265) 0 6px,
-    oklch(0.22 0.013 265) 6px 12px
-  );
+.character-panel {
+  gap: var(--space-2);
+}
+
+.character-panel-identity {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-3);
 }
 
 .character-panel-name {
+  min-width: 0;
+  overflow-wrap: anywhere;
   font-family: var(--font-sans);
-  font-size: 14px;
+  font-size: 20px;
   font-weight: 600;
+  line-height: 1.2;
   color: var(--text-strong);
 }
 
-/* The list of stats, one row under another. It exists only when the server
-   sent at least one, so an empty list leaves no gap behind. */
+.character-panel-level {
+  flex-shrink: 0;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  letter-spacing: 0.1em;
+  color: var(--muted);
+}
+
+/* The list of stats, set off from the name by a rule. It exists only when
+   there is at least one row to show, so an empty list leaves nothing behind. */
 .character-panel-stats {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: var(--space-3);
+  margin-top: var(--space-1);
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--border-soft);
 }
 
 .stat-bar {
+  /* The tone modifiers below set these two; the neutral one is the default. */
+  --stat-value: var(--text-body);
+  --stat-fill: var(--muted);
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: var(--space-1);
+}
+
+.stat-bar-danger {
+  --stat-value: var(--danger);
+  --stat-fill: var(--danger);
+}
+
+.stat-bar-magic {
+  --stat-value: var(--magic);
+  --stat-fill: var(--magic);
+}
+
+.stat-bar-reward {
+  --stat-value: var(--reward);
+  --stat-fill: var(--reward);
+}
+
+.stat-bar-neutral {
+  --stat-value: var(--text-body);
+  --stat-fill: var(--muted);
 }
 
 .stat-bar-label {
   display: flex;
   align-items: baseline;
   justify-content: space-between;
-  gap: 8px;
+  gap: var(--space-2);
 }
 
 /* A world picks its labels, so one can be long: it wraps inside its own
@@ -315,13 +460,13 @@ input:focus-visible {
 .stat-bar-value {
   flex-shrink: 0;
   font-family: var(--font-mono);
-  font-size: 11px;
-  color: var(--hp-text);
+  font-size: 12px;
+  color: var(--stat-value);
 }
 
 .stat-bar-track {
-  height: 6px;
-  border-radius: 3px;
+  height: 5px;
+  border-radius: 2px;
   background: var(--track);
   overflow: hidden;
 }
@@ -330,30 +475,39 @@ input:focus-visible {
    data rather than styling, so this rule never sets it. */
 .stat-bar-fill {
   height: 100%;
-  background: var(--hp-fill);
+  background: var(--stat-fill);
 }
 
-/* ── Room panel ─────────────────────────────────────── */
+/* ── Room bar ───────────────────────────────────────── */
+
+.room-panel {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-4);
+  padding: var(--space-3) var(--space-4);
+  border-bottom: 1px solid var(--border);
+  background: var(--panel);
+}
+
+.room-panel-body {
+  flex: 1 1 240px;
+  min-width: 0;
+}
 
 .room-panel-name {
   font-family: var(--font-sans);
-  font-size: 15px;
+  font-size: 18px;
   font-weight: 600;
-  color: var(--accent-room);
-}
-
-.room-panel-image {
-  width: 100%;
-  height: 108px;
-  border-radius: 6px;
-  border: 1px solid var(--border);
-  object-fit: cover;
+  line-height: 1.3;
+  color: var(--text-strong);
 }
 
 .room-panel-description {
-  margin: 0;
   font-family: var(--font-sans);
-  font-size: 14px;
+  font-size: 13px;
   color: var(--text-body);
   text-wrap: pretty;
 }
@@ -361,155 +515,97 @@ input:focus-visible {
 .room-panel-exits {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
+  gap: var(--space-2);
 }
 
 .room-panel-exit {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   font-family: var(--font-mono);
   font-size: 11px;
-  letter-spacing: 0.06em;
+  letter-spacing: 0.08em;
   text-transform: uppercase;
-  color: oklch(0.76 0.06 200);
-  background: oklch(0.24 0.015 210);
-  border: 1px solid oklch(0.32 0.02 210);
-  border-radius: 5px;
-  padding: 5px 9px;
+  color: var(--accent);
+  background: var(--accent-bg);
+  border: 1px solid var(--accent-border);
+  border-radius: var(--radius);
+  padding: 5px var(--space-2);
+  transition: background var(--ease), color var(--ease), border-color var(--ease);
 }
 
 .room-panel-exit:hover {
-  background: oklch(0.29 0.025 210);
-  color: oklch(0.88 0.07 200);
+  background: var(--accent-bg-hover);
+  color: var(--accent-bright);
+  border-color: var(--accent);
 }
 
-/* ── Room panel: items, characters and dangers ──────── */
-
-.room-panel-section {
-  display: flex;
-  flex-direction: column;
-  gap: 9px;
+.room-panel-exit:active {
+  background: var(--bg-side);
 }
 
-/* One accent per section, the same pairing the sidebar uses for its own
-   Inventory, NPC and enemy panels, so every view of the same thing agrees on
-   what colour it is. */
-.room-panel-items .section-label {
-  color: var(--item);
-}
-
-.room-panel-characters .section-label {
-  color: var(--npc);
-}
-
-.room-panel-dangers .section-label {
-  color: var(--enemy);
-}
-
-.room-panel-item-row {
-  display: flex;
-  gap: 10px;
-  align-items: flex-start;
-  padding: 9px 0 0;
-  border-top: 1px solid var(--border-row);
-}
-
-.room-panel-item-image {
-  flex: 0 0 40px;
-  width: 40px;
-  height: 40px;
-  border-radius: 6px;
-  border: 1px solid var(--border);
-  object-fit: cover;
-}
-
-.room-panel-item-body {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-}
-
-.room-panel-item-name {
-  align-self: flex-start;
-  font-family: var(--font-sans);
-  font-size: 14px;
-  font-weight: 600;
-  color: var(--text);
-}
-
-.room-panel-item-name:hover {
-  color: var(--text-strong);
-}
-
-.room-panel-item-description {
-  margin: 0;
-  font-family: var(--font-sans);
-  font-size: 13px;
-  color: var(--text-body);
-  text-wrap: pretty;
-}
-
-.room-panel-character-row {
-  display: flex;
-  gap: 10px;
-  align-items: flex-start;
-  padding: 9px 0 0;
-  border-top: 1px solid var(--border-row);
-}
-
-.room-panel-character-image {
-  flex: 0 0 40px;
-  width: 40px;
-  height: 40px;
-  border-radius: 6px;
-  border: 1px solid var(--border);
-  object-fit: cover;
-}
-
-.room-panel-character-body {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-}
-
-.room-panel-character-name {
-  align-self: flex-start;
-  font-family: var(--font-sans);
-  font-size: 14px;
-  font-weight: 600;
-  color: var(--text);
-}
-
-.room-panel-character-name:hover {
-  color: var(--text-strong);
-}
-
-.room-panel-character-description {
-  margin: 0;
-  font-family: var(--font-sans);
-  font-size: 13px;
-  color: var(--text-body);
-  text-wrap: pretty;
+.room-panel-exit-glyph {
+  color: var(--muted);
 }
 
 /* ── Minimap ────────────────────────────────────────── */
 
+.minimap-header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+}
+
+.minimap-north {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  color: var(--muted-dimmer);
+}
+
+/* The board is three equal tracks and nothing else, so the SVG behind it can
+   place a cell's centre at a half of a track whatever size the cells are. */
+.minimap-board {
+  position: relative;
+  width: 144px;
+  height: 144px;
+  align-self: center;
+}
+
+.minimap-lines {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+
+.minimap-line {
+  stroke: var(--accent-rule);
+  stroke-width: 1.5px;
+  vector-effect: non-scaling-stroke;
+}
+
 .minimap-grid {
+  position: relative;
   display: grid;
-  gap: 6px;
-  /* grid-template-columns is set inline by Minimap: the column count is
-     derived from the rooms actually visited, so no fixed value belongs here. */
+  grid-template-columns: repeat(3, 1fr);
+  grid-template-rows: repeat(3, 1fr);
+  width: 100%;
+  height: 100%;
 }
 
 .minimap-cell {
-  aspect-ratio: 1;
-  border-radius: 5px;
+  width: 42px;
+  height: 42px;
+  place-self: center;
+  border-radius: var(--radius-lg);
   border: 1px solid transparent;
   display: flex;
   align-items: center;
   justify-content: center;
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: 13px;
+  transition: background var(--ease), border-color var(--ease);
 }
 
 .minimap-cell:disabled {
@@ -519,34 +615,44 @@ input:focus-visible {
 }
 
 .minimap-cell-here {
-  background: oklch(0.33 0.05 200);
-  border-color: oklch(0.5 0.07 200);
-  color: oklch(0.9 0.06 200);
+  background: var(--accent-bg-hover);
+  border-color: var(--accent);
+  color: var(--accent-bright);
 }
 
 .minimap-cell-visited {
-  background: oklch(0.245 0.014 265);
-  border-color: var(--track);
-  color: oklch(0.66 0.012 265);
+  background: var(--panel);
+  border-color: var(--border);
+  color: var(--text-body);
 }
 
 .minimap-cell-known {
-  background: oklch(0.195 0.012 265);
-  border-color: var(--track);
-  color: oklch(0.36 0.012 265);
+  background: var(--bg);
+  border-color: var(--border);
+  color: var(--muted);
 }
 
+.minimap-cell-visited:hover,
+.minimap-cell-known:hover {
+  background: var(--accent-bg);
+  border-color: var(--accent-border);
+}
+
+/* A direction with no exit: a placeholder that keeps the compass shape and is
+   close to invisible. */
 .minimap-cell-empty {
-  background: oklch(0.195 0.012 265);
-  border-color: var(--track);
+  background: var(--bg);
+  border-color: var(--border-row);
+  opacity: 0.4;
 }
 
 .minimap-legend {
   display: flex;
-  gap: 12px;
+  justify-content: center;
+  gap: var(--space-3);
   font-family: var(--font-mono);
   font-size: 10px;
-  color: var(--muted-dim);
+  color: var(--muted);
 }
 
 /* ── Log column ─────────────────────────────────────── */
@@ -564,13 +670,42 @@ input:focus-visible {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 10px 14px;
+  padding: var(--space-2) var(--space-4);
   border-bottom: 1px solid var(--border-soft);
+}
+
+.log-header-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+}
+
+.log-clear {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--muted);
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 3px var(--space-2);
+  transition: background var(--ease), color var(--ease);
+}
+
+.log-clear:hover:not(:disabled) {
+  color: var(--text-strong);
+  background: var(--track);
+}
+
+.log-clear:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
 }
 
 .log-header-room {
   font-size: 11px;
-  color: oklch(0.45 0.012 265);
+  color: var(--muted);
 }
 
 .log-body {
@@ -579,24 +714,27 @@ input:focus-visible {
      content's height, so the log stretches the page instead of scrolling. */
   min-height: 0;
   overflow-y: auto;
-  padding: 14px;
+  padding: var(--space-4);
   display: flex;
   flex-direction: column;
-  gap: 7px;
+  gap: var(--space-2);
 }
 
 .log-line {
   display: flex;
-  gap: 9px;
+  gap: var(--space-3);
   align-items: baseline;
   font-size: 13px;
   line-height: 1.6;
 }
 
+/* Quieter than the text beside it but still readable, in a column of fixed
+   width so every line of text starts at the same place. */
 .log-time {
   flex: 0 0 62px;
   width: 62px;
   font-size: 11px;
+  font-variant-numeric: tabular-nums;
   color: var(--time);
 }
 
@@ -605,6 +743,7 @@ input:focus-visible {
    its spaces survive. Long lines still wrap, and overflow-wrap stops an
    unbroken word from pushing the column wider. */
 .log-text {
+  min-width: 0;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   text-wrap: pretty;
@@ -622,8 +761,15 @@ input:focus-visible {
 
 /* One rule per OutputType, so a player scanning a busy log spots the moment
    something turned on them before reading a single word. */
+
+/* Narrative is the world describing itself: set in from the margin behind a
+   thin rule, in italics, with room between lines for a long paragraph. */
 .log-line-narrative .log-text {
   color: var(--out-narrative);
+  font-style: italic;
+  line-height: 1.75;
+  padding-left: var(--space-3);
+  border-left: 2px solid var(--accent-rule);
 }
 
 .log-line-dialogue .log-text {
@@ -650,18 +796,25 @@ input:focus-visible {
   color: var(--out-chat);
 }
 
+/* A waypoint, not a message: mono and upright, a little heavier than the
+   lines around it, in the interaction tone, with no rule beside it. */
+.log-line-location .log-text {
+  color: var(--accent);
+  font-weight: 600;
+}
+
 /* Arrival and departure are the room reporting who came and went, not the
    world speaking or the engine erroring, so neither reaches for an output
    colour: both stay in the muted family already used for the log's own
-   chrome (timestamps, the room label). Arrival takes the brighter of the two
-   and departure the dimmer, so a step in and a step out read apart from each
-   other without either drawing the eye the way narrative or combat do. */
+   chrome. Arrival takes the brighter of the two and departure the dimmer, so
+   a step in and a step out read apart without either drawing the eye the way
+   narrative or combat do. */
 .log-line-arrival .log-text {
   color: var(--muted);
 }
 
 .log-line-departure .log-text {
-  color: var(--muted-dim);
+  color: var(--muted-dimmer);
 }
 
 /* ── Command bar ────────────────────────────────────── */
@@ -669,11 +822,19 @@ input:focus-visible {
 .command-input {
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 11px 14px;
-  border-top: 1px solid var(--border-soft);
+  gap: var(--space-3);
+  margin: var(--space-3) var(--space-4);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
   background: var(--panel-input);
   font-family: var(--font-mono);
+  transition: border-color var(--ease);
+}
+
+/* The field draws no outline of its own, so the whole bar answers for it. */
+.command-input:focus-within {
+  border-color: var(--accent);
 }
 
 .command-input-prompt {
@@ -700,19 +861,32 @@ input:focus-visible {
   background: transparent;
   border: none;
   outline: none;
-  color: oklch(0.88 0.01 265);
+  color: var(--text-strong);
+  caret-color: var(--accent);
   font-size: 13px;
-  padding: 4px 0;
+  padding: var(--space-1) 0;
+}
+
+/* More specific than the global input:focus-visible rule, which would
+   otherwise draw a second box inside the bar. The bar's own :focus-within
+   border is the focus indicator for this field. */
+.command-input-field:focus-visible {
+  outline: none;
 }
 
 .command-input-send {
   font-size: 11px;
   letter-spacing: 0.08em;
   text-transform: uppercase;
-  color: oklch(0.2 0.01 265);
+  color: var(--on-accent);
   background: var(--accent);
-  border-radius: 5px;
-  padding: 6px 12px;
+  border-radius: var(--radius);
+  padding: 5px var(--space-3);
+  transition: background var(--ease);
+}
+
+.command-input-send-glyph {
+  margin-left: 6px;
 }
 
 .command-input-send:hover:not(:disabled) {
@@ -724,11 +898,36 @@ input:focus-visible {
   opacity: 0.6;
 }
 
-/* ── Presence panels (Players / NPCs / Enemies) ────────*/
+/* ── Presence sections (Players / NPCs / Enemies / Items / Group / Inventory) ── */
 
+/* Each section sets one tone; its label and its markers both read it. */
 .presence {
-  padding: 13px 14px;
-  gap: 9px;
+  --presence-tone: var(--muted);
+}
+
+.presence-players {
+  --presence-tone: var(--accent);
+}
+
+.presence-npcs {
+  --presence-tone: var(--npc);
+}
+
+.presence-enemies {
+  --presence-tone: var(--enemy);
+}
+
+.presence-items,
+.presence-inventory {
+  --presence-tone: var(--item);
+}
+
+.presence-group {
+  --presence-tone: var(--group);
+}
+
+.presence .section-label {
+  color: var(--presence-tone);
 }
 
 .presence-header {
@@ -737,94 +936,134 @@ input:focus-visible {
   justify-content: space-between;
 }
 
-.presence-players .section-label {
-  color: var(--accent);
-}
-
-.presence-npcs .section-label {
-  color: var(--npc);
-}
-
-.presence-enemies .section-label {
-  color: var(--enemy);
-}
-
-.presence-inventory .section-label {
-  color: var(--item);
-}
-
-.presence-group .section-label {
-  color: var(--group);
-}
-
-/* The leader and the player's own entry are told apart by a small tag after
-   the name, not by reordering: members stay in the order they joined. */
-.group-tag {
-  margin-left: 8px;
-  font-family: var(--font-mono);
-  font-size: 11px;
-  color: var(--group);
-}
-
-/* An inventory row carries an image alongside its name, which the plain
-   presence-row above does not; the extra padding and the flex layout below
-   are additive to it, not a replacement for it. */
-.inventory-row.presence-row {
-  display: flex;
-  gap: 10px;
-  align-items: flex-start;
-  padding: 9px 0;
-}
-
-.inventory-row-image {
-  flex: 0 0 32px;
-  width: 32px;
-  height: 32px;
-  border-radius: 6px;
-  border: 1px solid var(--border);
-  object-fit: cover;
-}
-
-.inventory-row-body {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-}
-
-.inventory-row-description {
-  margin: 0;
-  font-family: var(--font-sans);
-  font-size: 13px;
-  color: var(--text-body);
-  text-wrap: pretty;
-}
-
 .presence-count {
   font-family: var(--font-mono);
   font-size: 11px;
-  color: var(--muted-dimmer);
+  color: var(--muted);
 }
 
 .presence-row {
-  padding: 5px 0;
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  padding: 6px 0;
   border-top: 1px solid var(--border-row);
 }
 
+/* A geometric marker before a name. Its box is fixed, as wide as the glyph is
+   large and as tall as the name's first line, so names line up in a column
+   whichever glyph a section uses and the marker sits centred on that line. */
+.presence-marker {
+  flex: 0 0 16px;
+  height: 21px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px;
+  line-height: 1;
+  color: var(--presence-tone);
+}
+
+/* The round glyph fills more of its em box than the diamonds and the square,
+   so it is drawn smaller to look the same size. */
+.presence-marker-dot {
+  font-size: 10px;
+}
+
+.presence-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+/* Name on the left, a muted tag on the right. */
+.presence-line {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
 .presence-name {
+  min-width: 0;
   font-family: var(--font-sans);
   font-size: 14px;
   color: var(--text);
 }
 
 button.presence-interact {
-  display: block;
-  width: 100%;
+  align-self: flex-start;
   text-align: left;
+  font-weight: 600;
+  transition: color var(--ease);
 }
 
+.presence-line > button.presence-interact {
+  flex: 1;
+}
+
+/* The name reads as clickable without shouting: it brightens and underlines
+   on hover, the same on every row. */
 .presence-interact:hover {
   color: var(--text-strong);
+  text-decoration: underline;
+  text-decoration-color: var(--presence-tone);
+  text-underline-offset: 3px;
+}
+
+/* "#02", "leader": which one, quietly, at the row's right edge. */
+.presence-tag {
+  flex-shrink: 0;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--muted);
+}
+
+/* A square icon button at the row's right edge, in the section's tone. Pulled
+   up half a pixel so it centres on the name's first line. */
+.action-icon {
+  flex: 0 0 24px;
+  width: 24px;
+  height: 24px;
+  margin-top: -1px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--presence-tone);
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  transition: background var(--ease), border-color var(--ease), color var(--ease);
+}
+
+/* The verb with no icon: wider than a square, set like the other small
+   controls. */
+.action-text {
+  flex-basis: auto;
+  width: auto;
+  padding: 0 var(--space-2);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.action-icon:hover {
+  background: var(--bg);
+  border-color: var(--presence-tone);
+  color: var(--text-strong);
+}
+
+.action-icon:active {
+  background: var(--panel);
+}
+
+/* "(you)" right after the player's own name, inline and quiet. */
+.presence-self {
+  font-size: 13px;
+  color: var(--muted);
 }
 
 /* A character's stats sit inside its row, under the name, so the row's own
@@ -833,29 +1072,29 @@ button.presence-interact {
 .presence-stats {
   display: flex;
   flex-direction: column;
-  gap: 5px;
-  margin-top: 6px;
+  gap: var(--space-2);
+  margin-top: var(--space-1);
 }
 
 /* ── Login screen ───────────────────────────────────── */
 
 .login-screen {
-  min-height: 100vh;
+  min-height: 100dvh;
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 14px;
+  padding: var(--space-4);
 }
 
 .login-panel {
   width: min(360px, 100%);
   background: var(--panel);
   border: 1px solid var(--border);
-  border-radius: 8px;
+  border-radius: var(--radius-lg);
   padding: 32px;
   display: flex;
   flex-direction: column;
-  gap: 18px;
+  gap: var(--space-5);
 }
 
 .login-logo {
@@ -887,12 +1126,11 @@ button.presence-interact {
   color: var(--text-strong);
   background: var(--panel-input);
   border: 1px solid var(--border);
-  border-radius: 5px;
-  padding: 8px 10px;
+  border-radius: var(--radius);
+  padding: var(--space-2) var(--space-3);
 }
 
 .login-error {
-  margin: 0;
   font-family: var(--font-sans);
   font-size: 13px;
   color: var(--out-error);
@@ -903,10 +1141,11 @@ button.presence-interact {
   font-size: 11px;
   letter-spacing: 0.08em;
   text-transform: uppercase;
-  color: oklch(0.2 0.01 265);
+  color: var(--on-accent);
   background: var(--accent);
-  border-radius: 5px;
-  padding: 9px 16px;
+  border-radius: var(--radius);
+  padding: 9px var(--space-4);
+  transition: background var(--ease);
 }
 
 .login-submit:hover:not(:disabled) {
