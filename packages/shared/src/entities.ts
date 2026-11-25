@@ -163,6 +163,11 @@ export interface IItemDef extends IEntityBase {
 // this instance's own id.
 export interface IItemPublic extends IEntityBase {
   protoId: string;
+  // Mirrors IItemDef.portable. Absent means the item can be picked up; the
+  // server sends it only as false, for an item takeItem would refuse as
+  // not-portable. A hint for drawing, such as hiding a take button, not a
+  // rule: the server still decides, exactly as before.
+  portable?: boolean;
 }
 
 // Where an item instance is: on the floor of a room, by room id, or carried

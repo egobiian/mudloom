@@ -85,16 +85,21 @@ export class Item {
   }
 
   // Built as a fresh literal rather than spread from `this`, the way every
-  // entity here builds its own projection. portable stays behind: it is what
-  // takeItem refuses, and the refusal already crosses the wire as its own
-  // answer — not-portable — so the client never needs the flag to render one.
+  // entity here builds its own projection. portable crosses only as false, and
+  // only as a hint for drawing — a client hiding a take button on something
+  // fixed in place. The rule stays here: takeItem still asks the entity, and a
+  // refusal still crosses the wire as its own answer, not-portable. The
+  // ordinary case sends no key at all, since absent already means portable.
   toPublic(): IItemPublic {
     const item: IItemPublic = {
       id: this.id,
       name: this.name,
       // What lets a client group interchangeable copies under the definition
-      // they came from, which is the whole of what IItemPublic adds.
+      // they came from.
       protoId: this.protoId,
+      // exactOptionalPropertyTypes: spread in rather than assigned, so a
+      // portable item carries no key instead of one set to undefined.
+      ...(this.portable ? {} : { portable: false }),
     };
 
     // This literal is the last place absence can still be decided: a key set to

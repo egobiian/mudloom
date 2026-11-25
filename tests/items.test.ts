@@ -39,7 +39,7 @@ const silentLogger: ILogger = {
 };
 
 describe('Item', () => {
-  it("toPublic() does not leak spawn or portable — a client learns where a prototype spawns from nothing the engine ever sends it", () => {
+  it("toPublic() does not leak spawn, and sends no portable key for an item that can be taken — a client learns where a prototype spawns from nothing the engine ever sends it", () => {
     const proto: IItemDef = {
       id: 'sword',
       name: 'Sword',
@@ -65,6 +65,23 @@ describe('Item', () => {
     });
     expect('spawn' in projected).toBe(false);
     expect('portable' in projected).toBe(false);
+  });
+
+  it('toPublic() carries portable: false for an item fixed in place, so a client can leave the take off it', () => {
+    const proto: IItemDef = { id: 'anvil', name: 'Anvil', portable: false };
+    const stored: IStoredItem = {
+      id: 'instance-2',
+      prototypeId: 'anvil',
+      holder: { kind: 'room', id: 'forge' },
+      data: {},
+    };
+
+    expect(new Item(stored, proto).toPublic()).toEqual({
+      id: 'instance-2',
+      name: 'Anvil',
+      protoId: 'anvil',
+      portable: false,
+    });
   });
 });
 
@@ -272,6 +289,7 @@ describe('taking and dropping items', () => {
         // entry, so this is two distinct Coins standing on one floor.
         coin: { id: 'coin', name: 'Coin', spawn: ['start-room', 'start-room'] },
         pebble: { id: 'pebble', name: 'Pebble', spawn: ['start-room'] },
+        feather: { id: 'feather', name: 'Feather', spawn: ['start-room'] },
       },
     });
 
@@ -347,6 +365,32 @@ describe('taking and dropping items', () => {
     const room = engine.getRoom('start-room');
     expect(room?.items.some((item) => item.name === 'Boulder')).toBe(true);
     expect(engine.getInventory(playerId)).toEqual([]);
+  });
+
+  it('room:update tells a client which floor items are fixed: portable: false on the boulder, no portable key at all on a feather', async () => {
+    const { client: watcher } = await joinPlayer('Watcher');
+    const { playerId: mover } = await joinPlayer('Juggler');
+
+    // A take and a drop of the Feather, which no other case in this block
+    // touches, so the last room:update the watcher receives has it back on
+    // the floor beside the Boulder nothing can ever pick up.
+    expect(engine.takeItem(mover, 'Feather').status).toBe('taken');
+    expect(engine.dropItem(mover, 'Feather').status).toBe('dropped');
+
+    const updates = watcher.received.filter((message) => message.type === 'room:update');
+    const floor = roomUpdateDataOf(updates.at(-1)).items;
+
+    const boulder = floor.find((item) => item.protoId === 'boulder');
+    expect(boulder).toEqual({ id: boulder?.id, name: 'Boulder', protoId: 'boulder', portable: false });
+
+    const feather = floor.find((item) => item.protoId === 'feather');
+    if (feather === undefined) {
+      throw new Error('Expected the Feather back on the floor after the drop.');
+    }
+    expect(feather).toEqual({ id: feather.id, name: 'Feather', protoId: 'feather' });
+    // toEqual treats a key set to undefined as absent, so the absence is
+    // asserted on its own: the ordinary case sends no key at all.
+    expect('portable' in feather).toBe(false);
   });
 
   it('two instances of one prototype: a take picks up exactly one, leaving the other on the floor', async () => {
