@@ -491,10 +491,12 @@ describe('the order of a round', () => {
     expect(spy.calls()).toBe(2);
     expect(goblinHealth(running.engine)).toBe(0);
     expect(playerHealth(running.engine, id)).toBe(FULL_HEALTH);
-    // The reward is the last word of the kill, after the line that says it.
-    expect(outputs(client).slice(-2).map((output) => output.content)).toEqual([
+    // The rewards are the last words of the kill, after the line that says it:
+    // experience first, then gold.
+    expect(outputs(client).slice(-3).map((output) => output.content)).toEqual([
       'You bring the Goblin down.',
       'You gain 20 experience.',
+      'You gain 5 gold.',
     ]);
     expect(goblinStatLists(client).at(-1)).toEqual([
       { id: 'health', label: 'Health', value: 0, max: 20 },

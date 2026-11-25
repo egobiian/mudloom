@@ -46,9 +46,10 @@ const WOUNDED_HEALTH: IStat = { id: 'health', label: 'Health', value: 42, max: 1
 // A newcomer's other two stats: level 1, and no experience towards level 2 at 50.
 const FIRST_LEVEL: IStat = { id: 'level', label: 'Level', value: 1 };
 const NO_EXPERIENCE: IStat = { id: 'experience', label: 'Experience', value: 0, max: 50 };
+const NO_GOLD: IStat = { id: 'gold', label: 'Gold', value: 0 };
 
 // What the world publishes for a wounded newcomer: the whole list, in its order.
-const WOUNDED_STATS: IStat[] = [WOUNDED_HEALTH, FIRST_LEVEL, NO_EXPERIENCE];
+const WOUNDED_STATS: IStat[] = [WOUNDED_HEALTH, FIRST_LEVEL, NO_EXPERIENCE, NO_GOLD];
 
 // What a wound is, as the stored value spells it. Written by hand here instead
 // of through the world's own helper, so a change in how the helper builds the
@@ -146,7 +147,7 @@ function runScore(engine: GameEngine, playerId: string): void {
 }
 
 describe('joining the demo world', () => {
-  it('publishes Health 100/100 with Level 1 and Experience 0/50 after the engine empty list, and stores the vitals', async () => {
+  it('publishes Health 100/100 with Level 1, Experience 0/50 and Gold 0 after the engine empty list, and stores the vitals', async () => {
     const { engine, join } = await start();
 
     const client = await join('Amara');
@@ -158,7 +159,7 @@ describe('joining the demo world', () => {
       'group:update',
       'player:stats',
     ]);
-    expect(statLists(client)).toEqual([[], [FULL_HEALTH, FIRST_LEVEL, NO_EXPERIENCE]]);
+    expect(statLists(client)).toEqual([[], [FULL_HEALTH, FIRST_LEVEL, NO_EXPERIENCE, NO_GOLD]]);
     expect(engine.getPlayerValue(welcomeId(client), 'vitals')).toEqual({
       health: 100,
       maxHealth: 100,
@@ -188,7 +189,7 @@ describe('score', () => {
 
     expect(client.received).toHaveLength(before + 1);
     expect(outputs(client).slice(-1)).toEqual([
-      { type: 'narrative', content: 'Dara\nHealth: 100/100\nLevel: 1 (0/50 experience)\nWielding: nothing' },
+      { type: 'narrative', content: 'Dara\nHealth: 100/100\nLevel: 1 (0/50 experience)\nGold: 0\nWielding: nothing' },
     ]);
   });
 
@@ -200,7 +201,7 @@ describe('score', () => {
 
     const listing = outputs(client).at(-1);
     expect(listing?.type).toBe('info');
-    expect(listing?.content).toMatch(/^\s+score\s+Show your name, health, level and weapon\.$/m);
+    expect(listing?.content).toMatch(/^\s+score\s+Show your name, health, level, gold and weapon\.$/m);
   });
 
   it('says nothing for a player who is gone', async () => {
@@ -263,7 +264,7 @@ describe('a wound', () => {
     second.send({ type: 'player:command', input: 'score' });
     expect(outputs(second).at(-1)).toEqual({
       type: 'narrative',
-      content: 'Hana\nHealth: 42/100\nLevel: 1 (0/50 experience)\nWielding: nothing',
+      content: 'Hana\nHealth: 42/100\nLevel: 1 (0/50 experience)\nGold: 0\nWielding: nothing',
     });
   });
 
@@ -331,7 +332,7 @@ describe('a stored value the guard refuses', () => {
 
     const second = await join('Kai');
 
-    expect(statLists(second)).toEqual([[], [FULL_HEALTH, FIRST_LEVEL, NO_EXPERIENCE]]);
+    expect(statLists(second)).toEqual([[], [FULL_HEALTH, FIRST_LEVEL, NO_EXPERIENCE, NO_GOLD]]);
     expect(engine.getPlayerValue(id, 'vitals')).toEqual({ health: 100, maxHealth: 100 });
   });
 });
@@ -396,7 +397,7 @@ describe('regeneration', () => {
 
   // What a publish carries for a player at level 1 with nothing earned.
   function listFor(health: number): IStat[] {
-    return [{ id: 'health', label: 'Health', value: health, max: MAX }, FIRST_LEVEL, NO_EXPERIENCE];
+    return [{ id: 'health', label: 'Health', value: health, max: MAX }, FIRST_LEVEL, NO_EXPERIENCE, NO_GOLD];
   }
 
   function wounded(health: number): JsonValue {

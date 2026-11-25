@@ -12,6 +12,7 @@ import {
   runDueReturns,
   settleRecoveries,
 } from './behaviour/combat.ts';
+import { settleGold } from './behaviour/economy.ts';
 import { sweepExpiredLoot } from './behaviour/loot.ts';
 import {
   freshVitals,
@@ -135,6 +136,35 @@ function enterExperience(
   }
 }
 
+// The gold this player enters with, in enterExperience's shape and for its
+// reasons: whether settling it cost them an unreadable record, or undefined if
+// they left first, with a fault thrown at once.
+function enterGold(
+  playerId: string,
+  engine: IEngineAPI,
+): { gold: number; replaced: boolean } | undefined {
+  const result = settleGold(playerId, engine);
+
+  switch (result.status) {
+    case 'settled':
+      return { gold: result.gold, replaced: false };
+
+    case 'replaced':
+      return { gold: result.gold, replaced: true };
+
+    case 'gone':
+      return undefined;
+
+    case 'faulty':
+      throw new Error(result.message);
+
+    default: {
+      const unreported: never = result;
+      throw new Error(`Unhandled gold result: ${JSON.stringify(unreported)}`);
+    }
+  }
+}
+
 // The vitals this player enters with, or undefined if they left before any could
 // be settled. A returning player keeps what is stored, wounds included, because
 // logging out is not a way to heal. Anything else gets a fresh body: a newcomer
@@ -250,6 +280,14 @@ const world: IWorldDef = {
       return;
     }
 
+    // Before the publish, so the list a player first sees carries a purse that
+    // has been settled.
+    const purse = enterGold(playerId, engine);
+
+    if (purse === undefined) {
+      return;
+    }
+
     const step = stepAfterPublish(playerId, publishStats(playerId, engine));
 
     if (step.status === 'faulty') {
@@ -261,9 +299,15 @@ const world: IWorldDef = {
     // Raised last, once the player is wholly set up, so a replaced record costs
     // them nothing more than the record and the engine's hook containment still
     // logs it with the hook's name. A body replaced at the join goes unreported
-    // because a body mends; experience lost does not come back by itself.
-    if (earned.replaced) {
-      throw new Error(`Replaced unreadable experience for ${playerId} with 0`);
+    // because a body mends; experience and gold lost do not come back by
+    // themselves. Both in the one throw, so losing one hides nothing of the other.
+    const replaced = [
+      ...(earned.replaced ? [`Replaced unreadable experience for ${playerId} with 0`] : []),
+      ...(purse.replaced ? [`Replaced unreadable gold for ${playerId} with 0`] : []),
+    ];
+
+    if (replaced.length > 0) {
+      throw new Error(replaced.join('; '));
     }
   },
 

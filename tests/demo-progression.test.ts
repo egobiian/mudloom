@@ -238,29 +238,33 @@ describe('the level curve', () => {
 describe('the stats of a player', () => {
   const FULL = { health: 100, maxHealth: 100 };
 
-  it('lists health, level and experience, in that order, with experience counting towards the next level', () => {
-    expect(statsFor(FULL, 75)).toEqual([
+  it('lists health, level, experience and gold, in that order, with experience counting towards the next level', () => {
+    expect(statsFor(FULL, 75, 12)).toEqual([
       { id: 'health', label: 'Health', value: 100, max: 100 },
       { id: 'level', label: 'Level', value: 2 },
       { id: 'experience', label: 'Experience', value: 75, max: 150 },
+      { id: 'gold', label: 'Gold', value: 12 },
     ]);
   });
 
   it('gives the experience of level 10 no maximum, and not even an undefined one', () => {
-    const stats = statsFor({ health: 190, maxHealth: 190 }, 2300);
+    const stats = statsFor({ health: 190, maxHealth: 190 }, 2300, 0);
 
     expect(stats).toEqual([
       { id: 'health', label: 'Health', value: 190, max: 190 },
       { id: 'level', label: 'Level', value: 10 },
       { id: 'experience', label: 'Experience', value: 2300 },
+      { id: 'gold', label: 'Gold', value: 0 },
     ]);
     expect(stats[2]).not.toHaveProperty('max');
+    expect(stats[3]).not.toHaveProperty('max');
   });
 
-  it('lists only what can be read: no health for an unreadable body, no level for unreadable experience', () => {
-    expect(statsFor(undefined, 0).map((stat) => stat.id)).toEqual(['level', 'experience']);
-    expect(statsFor(FULL, undefined).map((stat) => stat.id)).toEqual(['health']);
-    expect(statsFor(undefined, undefined)).toEqual([]);
+  it('lists only what can be read: no health for an unreadable body, no level for unreadable experience, no gold for an unreadable purse', () => {
+    expect(statsFor(undefined, 0, 0).map((stat) => stat.id)).toEqual(['level', 'experience', 'gold']);
+    expect(statsFor(FULL, undefined, 0).map((stat) => stat.id)).toEqual(['health', 'gold']);
+    expect(statsFor(FULL, 0, undefined).map((stat) => stat.id)).toEqual(['health', 'level', 'experience']);
+    expect(statsFor(undefined, undefined, undefined)).toEqual([]);
   });
 });
 
@@ -274,7 +278,8 @@ describe('a kill', () => {
 
     expect(running.engine.getPlayerValue(killer.id, 'experience')).toBe(GOBLIN_REWARD);
     const told = lines(killer.client, mark);
-    expect(told.at(-1)).toBe(GAIN_LINE);
+    expect(told.at(-2)).toBe(GAIN_LINE);
+    expect(told.at(-1)).toBe('You gain 5 gold.');
     expect(told).toContain('You bring the Goblin down.');
     expect(told.indexOf('You bring the Goblin down.')).toBeLessThan(told.indexOf(GAIN_LINE));
     expect(told.filter((line) => line.startsWith('You reach level'))).toEqual([]);
@@ -293,6 +298,7 @@ describe('a kill', () => {
       { id: 'health', label: 'Health', value: 100, max: 100 },
       { id: 'level', label: 'Level', value: 1 },
       { id: 'experience', label: 'Experience', value: GOBLIN_REWARD, max: 50 },
+      { id: 'gold', label: 'Gold', value: 5 },
     ]);
   });
 
@@ -310,7 +316,7 @@ describe('a kill', () => {
     round(running.engine);
 
     expect(running.engine.getPlayerValue(id, 'experience')).toBe(5);
-    expect(lines(client, mark).at(-1)).toBe('You gain 5 experience.');
+    expect(lines(client, mark).slice(-2)).toEqual(['You gain 5 experience.', 'You gain 1 gold.']);
   });
 
   it('pays nothing to a second player who was fighting the same creature, and tells them nothing', async () => {
@@ -394,7 +400,10 @@ describe('a kill', () => {
     expect(running.engine.getCharacterValue('goblin', 'health')).toBe(0);
     expect(running.engine.getPlayerValue(killer.id, 'experience')).toBe('garbled');
     expect(writes.mock.calls.filter((call) => call[1] === 'experience')).toEqual([]);
-    expect(lines(killer.client, mark).filter((line) => /gain|reach level/.test(line))).toEqual([]);
+    expect(lines(killer.client, mark).filter((line) => /experience|reach level/.test(line))).toEqual([]);
+    // Gold is paid on its own: an unreadable experience does not hold it back.
+    expect(running.engine.getPlayerValue(killer.id, 'gold')).toBe(5);
+    expect(lines(killer.client, mark)).toContain('You gain 5 gold.');
   });
 
   it('answers a player who is gone with no-player, and writes nothing', async () => {
@@ -418,7 +427,11 @@ describe('a level-up', () => {
 
     expect(running.engine.getPlayerValue(killer.id, 'experience')).toBe(60);
     expect(storedVitals(running.engine, killer.id)).toEqual({ health: 110, maxHealth: 110 });
-    expect(lines(killer.client, mark).slice(-2)).toEqual([GAIN_LINE, 'You reach level 2.']);
+    expect(lines(killer.client, mark).slice(-3)).toEqual([
+      GAIN_LINE,
+      'You reach level 2.',
+      'You gain 5 gold.',
+    ]);
     expect(
       outputs(killer.client, mark).find((output) => output.content === 'You reach level 2.')?.type,
     ).toBe('combat');
@@ -426,6 +439,7 @@ describe('a level-up', () => {
       { id: 'health', label: 'Health', value: 110, max: 110 },
       { id: 'level', label: 'Level', value: 2 },
       { id: 'experience', label: 'Experience', value: 60, max: 150 },
+      { id: 'gold', label: 'Gold', value: 5 },
     ]);
   });
 
@@ -483,6 +497,7 @@ describe('a level-up', () => {
       { id: 'health', label: 'Health', value: 120, max: 120 },
       { id: 'level', label: 'Level', value: 3 },
       { id: 'experience', label: 'Experience', value: 200, max: 300 },
+      { id: 'gold', label: 'Gold', value: 0 },
     ]);
   });
 
@@ -527,7 +542,7 @@ describe('a level-up', () => {
     const experience = latestStats(second)?.find((stat) => stat.id === 'experience');
     expect(experience).toEqual({ id: 'experience', label: 'Experience', value: 2300 });
     expect(experience).not.toHaveProperty('max');
-    expect(scoreOf(second)).toBe('Quill\nHealth: 190/190\nLevel: 10 (2300 experience)\nWielding: nothing');
+    expect(scoreOf(second)).toBe('Quill\nHealth: 190/190\nLevel: 10 (2300 experience)\nGold: 0\nWielding: nothing');
   });
 });
 
@@ -538,14 +553,14 @@ describe('score', () => {
     const id = welcomeId(client);
     setExperience(running.engine, id, 75);
 
-    expect(scoreOf(client)).toBe('Rae\nHealth: 100/100\nLevel: 2 (75/150 experience)\nWielding: nothing');
+    expect(scoreOf(client)).toBe('Rae\nHealth: 100/100\nLevel: 2 (75/150 experience)\nGold: 0\nWielding: nothing');
   });
 
   it('reads a player with no experience stored as level 1 with nothing earned', async () => {
     const running = await start();
     const client = await running.join('Sol');
 
-    expect(scoreOf(client)).toBe('Sol\nHealth: 100/100\nLevel: 1 (0/50 experience)\nWielding: nothing');
+    expect(scoreOf(client)).toBe('Sol\nHealth: 100/100\nLevel: 1 (0/50 experience)\nGold: 0\nWielding: nothing');
   });
 
   it('says there is no readable record, and invents no level, when the stored experience is unreadable', async () => {
@@ -553,7 +568,7 @@ describe('score', () => {
     const client = await running.join('Tam');
     setExperience(running.engine, welcomeId(client), 'garbled');
 
-    expect(scoreOf(client)).toBe('Tam\nHealth: 100/100\nLevel: no readable record\nWielding: nothing');
+    expect(scoreOf(client)).toBe('Tam\nHealth: 100/100\nLevel: no readable record\nGold: 0\nWielding: nothing');
   });
 
   it.each([[-1], [1.5], [null], [{ level: 3 }]] as const)(
@@ -597,8 +612,9 @@ describe('a restart', () => {
       { id: 'health', label: 'Health', value: 110, max: 110 },
       { id: 'level', label: 'Level', value: 2 },
       { id: 'experience', label: 'Experience', value: 60, max: 150 },
+      { id: 'gold', label: 'Gold', value: 5 },
     ]);
-    expect(scoreOf(returned)).toBe('Vik\nHealth: 110/110\nLevel: 2 (60/150 experience)\nWielding: nothing');
+    expect(scoreOf(returned)).toBe('Vik\nHealth: 110/110\nLevel: 2 (60/150 experience)\nGold: 5\nWielding: nothing');
   });
 });
 
@@ -637,9 +653,11 @@ describe('an unreadable stored experience at the join', () => {
       { id: 'health', label: 'Health', value: 100, max: 100 },
       { id: 'level', label: 'Level', value: 1 },
       { id: 'experience', label: 'Experience', value: 0, max: 50 },
+      { id: 'gold', label: 'Gold', value: 0 },
     ]);
     expect(errors.some((line) => line.includes('Replaced unreadable experience'))).toBe(true);
-    expect(scoreOf(second)).toBe('Wyn\nHealth: 100/100\nLevel: 1 (0/50 experience)\nWielding: nothing');
+    expect(errors.some((line) => line.includes('unreadable gold'))).toBe(false);
+    expect(scoreOf(second)).toBe('Wyn\nHealth: 100/100\nLevel: 1 (0/50 experience)\nGold: 0\nWielding: nothing');
   });
 
   it('does not report a join where the experience is simply absent or readable', async () => {
@@ -787,7 +805,7 @@ describe('a kill shared by a party', () => {
   }
 
   function gainLines(player: IPlayer, mark: number): string[] {
-    return lines(player.client, mark).filter((line) => /^You gain /.test(line));
+    return lines(player.client, mark).filter((line) => /^You gain \d+ experience\.$/.test(line));
   }
 
   it('splits the goblin\'s 20 as 10 and 10 between a party of two in the room, each told their own line', async () => {
@@ -971,7 +989,9 @@ describe('a kill shared by a party', () => {
 
     expect(running.engine.getPlayerValue(mate.id, 'experience')).toBe(55);
     expect(storedVitals(running.engine, mate.id)).toEqual({ health: 110, maxHealth: 110 });
-    expect(lines(mate.client, mateMark).slice(-2)).toEqual(['You gain 10 experience.', 'You reach level 2.']);
+    expect(
+      lines(mate.client, mateMark).filter((line) => /experience|reach level/.test(line)),
+    ).toEqual(['You gain 10 experience.', 'You reach level 2.']);
     expect(latestStats(mate.client)?.find((stat) => stat.id === 'level')?.value).toBe(2);
     expect(lines(killer.client, killerMark).filter((line) => /reach level/.test(line))).toEqual([]);
     expect(storedVitals(running.engine, killer.id)).toEqual({ health: 100, maxHealth: 100 });

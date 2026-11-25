@@ -68,6 +68,10 @@ const goblin: IReactive & ILootBearer & IExperienceBearer = {
   // to be gone looking for in the dark. Read by combat.ts with the rest of its
   // definition and handed out by game/behaviour/progression.ts.
   experience: 20,
+  // Five rats' coin, a little more than its experience is worth in rats: it has
+  // been keeping what it finds in the dark for longer than any rat has lived, and
+  // split between two or three it still comes to a coin or more each.
+  gold: 5,
 
   // Parameters unannotated: the object is declared IReactive, so that
   // interface's own signature types them, and playerId is a string, engine an

@@ -2,6 +2,7 @@ import type { ICommandDef } from '@mudloom/shared';
 
 import { readWielded } from '../behaviour/equipment.ts';
 import { levelFor, nextThreshold, readExperience } from '../behaviour/progression.ts';
+import { readGold } from '../behaviour/purse.ts';
 import { readVitals } from '../behaviour/vitals.ts';
 
 // Who you are and how you are holding up, in words. A client that can draw a
@@ -26,12 +27,19 @@ function describeLevel(experience: number | undefined): string {
     : `Level: ${level} (${experience}/${next} experience)`;
 }
 
+// The gold line, read through the reader the stat is published from, and for
+// the level line's reason an unreadable purse says so rather than reading as 0:
+// a player told they have nothing would believe they had lost it.
+function describeGold(gold: number | undefined): string {
+  return gold === undefined ? 'Gold: no readable record' : `Gold: ${gold}`;
+}
+
 const score: ICommandDef = {
   name: 'score',
   // No alias. `s` is south's, and anything longer saves a player a letter or two
   // on a word they type now and then, at the price of a name no other command
   // can claim afterwards.
-  description: 'Show your name, health, level and weapon.',
+  description: 'Show your name, health, level, gold and weapon.',
   usage: 'score',
   // _args rather than a dropped parameter: score takes none, and the underscore
   // is what says the arguments were considered instead of forgotten.
@@ -70,6 +78,7 @@ const score: ICommandDef = {
       content:
         `${player.username}\nHealth: ${vitals.health}/${vitals.maxHealth}` +
         `\n${describeLevel(readExperience(playerId, engine))}` +
+        `\n${describeGold(readGold(playerId, engine))}` +
         `\nWielding: ${weapon}`,
     });
 

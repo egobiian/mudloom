@@ -11,8 +11,9 @@ import type {
 
 import caveRat from '../enemies/cave-rat.ts';
 import goblin from '../enemies/goblin.ts';
+import { changeGold } from './economy.ts';
 import { readWielded } from './equipment.ts';
-import { dropLoot, lootTableOf } from './loot.ts';
+import { dropLoot, goldOf, lootTableOf } from './loot.ts';
 import type { ILootEntry } from './loot.ts';
 import {
   experienceOf,
@@ -21,6 +22,7 @@ import {
   rewardRecipients,
   splitReward,
 } from './progression.ts';
+import type { IShare } from './progression.ts';
 import { queueReturn, takeDueReturns } from './respawn.ts';
 import { readVitals, writeVitals } from './vitals.ts';
 import type { Vitals } from './vitals.ts';
@@ -74,6 +76,9 @@ interface IFoe {
   // for loot's reason: the reward is handed out after the creature has left.
   // Zero for a creature that is worth nothing.
   readonly experience: number;
+  // What it carries, already checked by loot.ts, and read here for the same
+  // reason. Zero for a creature with an empty purse.
+  readonly gold: number;
 }
 
 // Only what can be fought gets an entry, so a missing one is the whole answer to
@@ -100,6 +105,7 @@ const foes = new Map<string, IFoe>(
           damage: blow,
           loot: lootTableOf(enemy),
           experience: experienceOf(enemy),
+          gold: goldOf(enemy),
         },
       ],
     ];
@@ -710,10 +716,10 @@ function playerStrikes(
   return { status: 'settled' };
 }
 
-// One player's share of what a felled creature was worth.
-interface IReward {
-  readonly playerId: string;
-  readonly experience: number;
+// What a felled creature was worth, as the shares each kind of reward came to.
+interface IRewards {
+  readonly experience: readonly IShare[];
+  readonly gold: readonly IShare[];
 }
 
 // Who is owed what for one creature falling: the killer and the members of their
@@ -721,21 +727,26 @@ interface IReward {
 // and no member elsewhere is paid. The killer's room is the creature's, since a
 // blow is only struck by somebody who shares it. A creature worth nothing owes
 // nobody anything, so it costs no write and no line.
-function rewardsFor(foe: IFoe, killerId: string, engine: IEngineAPI): readonly IReward[] {
+//
+// Experience and gold go to the same recipients and are each divided on their
+// own, from their own total, so the leftover of one never moves the other: a
+// rat's single coin goes to the killer even when its experience reaches the
+// whole party.
+function rewardsFor(foe: IFoe, killerId: string, engine: IEngineAPI): IRewards {
   const recipients = rewardRecipients(killerId, engine.getPlayerRoomId(killerId), engine);
 
-  return splitReward(foe.experience, killerId, recipients).map(({ playerId, amount }) => ({
-    playerId,
-    experience: amount,
-  }));
+  return {
+    experience: splitReward(foe.experience, killerId, recipients),
+    gold: splitReward(foe.gold, killerId, recipients),
+  };
 }
 
-// One share paid and said. To the player alone, since stats are private and what
-// somebody earned is nobody else's to read, and as combat, so a client keeps it
-// with the kill it came from. A jump of several levels is one line naming where
-// they landed: the levels in between were never stood on.
-function payReward({ playerId, experience }: IReward, engine: IEngineAPI): Step {
-  const result = grantExperience(playerId, experience, engine);
+// One share of experience paid and said. To the player alone, since stats are
+// private and what somebody earned is nobody else's to read, and as combat, so a
+// client keeps it with the kill it came from. A jump of several levels is one
+// line naming where they landed: the levels in between were never stood on.
+function payExperience({ playerId, amount }: IShare, engine: IEngineAPI): Step {
+  const result = grantExperience(playerId, amount, engine);
 
   switch (result.status) {
     case 'granted':
@@ -782,13 +793,66 @@ function payReward({ playerId, experience }: IReward, engine: IEngineAPI): Step 
   }
 }
 
+// One share of gold paid and said, to the player alone and as combat, for the
+// reasons experience is.
+function payGold({ playerId, amount }: IShare, engine: IEngineAPI): Step {
+  const result = changeGold(playerId, amount, engine);
+
+  switch (result.status) {
+    case 'changed':
+      engine.sendTo(playerId, {
+        type: 'combat',
+        content: `You gain ${amount} gold.`,
+      });
+
+      return result.fault === undefined
+        ? { status: 'settled' }
+        : { status: 'faulty', message: result.fault };
+
+    case 'no-player':
+      // Gone between the blow and the reward. Nobody is left to pay.
+      return { status: 'gone' };
+
+    case 'no-gold':
+      // Only a value a world set by hand mid-session reads as this here, since
+      // the join replaces it. Left as it is and reported, as an unreadable
+      // experience is.
+      return {
+        status: 'faulty',
+        message: `Could not reward ${playerId}: ${result.status}`,
+      };
+
+    case 'insufficient':
+      // A share is always positive, so adding it cannot take a purse below
+      // zero. Reaching this is a mistake in this world's code.
+      return {
+        status: 'faulty',
+        message: `Could not pay ${amount} gold to ${playerId}: ${result.status}`,
+      };
+
+    case 'faulty':
+      return result;
+
+    default: {
+      const unreported: never = result;
+      return {
+        status: 'faulty',
+        message: `Unhandled gold result: ${JSON.stringify(unreported)}`,
+      };
+    }
+  }
+}
+
 // Every share, with a fault held to the end so one player's failing costs no
-// other their reward.
-function payRewards(rewards: readonly IReward[], engine: IEngineAPI): Step {
-  const faults = rewards.flatMap((reward) => {
-    const step = payReward(reward, engine);
-    return step.status === 'faulty' ? [step.message] : [];
-  });
+// other their reward. All the experience first and the gold after it, so each
+// player reads what they learned and then what they found, with any level it
+// carried them to between the two.
+function payRewards(rewards: IRewards, engine: IEngineAPI): Step {
+  const paid = [
+    ...rewards.experience.map((share) => payExperience(share, engine)),
+    ...rewards.gold.map((share) => payGold(share, engine)),
+  ];
+  const faults = paid.flatMap((step) => (step.status === 'faulty' ? [step.message] : []));
 
   return faults.length > 0
     ? { status: 'faulty', message: faults.join('; ') }

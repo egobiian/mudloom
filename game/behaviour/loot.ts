@@ -40,8 +40,16 @@ import townSquare from '../rooms/town-square.ts';
 // its health and its damage, and travels with the creature after that. It has
 // to travel: by the time anything drops, the creature is out of the world and
 // in no room's list, which is the only place its protoId could be read again.
+//
+// Its gold is declared here beside its loot, because a creature's purse is part
+// of what it leaves. Unlike the loot it is never rolled and never lies on a
+// floor: it is a fixed amount, shared out by combat.ts the moment the creature
+// falls, between the same players and by the same rule as its experience. There
+// is no item for it, so there is nothing for anybody to pick up or for the sweep
+// below to clear.
 export interface ILootBearer extends IEnemyDef {
   loot: readonly ILootEntry[];
+  gold: number;
 }
 
 // One thing a creature may leave, rolled on its own each time one falls, so a
@@ -122,6 +130,16 @@ export function lootTableOf(enemy: IEnemyDef): readonly ILootEntry[] {
   return loot.flatMap((entry: unknown): ILootEntry[] =>
     isUsableEntry(entry) ? [{ item: entry.item, chance: entry.chance }] : [],
   );
+}
+
+// What one creature carries, read once at load by combat.ts with its loot and
+// checked as experienceOf checks experience: anything but a positive whole number
+// is no gold, so one mistake in a creature's file costs that creature its purse
+// and never a kill.
+export function goldOf(enemy: IEnemyDef): number {
+  const { gold } = enemy as Partial<ILootBearer>;
+
+  return gold !== undefined && Number.isSafeInteger(gold) && gold > 0 ? gold : 0;
 }
 
 // How a drop ended, for combat.ts to carry with the rest of a round. Never

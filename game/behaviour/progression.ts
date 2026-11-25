@@ -7,6 +7,7 @@ import type {
   SetValueResult,
 } from '@mudloom/shared';
 
+import { readGold } from './purse.ts';
 import { readVitals, STARTING_HEALTH, STARTING_MAX_HEALTH, writeVitals } from './vitals.ts';
 import type { Vitals } from './vitals.ts';
 
@@ -25,6 +26,10 @@ import type { Vitals } from './vitals.ts';
 // both. Built in vitals.ts instead, it would need the level from this file while
 // this file needs the body from that one, and the two would import each other.
 // vitals.ts stays the body and nothing else, knowing nothing of how it grows.
+//
+// Above purse.ts for the same reason: the list carries gold too, so this file
+// reads it, and economy.ts, which changes gold and publishes the list again,
+// sits above this one rather than beside it.
 
 // The world extending the contract for itself, as ILootBearer and IReactive do.
 // The loader takes the fields IEnemyDef declares and leaves the rest untouched,
@@ -129,8 +134,16 @@ export function freshVitals(level: number): Vitals {
 // out rather than in at a made-up number, for the reason score shows no 100/100
 // it cannot back: a bar that says something is fine must be true. The experience
 // bar fills towards the next level's threshold, and loses its ceiling at the last
-// level, where there is no next one to fill towards.
-export function statsFor(vitals: Vitals | undefined, experience: number | undefined): IStat[] {
+// level, where there is no next one to fill towards. Gold has no ceiling at all,
+// since there is no amount a purse fills up to.
+//
+// Every value a required parameter, so a site that forgets one fails to compile
+// rather than publishing a list with that stat quietly missing.
+export function statsFor(
+  vitals: Vitals | undefined,
+  experience: number | undefined,
+  gold: number | undefined,
+): IStat[] {
   const stats: IStat[] = [];
 
   if (vitals !== undefined) {
@@ -149,16 +162,25 @@ export function statsFor(vitals: Vitals | undefined, experience: number | undefi
     );
   }
 
+  if (gold !== undefined) {
+    stats.push({ id: 'gold', label: 'Gold', value: gold });
+  }
+
   return stats;
 }
 
 // Stats belong to the session and are never stored, so this runs again on every
-// join and after every change to either value. Read from what is stored rather
-// than handed the numbers, so that no site can publish a value it did not write.
+// join and after every change to any value in it. Read from what is stored
+// rather than handed the numbers, so that no site can publish a value it did not
+// write.
 export function publishStats(playerId: string, engine: IEngineAPI): SetStatsResult {
   return engine.setPlayerStats(
     playerId,
-    statsFor(readVitals(playerId, engine), readExperience(playerId, engine)),
+    statsFor(
+      readVitals(playerId, engine),
+      readExperience(playerId, engine),
+      readGold(playerId, engine),
+    ),
   );
 }
 
@@ -401,10 +423,11 @@ export interface IShare {
 }
 
 // How one whole amount is divided between the players owed it, written for no
-// one kind of amount: experience is paid through it today, and anything else a
-// kill is worth can be divided the same way without this changing. The killer is
-// always one of the recipients and always the first, whether or not the list
-// handed in names them, and a name listed twice is counted once.
+// one kind of amount: a kill's experience and its gold are each divided through
+// it, one total at a time, and anything else a kill comes to be worth can be
+// divided the same way without this changing. The killer is always one of the
+// recipients and always the first, whether or not the list handed in names
+// them, and a name listed twice is counted once.
 //
 // Each recipient gets the same whole part, rounded down, and whatever rounding
 // down left over goes to the killer. Down, because a share rounded up would pay

@@ -20,6 +20,10 @@ const caveRat: ILootBearer & IExperienceBearer = {
   // enough that the second level is ten of them: a rat is where a player learns
   // to fight, not where they stay.
   experience: 5,
+  // A coin, now and then dropped in the ruts by somebody passing and carried off
+  // with everything else that shone. Enough that a newcomer leaves the path with
+  // something in their purse, and a rat's worth is still mostly the lesson.
+  gold: 1,
 };
 
 export default caveRat;
