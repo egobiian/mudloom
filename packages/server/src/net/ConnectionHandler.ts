@@ -14,9 +14,27 @@ import type { ClientMessage, IPlayerConnection, ServerMessage } from './transpor
 // without being told why.
 const MAX_USERNAME_LENGTH = 20;
 
+// Counted in UTF-16 code units for the same reason. A bound on what the parser
+// and every command the world authored are ever handed, so that no line of text
+// reaching them is longer than this whatever carried it. Generous enough that no
+// command a player really types comes near it: what does is a paste gone wrong
+// or a client that is not one.
+const MAX_COMMAND_LENGTH = 2048;
+
 // Unicode's own definition of a control character — C0, C1 and DEL. Spelling the
 // ranges out by hand is how one of them gets missed.
 const CONTROL_CHARACTERS = /\p{Cc}/u;
+
+// How many command lines one session may send in how many pulses. Server-owned,
+// so it stays out of @mudloom/shared: a client is told it is going too fast, not
+// what the numbers are. Declared here, where it is enforced, rather than beside
+// GameEngineConfig, which carries it: the engine already imports this module,
+// and a type declared on the other side would be the first thing in net/ to
+// reach back into engine/.
+export interface CommandLimit {
+  readonly commands: number;
+  readonly perPulses: number;
+}
 
 // Server-owned, so it stays out of @mudloom/shared.
 export interface ConnectionHandlerOptions {
@@ -101,6 +119,12 @@ export interface ConnectionHandlerOptions {
   // timer of its own, and a server that stalls does not expire a player for time
   // the world itself never lived through.
   currentPulse: () => number;
+  // The most command lines a session may send in a window of pulses, already
+  // validated and copied by the engine that owns the option. Required, with the
+  // undefined in the type rather than in a question mark, so that the engine has
+  // to say "no limit" rather than forget to pass one: undefined is no limit at
+  // all, and every line goes through.
+  commandLimit: CommandLimit | undefined;
 }
 
 // The session lifecycle: who is connected, who they are, and where they stand.
@@ -125,6 +149,7 @@ export class ConnectionHandler {
   private readonly removeFromGroup: (playerId: string) => void;
   private readonly reconnectGracePulses: number;
   private readonly currentPulse: () => number;
+  private readonly commandLimit: CommandLimit | undefined;
   // Three views of the players in the world, each answering a question the
   // others cannot. The connection is the teardown key, player.id is what the
   // engine sends to, and the folded name is what answers `name-taken` and what
@@ -181,6 +206,19 @@ export class ConnectionHandler {
   // the Player, which a takeover keeps and a new session does not share, and weak
   // for the reason `ending` is.
   private readonly joinHookRan = new WeakSet<Player>();
+  // Each session's place in the command limit: the pulse its current window
+  // opened on, how many lines it has sent in that window, and whether it has
+  // already been told it went over. On the Player and not the connection, so a
+  // takeover — which keeps the Player and brings a new connection — cannot be
+  // used to start counting again from zero: reconnecting is not a way round the
+  // limit. Weak for the reason `ending` is: the state lasts exactly as long as
+  // the session, and nothing has to remember to delete it when one ends. Per
+  // player because the allowance is one session's, so a client flooding the
+  // server spends its own and nobody else's.
+  private readonly commandWindows = new WeakMap<
+    Player,
+    { windowStart: number; count: number; warned: boolean }
+  >();
   // Set once and never unset, because a handler lasts one run: the next start()
   // builds another. From here on no disconnect is held, since there would be no
   // pulse left to expire it and no write queue left to record it.
@@ -204,6 +242,7 @@ export class ConnectionHandler {
     this.removeFromGroup = options.removeFromGroup;
     this.reconnectGracePulses = options.reconnectGracePulses;
     this.currentPulse = options.currentPulse;
+    this.commandLimit = options.commandLimit;
   }
 
   // One of the two doors a transport knocks on, and everything a client can say
@@ -966,7 +1005,9 @@ export class ConnectionHandler {
   }
 
   // Everything a command has to survive before there is a line to parse, which
-  // is now one question: whose command is it?
+  // is three questions: whose command is it, is that session within its limit,
+  // and is the line short enough to hand on? All three asked here rather than in
+  // a transport, so they hold for every one.
   private command(connection: IPlayerConnection, input: string): void {
     const player = this.byConnection.get(connection);
 
@@ -981,10 +1022,95 @@ export class ConnectionHandler {
       return;
     }
 
+    // Counted before the length is looked at, so every line a session sends
+    // spends its allowance — a blank one and an over-long one included. The
+    // limit protects the loop every player shares, not the parser: a flood of
+    // lines the parser would refuse costs the server a turn each all the same,
+    // and answering each with its own refusal is exactly the work a flood must
+    // not be able to buy.
+    if (!this.admitCommand(player)) {
+      return;
+    }
+
+    // Refused and not truncated: a command cut short is a different command,
+    // and running it would act on something the player never typed. Answered,
+    // because this player is in the world with somewhere to print it, and the
+    // line names the limit so they know what to change. Logged at debug like a
+    // rejected join, the other refusal a player can fix — the length and never
+    // the content, which is theirs and could be anything.
+    if (input.length > MAX_COMMAND_LENGTH) {
+      this.deliver(player, {
+        type: 'game:output',
+        data: {
+          type: 'error',
+          content: `That command is too long. A command is at most ${MAX_COMMAND_LENGTH} characters.`,
+        },
+      });
+      this.logger.debug('Command refused: too long', {
+        player: player.username,
+        length: input.length,
+      });
+      return;
+    }
+
     // Handed over as typed, whitespace and all. The parser already reads a blank
     // line as a player pressing Enter and answers nothing; a second rule about
     // it here is the one that goes stale when that one changes.
     this.onCommand(player.id, input);
+  }
+
+  // Whether this line falls inside the session's allowance, counting it if it
+  // does. A fixed window counted in pulses: one opens on the first line after the
+  // last has run out, lasts perPulses pulses, and lets the first `commands` lines
+  // in it through. Pulses and not a clock of its own, because the pulse is the
+  // unit every other rhythm here is counted in, and a second clock would be one
+  // more thing a test had to wait on in real seconds. A server that stalls does
+  // not refill anybody's allowance for time the world never lived through.
+  //
+  // The line that goes over is answered, once, and every further one in the same
+  // window is dropped in silence: the player has to be told why their commands
+  // stopped working, but one error per dropped line would hand a flooding client
+  // a message back for every message it sends, which is the amplification the
+  // limit exists to refuse. Logged once per window that went over for the same
+  // reason, at warn because a client that floods is something an operator wants
+  // to know about — the limit and the player, never the lines, which are theirs.
+  private admitCommand(player: Player): boolean {
+    const limit = this.commandLimit;
+    if (limit === undefined) {
+      return true;
+    }
+
+    const pulse = this.currentPulse();
+    let current = this.commandWindows.get(player);
+    if (current === undefined || pulse - current.windowStart >= limit.perPulses) {
+      current = { windowStart: pulse, count: 0, warned: false };
+      this.commandWindows.set(player, current);
+    }
+
+    // Counted only while it is under the limit, so a window that goes over holds
+    // a count that stops there rather than one growing with every dropped line.
+    if (current.count < limit.commands) {
+      current.count += 1;
+      return true;
+    }
+
+    if (!current.warned) {
+      current.warned = true;
+      this.deliver(player, {
+        type: 'game:output',
+        data: {
+          type: 'error',
+          content: 'You are sending commands too fast. What you send is ignored for a moment.',
+        },
+      });
+      this.logger.warn('Commands refused: over the limit', {
+        player: player.username,
+        commands: limit.commands,
+        perPulses: limit.perPulses,
+      });
+    }
+
+    return false;
   }
 
   // Decides what a dead connection means for the session behind it.

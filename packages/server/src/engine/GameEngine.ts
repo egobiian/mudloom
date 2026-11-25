@@ -46,6 +46,7 @@ import type { Player } from '../entities/Player.js';
 import type { Room } from '../entities/Room.js';
 import type { ILogger } from '../logging/logger.js';
 import { consoleLogger } from '../logging/logger.js';
+import type { CommandLimit } from '../net/ConnectionHandler.js';
 import { ConnectionHandler } from '../net/ConnectionHandler.js';
 import type { ITransport, ITransportHost } from '../net/transport.js';
 import { toFrozenJson } from '../persistence/json-value.js';
@@ -134,6 +135,12 @@ export interface GameEngineConfig {
   // is the unit every other rhythm here is counted in. Left out, it is 0: no
   // hold, and a dropped connection ends its session at once.
   reconnectGracePulses?: number;
+  // The most command lines one session may send in a window of pulses: at most
+  // `commands` lines in every `perPulses`. The creator's for the same reason as
+  // the rest: how fast a player may reasonably type depends on what the game
+  // asks them to type. Counted in pulses like every other rhythm here. Left out,
+  // there is no limit at all, and every line a session sends is handed on.
+  commandLimit?: CommandLimit;
 }
 
 // A move a hook asked for, waiting for the pulse that will carry it out. The
@@ -171,6 +178,9 @@ export class GameEngine implements IEngineAPI {
   private readonly pulseMs: number;
   private readonly valueFlushMs: number;
   private readonly reconnectGracePulses: number;
+  // A frozen copy and never the caller's object, which stays theirs to change
+  // after the constructor has checked it.
+  private readonly commandLimit: CommandLimit | undefined;
   // The caller's objects, held for the life of the engine rather than for the
   // length of a run: they were chosen and built before this engine existed, and
   // a run is only what start() and stop() do to them. Possibly none, which is an
@@ -319,6 +329,7 @@ export class GameEngine implements IEngineAPI {
       config.reconnectGracePulses,
       this.name,
     );
+    this.commandLimit = resolveCommandLimit(config.commandLimit, this.name);
     this.parser = new CommandParser(this.commands, this.logger);
 
     // Here and not in loadWorld(), so the engine's three are in before anything
@@ -834,6 +845,7 @@ export class GameEngine implements IEngineAPI {
       // A closure, because a hold is measured from the pulse it starts on and
       // this count moves for as long as the run lasts.
       currentPulse: () => this.pulseCount,
+      commandLimit: this.commandLimit,
     });
 
     // Set before anything is started, so a bind that fails leaves a started
@@ -2833,6 +2845,51 @@ function resolveReconnectGracePulses(configured: number | undefined, name: strin
   }
 
   return reconnectGracePulses;
+}
+
+// Refused on the same terms again. Both numbers are whole and at least 1: a
+// window of no pulses never closes on anything, a fraction of one names no pulse
+// it could end on, and an allowance of no commands is a game nobody can play —
+// leaving the option out is how a creator asks for no limit, so there is no
+// number that means it. Read as unknown underneath the type, because the entry
+// point that builds the config may run as authored with nothing checking it, and
+// something that is not an object at all is a mistake to refuse rather than a
+// property read to throw from. One message whichever part is wrong, carrying the
+// value as written and the range each number has to fall in.
+function resolveCommandLimit(
+  configured: CommandLimit | undefined,
+  name: string,
+): CommandLimit | undefined {
+  if (configured === undefined) {
+    return undefined;
+  }
+
+  const value: unknown = configured;
+  const commands: unknown =
+    typeof value === 'object' && value !== null ? Reflect.get(value, 'commands') : undefined;
+  const perPulses: unknown =
+    typeof value === 'object' && value !== null ? Reflect.get(value, 'perPulses') : undefined;
+
+  if (
+    typeof commands !== 'number' ||
+    typeof perPulses !== 'number' ||
+    !Number.isSafeInteger(commands) ||
+    !Number.isSafeInteger(perPulses) ||
+    commands < 1 ||
+    perPulses < 1
+  ) {
+    const shown =
+      typeof value === 'object' && value !== null
+        ? `{ commands: ${String(commands)}, perPulses: ${String(perPulses)} }`
+        : String(value);
+    throw new Error(
+      `Engine '${name}' was given a commandLimit of ${shown}, which is not a rate it can ` +
+        `hold a session to. Give it a whole number of commands and a whole number of ` +
+        `perPulses, each between 1 and ${Number.MAX_SAFE_INTEGER}, or leave it out for no limit.`,
+    );
+  }
+
+  return Object.freeze({ commands, perPulses });
 }
 
 // A private copy of a list a world handed over, or undefined when it is refused.
