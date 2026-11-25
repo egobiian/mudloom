@@ -310,6 +310,9 @@ mudloom/
 │   │   └── vitals.ts             #   health as a stored value, published as a stat — see §6.2
 │   └── commands/                 # every word about the world itself
 │       ├── say.ts
+│       ├── tell.ts
+│       ├── shout.ts
+│       ├── emote.ts
 │       ├── look.ts               #   aliases: ['l']
 │       ├── go.ts
 │       ├── north.ts              #   aliases: ['n']
@@ -969,9 +972,9 @@ A nullable would collapse two outcomes that are owed different answers: `unknown
 | Origin | Commands | Location |
 |---|---|---|
 | Engine | `help`, `who`, `quit` | `packages/server/src/commands/session/` |
-| World | `look`, `say`, `go`, the eight compass directions, `interact`, `take`, `drop`, `inventory`, `score`, `dance`, `attack`, `flee`, `equip`, `remove`, `use`, `invite`, `accept`, `decline`, `leave`, `promote`, `gsay`, `follow`, `assist` | `game/commands/` |
+| World | `look`, `say`, `tell`, `shout`, `emote`, `go`, the eight compass directions, `interact`, `take`, `drop`, `inventory`, `score`, `dance`, `attack`, `flee`, `equip`, `remove`, `use`, `invite`, `accept`, `decline`, `leave`, `promote`, `gsay`, `follow`, `assist` | `game/commands/` |
 
-All thirty are written: `say`, `look`, `dance`, `go` and the eight compass commands, alongside `interact`, `take`, `drop`, `inventory`, `score`, `attack`, `flee`, `equip`, `remove` and `use`, and the eight party commands of §8.3 — the whole of the world row this template ships. `score` prints the player's name, health and wielded weapon, read from the player values the world's join hook and `equip` store (§8.1).
+All thirty-three are written: `say`, `look`, `dance`, `go` and the eight compass commands, alongside `interact`, `take`, `drop`, `inventory`, `score`, `attack`, `flee`, `equip`, `remove` and `use`, the eight party commands of §8.3, and the three speech commands below — the whole of the world row this template ships. `tell <name> <message>` resolves its first word with `matchByName` over `getPlayers()` (exact, then prefix, then substring) and speaks privately as dialogue, `You tell X: …` to the speaker and `X tells you: …` to the recipient. `shout <words>` reaches every player online through `sendTo`. `emote <action>` sends `<Name> <action>` to the whole room, the actor included, through `broadcastToRoom`. All three are world code over the existing engine calls; none needed a new primitive. `score` prints the player's name, health and wielded weapon, read from the player values the world's join hook and `equip` store (§8.1).
 
 None of the three engine commands touches world state or assumes what kind of world this is. `look` presumes rooms read as prose, `go` presumes a compass, `take` presumes items — each is a design decision belonging to whoever designs the game.
 
@@ -1169,6 +1172,7 @@ const engine = new GameEngine({
   ],
   stores: makeSqliteStores({ dbPath: join(root, 'data', 'mudloom.db') }),
   reconnectGracePulses: 120,
+  commandLimit: { commands: 20, perPulses: 8 },
 });
 
 await engine.loadWorld();
@@ -1185,6 +1189,7 @@ await engine.start();
 | `pulseMs` | `250` | How often the engine beats, in milliseconds (§8.2). From 1 up to the largest delay a Node timer takes; a value outside that range, below 1 included, throws at construction. |
 | `valueFlushMs` | `5000` | How often unsaved player values are written, in milliseconds, from 1 up to the largest delay a Node timer takes (§9.4). A value outside that range throws at construction. |
 | `reconnectGracePulses` | `0` | How many pulses a session is held after its connection drops, before it is ended (§8.1). `0` holds nothing: a dropped connection ends its session at once. A whole number from 0 up; anything else throws at construction. |
+| `commandLimit` | none | The most command lines one session may send, as `{ commands, perPulses }` (§13.3). Absent means no limit. Both fields are whole numbers from 1 up; anything else throws at construction. The `CommandLimit` type is exported from `@mudloom/server`. |
 
 **Configuration comes from the environment, paths from the module.** `PORT` and `MUD_NAME` are read from `process.env` with the literals as fallbacks, because a template whose port is compiled in cannot be deployed to two environments without editing source — `PORT` is read here and handed to `SocketIOTransport`, the same way it would be handed to whichever transport a creator chose instead. `PORT` keeps the unprefixed name every PaaS already sets; what belongs to this project rather than to convention takes `MUD_`. The paths stay anchored to `import.meta.dirname`: they describe the repository's shape, not its configuration.
 
@@ -1201,6 +1206,8 @@ await engine.start();
 **`valueFlushMs` is the creator's trade between disk traffic and progress at risk.** It is the interval at which the engine writes player values that changed since the last write; it is independent of `pulseMs` and the two never share a timer (§9.4).
 
 **`reconnectGracePulses` is counted in pulses, so it scales with `pulseMs`.** The template passes `120` from `app/main.ts` — thirty seconds at the default rate — and the engine's own default is `0`, which holds nothing.
+
+**`commandLimit` is counted in pulses too, so it scales with `pulseMs`.** The template passes `{ commands: 20, perPulses: 8 }` from `app/main.ts` — two seconds at the default rate, ten commands a second sustained. The engine's own default is no limit.
 
 **`gamePath` is expected to be absolute**; a relative value resolves against the process working directory, which is not the same under every launch mode. Anchoring to `import.meta.dirname` is what keeps one expression correct in development and in production: `app/main.ts` runs as authored in every mode (§10), so the module's own location never moves. The `clientPath` passed to `SocketIOTransport`, and the `dbPath` that `makeSqliteStores` takes, follow the same rule.
 
@@ -1311,6 +1318,8 @@ The URL is attacker-controlled. `join()` normalises `/../../etc/passwd` into a v
 One route is answered before the static handler: `GET /healthz` answers a JSON body carrying a `status`, an uptime, and the connected-player and room counts — 200 once the world has loaded, 503 before that, which is the distinction a readiness probe exists to make. Counts, status and uptime, nothing else — no names, no paths, no configuration — and unauthenticated, because an orchestrator has to reach it before anything else is up (§13.3).
 
 **The protocol gate lives here, not in the session.** `player:join` carries a `protocol` number, and this transport checks it against `PROTOCOL_VERSION` before the fields around it are trusted at all, answering `game:rejected` with `stale-client` and never calling `ConnectionHandler` when the two disagree (§6.3). It belongs here because what it answers for is a fact about how this page is delivered — a cached browser bundle outliving the deploy that changed the contract — not about a session. A transport with no bundle to go stale, telnet among them, checks nothing and has no `protocol` field to check.
+
+**One message is capped at 16 KiB.** The transport passes `maxHttpBufferSize` to socket.io, in place of its 1 MB default, so a frame no command could fill never reaches the parser. The command length limit itself is not here: it is in the session and holds for every transport (§13.3), and the cap is sized from it so that every line the session allows still arrives to be run or refused there. Over a websocket an oversized frame closes the connection, which reaches the engine as `disconnected()` like any drop; over long-polling the POST is answered 413.
 
 **A session ends the same way regardless of who is watching.** `quit` sends a goodbye, then `game:ended`, then closes the connection (§8.1); `game:ended` is a `ServerMessage` with no `data`, sent ahead of the close so obligation (3) is what gets it read rather than a race with the connection closing under it. Every other `ServerMessage`, `character:stats` and `group:update` included, is emitted under its own name with its payload unchanged. This transport turns `game:ended` into a bare `emit('game:ended')`, which is what lets the client tell a server-ordered ending apart from a dropped network — the two arrive as the same bare `disconnect` event otherwise. `send()` writes nothing once the socket has left the namespace, even while the wire is still open. A server *stopping* does not send it — `stop()` closes every connection without a word — so a client dropped that way still resumes with its `resumeId` the next time it connects, exactly as one that lost its network would.
 
@@ -1877,7 +1886,11 @@ The criterion for creating a new agent is that a task repeats with the same inst
 - **World-authored code is contained at both entry points**: `runHook` for the seven lifecycle hooks and `runCommand` for every `ICommandDef.execute` (§8.1). Both catch a synchronous throw and a rejected promise, so a creator's mistake costs one command rather than the process.
 - **Output is plain text** (§6.3). `GameOutput.content` is never interpreted as markup, which is what keeps a username out of an injection site; formatting arrives as structured fields, not as tags inside the string.
 - **The web transport refuses a stale client before a join ever reaches the session** (§6.3, §7.2), so a cached bundle from before a deploy fails loudly at join instead of quietly at every field it does not know about.
-- **Command rate limiting per socket** remains a future addition, and it is the largest one left here. It is not only about abuse: with no limit a single client can saturate the event loop, and `broadcastToRoom` is O(n) per command, so a busy room of *n* players all typing is O(n²) in messages. A counter per interval, no dependency — but until it exists the engine has no defence against either.
+- **Command input is bounded in size and in rate, per session.** Both limits live in `ConnectionHandler`, so they hold for every transport.
+  - **Length.** A line from a joined session over `MAX_COMMAND_LENGTH` — 2048 UTF-16 code units — is refused, not truncated, and nothing runs: the player is sent a `game:output` error, `That command is too long. A command is at most 2048 characters.`, and the parser and every world-authored command are never handed a longer line.
+  - **Rate.** `GameEngineConfig.commandLimit` (§6.6) is `{ commands, perPulses }`, validated at construction, with no limit when absent. The window is fixed and counted in pulses, with no second clock: one opens on the first line after the previous one ran out and lets the first `commands` lines through. The line that goes over is dropped and answered with one error, `You are sending commands too fast. What you send is ignored for a moment.`; every further line in that window is dropped silently, and one `warn` is logged per window that went over. The check runs before the length check, and every line counts, blank and over-long ones included. The state is kept per `Player`, so a takeover within the reconnect grace does not reset it and one player's flood never spends another's allowance. In-process commands a world dispatches are not counted.
+  - **Frame size.** `SocketIOTransport` passes `maxHttpBufferSize` of 16 KiB to socket.io, whose default is 1 MB. Over a websocket an oversized frame makes `ws` close the connection with 1009 before the payload is buffered or parsed, and the engine sees an ordinary drop, held like any other when `reconnectGracePulses` is above `0`. Over long-polling the POST is answered 413. The size leaves room for the largest command the session allows: 2048 code units each JSON-escaped as six bytes is about 12 KiB, plus the event envelope.
+  - **Not covered.** The limit is per session, so nothing bounds join attempts or the number of connections from one address. It caps what each session costs, not what a room costs: with every one of *n* players in a room at the limit, `broadcastToRoom` is still O(n) per command and the room's traffic O(n²).
 - **`/healthz` carries counts and uptime, nothing else** (§7.2): no names, no paths, no configuration. It is unauthenticated because an orchestrator has to reach it before anything else is up.
 
 ### 13.4 Performance
