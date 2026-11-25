@@ -14,6 +14,13 @@ import type { ClientMessage, IPlayerConnection, ServerMessage } from './transpor
 // without being told why.
 const MAX_USERNAME_LENGTH = 20;
 
+// Counted in UTF-16 code units for the same reason. A bound on what the parser
+// and every command the world authored are ever handed, so that no line of text
+// reaching them is longer than this whatever carried it. Generous enough that no
+// command a player really types comes near it: what does is a paste gone wrong
+// or a client that is not one.
+const MAX_COMMAND_LENGTH = 2048;
+
 // Unicode's own definition of a control character — C0, C1 and DEL. Spelling the
 // ranges out by hand is how one of them gets missed.
 const CONTROL_CHARACTERS = /\p{Cc}/u;
@@ -966,7 +973,8 @@ export class ConnectionHandler {
   }
 
   // Everything a command has to survive before there is a line to parse, which
-  // is now one question: whose command is it?
+  // is two questions: whose command is it, and is it short enough to hand on?
+  // Both asked here rather than in a transport, so they hold for every one.
   private command(connection: IPlayerConnection, input: string): void {
     const player = this.byConnection.get(connection);
 
@@ -977,6 +985,27 @@ export class ConnectionHandler {
     if (player === undefined) {
       this.logger.warn('Ignoring a command from a connection that never joined', {
         connection: connection.id,
+      });
+      return;
+    }
+
+    // Refused and not truncated: a command cut short is a different command,
+    // and running it would act on something the player never typed. Answered,
+    // because this player is in the world with somewhere to print it, and the
+    // line names the limit so they know what to change. Logged at debug like a
+    // rejected join, the other refusal a player can fix — the length and never
+    // the content, which is theirs and could be anything.
+    if (input.length > MAX_COMMAND_LENGTH) {
+      this.deliver(player, {
+        type: 'game:output',
+        data: {
+          type: 'error',
+          content: `That command is too long. A command is at most ${MAX_COMMAND_LENGTH} characters.`,
+        },
+      });
+      this.logger.debug('Command refused: too long', {
+        player: player.username,
+        length: input.length,
       });
       return;
     }
