@@ -43,6 +43,13 @@ const gamePath = join(import.meta.dirname, '..', 'game');
 const FULL_HEALTH: IStat = { id: 'health', label: 'Health', value: 100, max: 100 };
 const WOUNDED_HEALTH: IStat = { id: 'health', label: 'Health', value: 42, max: 100 };
 
+// A newcomer's other two stats: level 1, and no experience towards level 2 at 50.
+const FIRST_LEVEL: IStat = { id: 'level', label: 'Level', value: 1 };
+const NO_EXPERIENCE: IStat = { id: 'experience', label: 'Experience', value: 0, max: 50 };
+
+// What the world publishes for a wounded newcomer: the whole list, in its order.
+const WOUNDED_STATS: IStat[] = [WOUNDED_HEALTH, FIRST_LEVEL, NO_EXPERIENCE];
+
 // What a wound is, as the stored value spells it. Written by hand here instead
 // of through the world's own helper, so a change in how the helper builds the
 // value cannot make this suite agree with itself.
@@ -139,7 +146,7 @@ function runScore(engine: GameEngine, playerId: string): void {
 }
 
 describe('joining the demo world', () => {
-  it('publishes Health 100/100 after the engine empty list, and stores the vitals', async () => {
+  it('publishes Health 100/100 with Level 1 and Experience 0/50 after the engine empty list, and stores the vitals', async () => {
     const { engine, join } = await start();
 
     const client = await join('Amara');
@@ -151,7 +158,7 @@ describe('joining the demo world', () => {
       'group:update',
       'player:stats',
     ]);
-    expect(statLists(client)).toEqual([[], [FULL_HEALTH]]);
+    expect(statLists(client)).toEqual([[], [FULL_HEALTH, FIRST_LEVEL, NO_EXPERIENCE]]);
     expect(engine.getPlayerValue(welcomeId(client), 'vitals')).toEqual({
       health: 100,
       maxHealth: 100,
@@ -181,7 +188,7 @@ describe('score', () => {
 
     expect(client.received).toHaveLength(before + 1);
     expect(outputs(client).slice(-1)).toEqual([
-      { type: 'narrative', content: 'Dara\nHealth: 100/100\nWielding: nothing' },
+      { type: 'narrative', content: 'Dara\nHealth: 100/100\nLevel: 1 (0/50 experience)\nWielding: nothing' },
     ]);
   });
 
@@ -193,7 +200,7 @@ describe('score', () => {
 
     const listing = outputs(client).at(-1);
     expect(listing?.type).toBe('info');
-    expect(listing?.content).toMatch(/^\s+score\s+Show your name, health and weapon\.$/m);
+    expect(listing?.content).toMatch(/^\s+score\s+Show your name, health, level and weapon\.$/m);
   });
 
   it('says nothing for a player who is gone', async () => {
@@ -230,7 +237,7 @@ describe('a wound', () => {
   // shows move together, and both come from the engine's public API.
   function wound(engine: GameEngine, playerId: string): void {
     expect(engine.setPlayerValue(playerId, 'vitals', WOUNDED_VALUE)).toEqual({ status: 'set' });
-    expect(engine.setPlayerStats(playerId, [WOUNDED_HEALTH])).toEqual({ status: 'set' });
+    expect(engine.setPlayerStats(playerId, WOUNDED_STATS)).toEqual({ status: 'set' });
   }
 
   it('survives a reconnect, and is what the new connection is sent, without the hook running again', async () => {
@@ -250,13 +257,13 @@ describe('a wound', () => {
       'player:stats',
       'group:update',
     ]);
-    expect(statLists(second)).toEqual([[WOUNDED_HEALTH]]);
+    expect(statLists(second)).toEqual([WOUNDED_STATS]);
     expect(engine.getPlayerValue(id, 'vitals')).toEqual(WOUNDED_VALUE);
 
     second.send({ type: 'player:command', input: 'score' });
     expect(outputs(second).at(-1)).toEqual({
       type: 'narrative',
-      content: 'Hana\nHealth: 42/100\nWielding: nothing',
+      content: 'Hana\nHealth: 42/100\nLevel: 1 (0/50 experience)\nWielding: nothing',
     });
   });
 
@@ -273,7 +280,7 @@ describe('a wound', () => {
     expect(welcomeId(second)).toBe(id);
     // Stats are the session's and not stored, so the engine starts the new
     // session empty and the hook publishes what the stored value says.
-    expect(statLists(second)).toEqual([[], [WOUNDED_HEALTH]]);
+    expect(statLists(second)).toEqual([[], WOUNDED_STATS]);
     expect(engine.getPlayerValue(id, 'vitals')).toEqual(WOUNDED_VALUE);
   });
 
@@ -295,7 +302,7 @@ describe('a wound', () => {
     const returned = await second.join('Jo');
 
     expect(welcomeId(returned)).toBe(id);
-    expect(statLists(returned)).toEqual([[], [WOUNDED_HEALTH]]);
+    expect(statLists(returned)).toEqual([[], WOUNDED_STATS]);
     expect(second.engine.getPlayerValue(id, 'vitals')).toEqual(WOUNDED_VALUE);
   });
 });
@@ -324,7 +331,7 @@ describe('a stored value the guard refuses', () => {
 
     const second = await join('Kai');
 
-    expect(statLists(second)).toEqual([[], [FULL_HEALTH]]);
+    expect(statLists(second)).toEqual([[], [FULL_HEALTH, FIRST_LEVEL, NO_EXPERIENCE]]);
     expect(engine.getPlayerValue(id, 'vitals')).toEqual({ health: 100, maxHealth: 100 });
   });
 });
@@ -363,8 +370,13 @@ describe('regeneration', () => {
 
     const engine = createStubEngine({
       getPlayers: () => Object.keys(stored).map((id) => ({ id, username: id })),
-      getPlayerValue: (id) => values.get(id),
-      setPlayerValue: (id, _key, value) => {
+      // Key-aware: only the vitals are stored, so experience reads as nothing
+      // stored, which the world takes as 0.
+      getPlayerValue: (id, key) => (key === 'vitals' ? values.get(id) : undefined),
+      setPlayerValue: (id, key, value) => {
+        if (key !== 'vitals') {
+          return { status: 'invalid-key' };
+        }
         writes.push({ id, value });
         const fault = faults.write?.(id);
         if (fault !== undefined) {
@@ -380,6 +392,11 @@ describe('regeneration', () => {
     });
 
     return { engine, values, writes, publishes };
+  }
+
+  // What a publish carries for a player at level 1 with nothing earned.
+  function listFor(health: number): IStat[] {
+    return [{ id: 'health', label: 'Health', value: health, max: MAX }, FIRST_LEVEL, NO_EXPERIENCE];
   }
 
   function wounded(health: number): JsonValue {
@@ -412,7 +429,7 @@ describe('regeneration', () => {
     expect(publishes).toEqual([
       {
         id: 'a',
-        stats: [{ id: 'health', label: 'Health', value: 10 + HEALTH_PER_TICK, max: MAX }],
+        stats: listFor(10 + HEALTH_PER_TICK),
       },
     ]);
   });
@@ -423,9 +440,7 @@ describe('regeneration', () => {
     pulse(engine, TICK);
 
     expect(values.get('a')).toEqual({ health: MAX, maxHealth: MAX });
-    expect(publishes.map((entry) => entry.stats)).toEqual([
-      [{ id: 'health', label: 'Health', value: MAX, max: MAX }],
-    ]);
+    expect(publishes.map((entry) => entry.stats)).toEqual([listFor(MAX)]);
   });
 
   it('costs a world at full health no write and no publish, so an idle world saves nothing', () => {
@@ -527,7 +542,7 @@ describe('regeneration', () => {
     const client = await join('Lena');
     const id = welcomeId(client);
     expect(engine.setPlayerValue(id, 'vitals', WOUNDED_VALUE)).toEqual({ status: 'set' });
-    expect(engine.setPlayerStats(id, [WOUNDED_HEALTH])).toEqual({ status: 'set' });
+    expect(engine.setPlayerStats(id, WOUNDED_STATS)).toEqual({ status: 'set' });
     const raised = WOUNDED_VALUE.health + HEALTH_PER_TICK;
 
     const deadline = Date.now() + 10_000;

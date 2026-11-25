@@ -14,8 +14,9 @@ import goblin from '../enemies/goblin.ts';
 import { readWielded } from './equipment.ts';
 import { dropLoot, lootTableOf } from './loot.ts';
 import type { ILootEntry } from './loot.ts';
+import { experienceOf, grantExperience, publishStats } from './progression.ts';
 import { queueReturn, takeDueReturns } from './respawn.ts';
-import { publishVitals, readVitals, writeVitals } from './vitals.ts';
+import { readVitals, writeVitals } from './vitals.ts';
 import type { Vitals } from './vitals.ts';
 
 // How a fight goes in this world, written where a rule about one game belongs.
@@ -63,6 +64,10 @@ interface IFoe {
   // list by the time it drops anything, and the foe it carries is all that is
   // left to say what it was.
   readonly loot: readonly ILootEntry[];
+  // What felling it is worth, already checked by progression.ts, and read here
+  // for loot's reason: the reward is handed out after the creature has left.
+  // Zero for a creature that is worth nothing.
+  readonly experience: number;
 }
 
 // Only what can be fought gets an entry, so a missing one is the whole answer to
@@ -81,7 +86,15 @@ const foes = new Map<string, IFoe>(
     return [
       [
         id,
-        { id, name, home: room, maxHealth: health, damage: blow, loot: lootTableOf(enemy) },
+        {
+          id,
+          name,
+          home: room,
+          maxHealth: health,
+          damage: blow,
+          loot: lootTableOf(enemy),
+          experience: experienceOf(enemy),
+        },
       ],
     ];
   }),
@@ -167,7 +180,7 @@ function stepAfterPublish(subject: string, result: SetStatsResult): Step {
     case 'invalid-stats':
       return {
         status: 'faulty',
-        message: `Could not publish health for ${subject}: ${result.status}`,
+        message: `Could not publish stats for ${subject}: ${result.status}`,
       };
 
     default: {
@@ -522,7 +535,7 @@ function defeatPlayer(
   const written = stepAfterWrite(player.id, writeVitals(player.id, restored, engine));
   const published =
     written.status === 'settled'
-      ? stepAfterPublish(player.id, publishVitals(player.id, restored, engine))
+      ? stepAfterPublish(player.id, publishStats(player.id, engine))
       : written;
 
   narrate(
@@ -664,7 +677,22 @@ function playerStrikes(
       `${player.username} brings the ${foe.name} down.`,
       engine,
     );
-    return defeatFoe(target, pulse, fights, engine);
+
+    // Decided before the defeat and paid after it. Before, because the defeat
+    // ends every fight against the creature, and a rule handing a share to each
+    // of them has to find those fights still standing. After, so the reward is
+    // the last word of the kill: the creature has gone and its loot has fallen
+    // by the time the player reads what it was worth.
+    const rewards = rewardsFor(foe, playerId);
+    const defeated = defeatFoe(target, pulse, fights, engine);
+    const paid = payRewards(rewards, engine);
+    const faults = [defeated, paid].flatMap((step) =>
+      step.status === 'faulty' ? [step.message] : [],
+    );
+
+    return faults.length > 0
+      ? { status: 'faulty', message: faults.join('; ') }
+      : { status: 'settled' };
   }
 
   narrate(
@@ -674,6 +702,85 @@ function playerStrikes(
     engine,
   );
   return { status: 'settled' };
+}
+
+// One player's share of what a felled creature was worth.
+interface IReward {
+  readonly playerId: string;
+  readonly experience: number;
+}
+
+// Who is owed what for one creature falling, as a list so that the day a kill is
+// shared, the rule changes here and nothing that pays it does. Today the whole of
+// it goes to the blow that felled the creature, and a creature worth nothing owes
+// nobody anything, so it costs no write and no line.
+function rewardsFor(foe: IFoe, killerId: string): readonly IReward[] {
+  return foe.experience > 0 ? [{ playerId: killerId, experience: foe.experience }] : [];
+}
+
+// One share paid and said. To the player alone, since stats are private and what
+// somebody earned is nobody else's to read, and as combat, so a client keeps it
+// with the kill it came from. A jump of several levels is one line naming where
+// they landed: the levels in between were never stood on.
+function payReward({ playerId, experience }: IReward, engine: IEngineAPI): Step {
+  const result = grantExperience(playerId, experience, engine);
+
+  switch (result.status) {
+    case 'granted':
+      engine.sendTo(playerId, {
+        type: 'combat',
+        content: `You gain ${result.gained} experience.`,
+      });
+
+      if (result.level > result.previousLevel) {
+        engine.sendTo(playerId, {
+          type: 'combat',
+          content: `You reach level ${result.level}.`,
+        });
+      }
+
+      return result.fault === undefined
+        ? { status: 'settled' }
+        : { status: 'faulty', message: result.fault };
+
+    case 'no-player':
+      // Gone between the blow and the reward. Nobody is left to pay.
+      return { status: 'gone' };
+
+    case 'no-experience':
+    case 'no-vitals':
+      // Only a value a world set by hand mid-session reads as either here, since
+      // the join replaces both. Left as they are and reported, so the creator
+      // sees which player went unpaid and why.
+      return {
+        status: 'faulty',
+        message: `Could not reward ${playerId}: ${result.status}`,
+      };
+
+    case 'faulty':
+      return result;
+
+    default: {
+      const unreported: never = result;
+      return {
+        status: 'faulty',
+        message: `Unhandled grant result: ${JSON.stringify(unreported)}`,
+      };
+    }
+  }
+}
+
+// Every share, with a fault held to the end so one player's failing costs no
+// other their reward.
+function payRewards(rewards: readonly IReward[], engine: IEngineAPI): Step {
+  const faults = rewards.flatMap((reward) => {
+    const step = payReward(reward, engine);
+    return step.status === 'faulty' ? [step.message] : [];
+  });
+
+  return faults.length > 0
+    ? { status: 'faulty', message: faults.join('; ') }
+    : { status: 'settled' };
 }
 
 // One creature's blow, on the player already chosen for it.
@@ -707,7 +814,7 @@ function foeStrikes(
     return written;
   }
 
-  const published = stepAfterPublish(playerId, publishVitals(playerId, hurt, engine));
+  const published = stepAfterPublish(playerId, publishStats(playerId, engine));
 
   if (published.status !== 'settled') {
     fights.delete(playerId);

@@ -218,10 +218,15 @@ describe('a whole session on a MemoryTransport, with no socket anywhere in it', 
     expect(jara.received[2]).toEqual({ type: 'player:stats', data: [] });
     // Then the group, null since nobody has formed one.
     expect(jara.received[3]).toEqual({ type: 'group:update', data: null });
-    // Then the hook's: the demo world publishes health for every arrival.
+    // Then the hook's: the demo world publishes health, level and experience for
+    // every arrival, as one list.
     expect(jara.received[4]).toEqual({
       type: 'player:stats',
-      data: [{ id: 'health', label: 'Health', value: 100, max: 100 }],
+      data: [
+        { id: 'health', label: 'Health', value: 100, max: 100 },
+        { id: 'level', label: 'Level', value: 1 },
+        { id: 'experience', label: 'Experience', value: 0, max: 50 },
+      ],
     });
   });
 

@@ -2,7 +2,6 @@ import type {
   IEngineAPI,
   JsonObject,
   JsonValue,
-  SetStatsResult,
   SetValueResult,
 } from '@mudloom/shared';
 
@@ -90,17 +89,7 @@ export function writeVitals(
   return engine.setPlayerValue(playerId, VITALS_KEY, vitals);
 }
 
-// Stats belong to the session and are never stored, so this has to run again on
-// every join for a returning player's client to show what their value says.
-//
-// The whole list, because setPlayerStats replaces rather than merges: the day
-// this world has a second stat, it goes here, or publishing health wipes it.
-export function publishVitals(
-  playerId: string,
-  vitals: Vitals,
-  engine: IEngineAPI,
-): SetStatsResult {
-  return engine.setPlayerStats(playerId, [
-    { id: 'health', label: 'Health', value: vitals.health, max: vitals.maxHealth },
-  ]);
-}
+// No publish here. The list a client is shown carries the level beside health,
+// so it is built by publishStats in progression.ts, which already imports this
+// file to raise a body on a level-up. A publish written here would need the level
+// from there, and the two files would import each other.

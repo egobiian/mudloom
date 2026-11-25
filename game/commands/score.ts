@@ -1,17 +1,37 @@
 import type { ICommandDef } from '@mudloom/shared';
 
 import { readWielded } from '../behaviour/equipment.ts';
+import { levelFor, nextThreshold, readExperience } from '../behaviour/progression.ts';
 import { readVitals } from '../behaviour/vitals.ts';
 
 // Who you are and how you are holding up, in words. A client that can draw a
 // bar already has the number, so this is for the one that cannot, and for a
 // player who would rather ask in the same column they read everything else in.
+// The level line, read through the same table the stats are drawn from so the
+// words and the bar never disagree. Towards the next threshold while there is
+// one, and only the total at the last level, where nothing is left to count
+// towards. An unreadable record says so on its own line rather than ending the
+// answer: health was readable, and a player asking how they are holding up is
+// owed that much, but a level made up from nothing is not something to be told.
+function describeLevel(experience: number | undefined): string {
+  if (experience === undefined) {
+    return 'Level: no readable record';
+  }
+
+  const level = levelFor(experience);
+  const next = nextThreshold(level);
+
+  return next === undefined
+    ? `Level: ${level} (${experience} experience)`
+    : `Level: ${level} (${experience}/${next} experience)`;
+}
+
 const score: ICommandDef = {
   name: 'score',
   // No alias. `s` is south's, and anything longer saves a player a letter or two
   // on a word they type now and then, at the price of a name no other command
   // can claim afterwards.
-  description: 'Show your name, health and weapon.',
+  description: 'Show your name, health, level and weapon.',
   usage: 'score',
   // _args rather than a dropped parameter: score takes none, and the underscore
   // is what says the arguments were considered instead of forgotten.
@@ -49,6 +69,7 @@ const score: ICommandDef = {
       type: 'narrative',
       content:
         `${player.username}\nHealth: ${vitals.health}/${vitals.maxHealth}` +
+        `\n${describeLevel(readExperience(playerId, engine))}` +
         `\nWielding: ${weapon}`,
     });
 
