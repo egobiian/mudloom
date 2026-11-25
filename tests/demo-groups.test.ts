@@ -10,7 +10,12 @@ import type { GameOutput } from '@mudloom/shared';
 import { GameEngine } from '../packages/server/src/engine/GameEngine.ts';
 import type { ILogger } from '../packages/server/src/logging/logger.ts';
 import type { ServerMessage } from '../packages/server/src/net/transport.ts';
-import { isFighting, isRecovering } from '../game/behaviour/combat.ts';
+import {
+  isFighting,
+  isRecovering,
+  startFight as beginFight,
+  targetOf,
+} from '../game/behaviour/combat.ts';
 import { INVITE_PULSES, MAX_PARTY_SIZE } from '../game/behaviour/party.ts';
 import { ROUND_PULSES } from '../game/behaviour/rhythm.ts';
 import world from '../game/world.ts';
@@ -934,4 +939,347 @@ describe('follow', () => {
       { type: 'info', content: "You now follow the party's leader, Ada." },
     ]);
   });
+});
+
+// ── Assisting in a fight ─────────────────────────────
+
+// What Math.random must return for the low and the high end of a range, as the
+// combat suite has them: a player hits 4 to 8 and a goblin 3 to 6, so 0 gives 4
+// and 3, and just under 1 gives 8 and 6. For the pick among a creature's
+// attackers, 0 is the first whose fight began and just under 1 the last.
+const LOW = 0;
+const HIGH = 0.9999;
+
+const FULL_HEALTH = 100;
+const GOBLIN_HEALTH = 20;
+
+// One combat round, the world's own pulse hook called with a pulse it completes.
+function round(engine: GameEngine): void {
+  pulse(engine, ROUND_PULSES);
+}
+
+// Math.random as a queue, as the combat suite stubs it: each call takes the
+// next value, and once the queue is spent every call returns 0. Restored by
+// afterEach.
+function stubRandom(...values: number[]): void {
+  let index = 0;
+  vi.spyOn(Math, 'random').mockImplementation(() => {
+    const value = values[index] ?? 0;
+    index += 1;
+    return value;
+  });
+}
+
+// East of the town square, then northeast, which is where the goblin stands.
+function toCave(running: IRunning, person: IPerson): void {
+  say(person, 'east');
+  say(person, 'northeast');
+  expect(running.engine.getPlayerRoomId(person.id)).toBe('dark-cave');
+}
+
+function goblinHealth(engine: GameEngine): unknown {
+  return engine.getCharacterValue('goblin', 'health');
+}
+
+function playerHealth(engine: GameEngine, playerId: string): unknown {
+  const vitals = engine.getPlayerValue(playerId, 'vitals');
+  if (typeof vitals !== 'object' || vitals === null) {
+    return undefined;
+  }
+  return Object.entries(vitals).find(([key]) => key === 'health')?.[1];
+}
+
+function ofType(lines: readonly GameOutput[], type: GameOutput['type']): string[] {
+  return lines.filter((line) => line.type === type).map((line) => line.content);
+}
+
+describe('assist', () => {
+  it("joins the leader's fight when no name is given, and says so on both sides", async () => {
+    const running = await start();
+    const ada = await running.join('Ada');
+    const ben = await running.join('Ben');
+
+    partyUp(ada, ben, 'ben');
+    toCave(running, ada);
+    toCave(running, ben);
+    say(ada, 'attack goblin');
+    const adaLater = watch(ada);
+
+    expect(ofType(answerTo(ben, 'assist'), 'combat')).toEqual([
+      'You join Ada against the Goblin.',
+    ]);
+    expect(ofType(adaLater(), 'combat')).toEqual(['Ben joins Ada against the Goblin.']);
+    expect(isFighting(ben.id, running.engine)).toBe(true);
+    expect(targetOf(ben.id, running.engine)).toEqual({ id: 'goblin', name: 'Goblin' });
+  });
+
+  it('joins a member by name, who need not lead', async () => {
+    const running = await start();
+    const ada = await running.join('Ada');
+    const ben = await running.join('Ben');
+    const cleo = await running.join('Cleo');
+
+    partyUp(ada, ben, 'ben');
+    partyUp(ada, cleo, 'cleo');
+    for (const person of [ada, ben, cleo]) {
+      toCave(running, person);
+    }
+    say(ben, 'attack goblin');
+
+    expect(ofType(answerTo(ada, 'assist ben'), 'combat')).toEqual([
+      'You join Ben against the Goblin.',
+    ]);
+    // A prefix, as every name this world reads may be.
+    expect(ofType(answerTo(cleo, 'assist BE'), 'combat')).toEqual([
+      'You join Ben against the Goblin.',
+    ]);
+    expect(isFighting(ada.id, running.engine)).toBe(true);
+    expect(isFighting(cleo.id, running.engine)).toBe(true);
+  });
+
+  it('answers a second assist as a fight already under way', async () => {
+    const running = await start();
+    const ada = await running.join('Ada');
+    const ben = await running.join('Ben');
+
+    partyUp(ada, ben, 'ben');
+    toCave(running, ada);
+    toCave(running, ben);
+    say(ada, 'attack goblin');
+    say(ben, 'assist');
+
+    expect(ofType(answerTo(ben, 'assist ada'), 'info')).toEqual([
+      'You are already fighting the Goblin.',
+    ]);
+  });
+
+  it('turns from another creature to the member, and says so', async () => {
+    const running = await start();
+    const ada = await running.join('Ada');
+    const ben = await running.join('Ben');
+
+    partyUp(ada, ben, 'ben');
+    say(ada, 'east');
+    say(ben, 'east');
+    expect(running.engine.getPlayerRoomId(ben.id)).toBe('forest-path');
+
+    say(ada, 'attack cave rat');
+    expect(targetOf(ada.id, running.engine)?.id).toBe('cave-rat');
+    expect(beginFight(ben.id, 'cave-rat#2', running.engine)).toEqual({ status: 'started' });
+    const adaLater = watch(ada);
+
+    expect(ofType(answerTo(ben, 'assist ada'), 'combat')).toEqual([
+      'You turn to help Ada against the Cave Rat.',
+    ]);
+    expect(ofType(adaLater(), 'combat')).toEqual([
+      'Ben turns to help Ada against the Cave Rat.',
+    ]);
+    expect(targetOf(ben.id, running.engine)?.id).toBe('cave-rat');
+  });
+});
+
+describe('assist: refusals', () => {
+  it('refuses somebody in no party, even beside a fight', async () => {
+    const running = await start();
+    const ada = await running.join('Ada');
+    const ben = await running.join('Ben');
+
+    toCave(running, ada);
+    toCave(running, ben);
+    say(ben, 'attack goblin');
+
+    expect(ofType(answerTo(ada, 'assist ben'), 'error')).toEqual(['You are not in a party.']);
+    expect(isFighting(ada.id, running.engine)).toBe(false);
+  });
+
+  it('refuses a member who is fighting nothing', async () => {
+    const running = await start();
+    const ada = await running.join('Ada');
+    const ben = await running.join('Ben');
+
+    partyUp(ada, ben, 'ben');
+    toCave(running, ada);
+    toCave(running, ben);
+
+    expect(ofType(answerTo(ben, 'assist'), 'error')).toEqual(['Ada is not fighting anything.']);
+    expect(ofType(answerTo(ada, 'assist ben'), 'error')).toEqual([
+      'Ben is not fighting anything.',
+    ]);
+    expect(isFighting(ben.id, running.engine)).toBe(false);
+  });
+
+  it('names the members here when the name is none of them', async () => {
+    const running = await start();
+    const ada = await running.join('Ada');
+    const ben = await running.join('Ben');
+    const cleo = await running.join('Cleo');
+
+    partyUp(ada, ben, 'ben');
+    partyUp(ada, cleo, 'cleo');
+    toCave(running, ada);
+    toCave(running, ben);
+    say(ada, 'attack goblin');
+
+    // Cleo is in the party and in the town square, so she is not listed.
+    expect(ofType(answerTo(ben, 'assist zed'), 'error')).toEqual([
+      "Nobody in your party here answers to 'zed'. In your party here: Ada.",
+    ]);
+  });
+
+  it('refuses an assist of yourself', async () => {
+    const running = await start();
+    const ada = await running.join('Ada');
+    const ben = await running.join('Ben');
+
+    partyUp(ada, ben, 'ben');
+    toCave(running, ada);
+    toCave(running, ben);
+    say(ben, 'attack goblin');
+
+    expect(ofType(answerTo(ben, 'assist ben'), 'error')).toEqual([
+      'You cannot assist yourself.',
+    ]);
+  });
+
+  it('asks the leader whom to assist when no name is given, naming the members here', async () => {
+    const running = await start();
+    const ada = await running.join('Ada');
+    const ben = await running.join('Ben');
+
+    partyUp(ada, ben, 'ben');
+    toCave(running, ada);
+    toCave(running, ben);
+    say(ben, 'attack goblin');
+
+    expect(ofType(answerTo(ada, 'assist'), 'error')).toEqual([
+      'Assist whom? In your party here: Ben.',
+    ]);
+    expect(isFighting(ada.id, running.engine)).toBe(false);
+  });
+
+  it('cannot reach a member fighting in another room', async () => {
+    const running = await start();
+    const ada = await running.join('Ada');
+    const ben = await running.join('Ben');
+
+    partyUp(ada, ben, 'ben');
+    toCave(running, ada);
+    say(ada, 'attack goblin');
+    expect(running.engine.getPlayerRoomId(ben.id)).toBe('town-square');
+
+    expect(ofType(answerTo(ben, 'assist ada'), 'error')).toEqual([
+      "Nobody in your party here answers to 'ada'. Nobody else in your party is here.",
+    ]);
+    expect(ofType(answerTo(ben, 'assist'), 'error')).toEqual([
+      'Ada is not here. Nobody else in your party is here.',
+    ]);
+    expect(isFighting(ben.id, running.engine)).toBe(false);
+  });
+});
+
+describe('fighting together', () => {
+  it('lets both attackers land their blow in one round', async () => {
+    const running = await start();
+    const ada = await running.join('Ada');
+    const ben = await running.join('Ben');
+
+    partyUp(ada, ben, 'ben');
+    toCave(running, ada);
+    toCave(running, ben);
+    say(ada, 'attack goblin');
+    say(ben, 'assist');
+    const adaLater = watch(ada);
+    const benLater = watch(ben);
+    // Ada's roll, Ben's roll, the pick, the goblin's roll.
+    stubRandom(LOW, HIGH, LOW, LOW);
+
+    round(running.engine);
+
+    expect(goblinHealth(running.engine)).toBe(GOBLIN_HEALTH - 4 - 8);
+    expect(ofType(adaLater(), 'combat')).toEqual(
+      expect.arrayContaining(['You land a blow on the Goblin.', 'Ben hits the Goblin.']),
+    );
+    expect(ofType(benLater(), 'combat')).toEqual(
+      expect.arrayContaining(['Ada hits the Goblin.', 'You land a blow on the Goblin.']),
+    );
+  });
+
+  it.each([
+    ['the first whose fight began', LOW, 0],
+    ['the last whose fight began', HIGH, 2],
+  ] as const)(
+    'has the creature hit exactly one of them, %s when the pick says so',
+    async (_who, pick, victim) => {
+      const running = await start();
+      const ada = await running.join('Ada');
+      const ben = await running.join('Ben');
+      const cleo = await running.join('Cleo');
+      const party = [ada, ben, cleo];
+
+      partyUp(ada, ben, 'ben');
+      partyUp(ada, cleo, 'cleo');
+      for (const person of party) {
+        toCave(running, person);
+      }
+      say(ada, 'attack goblin');
+      say(ben, 'assist');
+      say(cleo, 'assist');
+      const later = party.map((person) => watch(person));
+      // Three player rolls, then the one pick, then the one goblin roll.
+      stubRandom(LOW, LOW, LOW, pick, LOW);
+
+      round(running.engine);
+
+      party.forEach((person, index) => {
+        const struck = ofType(later[index]?.() ?? [], 'combat').includes(
+          'The Goblin lands a blow on you.',
+        );
+        expect(struck).toBe(index === victim);
+        expect(playerHealth(running.engine, person.id)).toBe(
+          index === victim ? FULL_HEALTH - 3 : FULL_HEALTH,
+        );
+      });
+    },
+  );
+
+  it.each([
+    ['the one who began the fight', 4, [LOW], 0],
+    ['the one who joined it', 6, [LOW, LOW], 1],
+  ] as const)(
+    'ends both fights on a kill by %s, and neither strikes again',
+    async (_who, health, rolls, killer) => {
+      const running = await start();
+      const ada = await running.join('Ada');
+      const ben = await running.join('Ben');
+      const pair = [ada, ben];
+
+      partyUp(ada, ben, 'ben');
+      toCave(running, ada);
+      toCave(running, ben);
+      expect(running.engine.setCharacterValue('goblin', 'health', health)).toEqual({
+        status: 'set',
+      });
+      say(ada, 'attack goblin');
+      say(ben, 'assist');
+      const later = pair.map((person) => watch(person));
+      stubRandom(...rolls);
+
+      round(running.engine);
+
+      expect(goblinHealth(running.engine)).toBe(0);
+      expect(ofType(later[killer]?.() ?? [], 'combat')).toContain('You bring the Goblin down.');
+      for (const person of pair) {
+        expect(isFighting(person.id, running.engine)).toBe(false);
+        expect(playerHealth(running.engine, person.id)).toBe(FULL_HEALTH);
+      }
+
+      // The round after: nobody is fighting anything, so nobody is told of a blow.
+      const after = pair.map((person) => watch(person));
+      round(running.engine);
+
+      for (const read of after) {
+        expect(ofType(read(), 'combat')).toEqual([]);
+      }
+    },
+  );
 });

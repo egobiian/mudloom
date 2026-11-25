@@ -440,6 +440,20 @@ export function isFighting(playerId: string, engine: IEngineAPI): boolean {
   return currentTarget(playerId, engine) !== undefined;
 }
 
+// What another player is fighting, for a command that joins them. Only the
+// creature's own id and its definition's name: the id is what startFight takes,
+// the name is what a line says, and the rest of a fight is this file's.
+// Read through currentTarget, so a fight its owner walked away from is no
+// fight anybody can be brought into.
+export function targetOf(
+  playerId: string,
+  engine: IEngineAPI,
+): { readonly id: string; readonly name: string } | undefined {
+  const target = currentTarget(playerId, engine);
+
+  return target === undefined ? undefined : { id: target.id, name: target.foe.name };
+}
+
 // Down and not yet landed in the recovery room. The set and not the stored
 // mark, for the reason startFight reads the set: it is what every rule in this
 // file answers to, and resumeRecovery puts a returning player back in it before
@@ -709,6 +723,24 @@ function foeStrikes(
   return { status: 'settled' };
 }
 
+// Whom a creature hits when more than one is fighting it: one blow a round, on
+// one of those still fighting it after every player has struck, chosen at
+// random with even odds. The draw indexes them in the order their fights
+// began, so the lowest lands on whoever has fought it longest. Nobody is safer
+// for having joined late or struck hardest, and nobody is struck twice, so a
+// party fighting together spreads the hurt instead of multiplying it.
+//
+// Its own function so the rule is read in one place. One draw of Math.random,
+// taken only when there is somebody to choose, which is the draw a round has
+// always made at this point.
+function chooseVictim(strikers: readonly string[]): string | undefined {
+  if (strikers.length === 0) {
+    return undefined;
+  }
+
+  return strikers[Math.floor(Math.random() * strikers.length)];
+}
+
 // Players first, in the order their fights began, then each creature still
 // standing. Held players are in here like anybody else: closing the tab is not a
 // way out of a fight.
@@ -759,7 +791,7 @@ export function runCombatRound(pulse: number, engine: IEngineAPI): void {
       continue;
     }
 
-    const chosen = standing[Math.floor(Math.random() * standing.length)];
+    const chosen = chooseVictim(standing);
 
     if (chosen === undefined) {
       continue;
