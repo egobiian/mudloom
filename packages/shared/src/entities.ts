@@ -77,6 +77,20 @@ export interface IStat {
   max?: number;
 }
 
+// ── Groups ───────────────────────────────────────────
+
+// A group of players as everyone in it sees it. members is in join order, the
+// order they joined, oldest first, and the leader is always one of them. It is
+// built from IPlayerPublic because a member's public projection is exactly
+// what the rest of the group may see; nothing private. Groups live in memory
+// only and do not survive a restart of the engine, though they do survive a
+// reconnection inside the grace period.
+export interface IGroupPublic {
+  id: string;
+  leaderId: string;
+  members: IPlayerPublic[];
+}
+
 // ── NPCs ─────────────────────────────────────────────
 
 export interface INPCDef extends IEntityBase {

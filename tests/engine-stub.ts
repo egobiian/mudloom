@@ -40,6 +40,12 @@ export function createStubEngine(overrides: Partial<IEngineAPI> = {}): IEngineAP
     placeCharacter: () => ({ status: 'not-found' }),
     setCharacterStats: () => ({ status: 'no-target' }),
     setPlayerStats: () => ({ status: 'no-target' }),
+    getGroup: () => undefined,
+    createGroup: () => ({ status: 'no-player' }),
+    joinGroup: () => ({ status: 'no-player' }),
+    leaveGroup: () => ({ status: 'no-player' }),
+    setGroupLeader: () => ({ status: 'no-group' }),
+    broadcastToGroup: () => {},
     getCommands: () => [],
     ...overrides,
   };

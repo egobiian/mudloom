@@ -4,12 +4,14 @@ import { clearInterval, setInterval } from 'node:timers';
 
 import type {
   ChatMessage,
+  CreateGroupResult,
   CreateItemResult,
   DestroyItemResult,
   DropResult,
   GameOutput,
   ICommandDef,
   IEngineAPI,
+  IGroupPublic,
   IItemDef,
   IItemPublic,
   InteractResult,
@@ -17,11 +19,14 @@ import type {
   IRoomState,
   IStat,
   ItemPlace,
+  JoinGroupResult,
   JsonValue,
+  LeaveGroupResult,
   MoveOptions,
   MoveResult,
   PlaceCharacterResult,
   RemoveCharacterResult,
+  SetLeaderResult,
   SetStatsResult,
   SetValueResult,
   TakeResult,
@@ -48,6 +53,8 @@ import type { IStoredItem, IStores } from '../persistence/stores.js';
 import { WriteQueue } from '../persistence/WriteQueue.js';
 import { findCharacterIn } from '../world/characters.js';
 import { resolveDirection } from '../world/directions.js';
+import type { IGroupSnapshot } from '../world/GroupManager.js';
+import { GroupManager } from '../world/GroupManager.js';
 import { WorldManager } from '../world/WorldManager.js';
 
 // How many moves in a row the world may make for a player who has not moved
@@ -294,6 +301,11 @@ export class GameEngine implements IEngineAPI {
   // instance and the set never grows with every item a world has ever
   // destroyed.
   private readonly destroyedItems = new WeakSet<Item>();
+  // Who is grouped with whom, in memory and never stored: a group is a fact
+  // about the people playing now, so nothing in the stores holds one and a
+  // restart begins with none. The manager holds ids only; putting names on them
+  // is groupPublicOf's, below, because the names are in the session index.
+  private readonly groups = new GroupManager();
 
   constructor(config: GameEngineConfig) {
     this.name = config.name;
@@ -811,6 +823,13 @@ export class GameEngine implements IEngineAPI {
       flushPlayerValues: (playerId) => {
         this.flushPlayerValues(playerId);
       },
+      // Closed over getGroup, the same reader the world calls, so what follows a
+      // welcome is the group the world would be told about. null for undefined,
+      // because on the wire null is the contract's word for "in no group".
+      groupOf: (playerId) => this.getGroup(playerId) ?? null,
+      removeFromGroup: (playerId) => {
+        this.removeFromGroupOnDeparture(playerId);
+      },
       reconnectGracePulses: this.reconnectGracePulses,
       // A closure, because a hold is measured from the pulse it starts on and
       // this count moves for as long as the run lasts.
@@ -1046,6 +1065,14 @@ export class GameEngine implements IEngineAPI {
     // session — so the occupants come out by hand, or the next start() greets
     // its first player with a crowd of ghosts.
     this.connections?.clear();
+
+    // Groups never survive a restart, and after the line above rather than
+    // before it, so every session the teardown ended has already left its group
+    // the ordinary way, members told and hooks run. clear() removes whoever is
+    // left without any of that, so this is also what takes out the members
+    // whose teardown never ran: nothing would ever remove them otherwise, and
+    // the next run would find them grouped with nobody connected.
+    this.groups.clear();
 
     // After the teardown above rather than beside the clearInterval at the top,
     // because that teardown can still add to this: ending the held sessions and
@@ -2497,6 +2524,240 @@ export class GameEngine implements IEngineAPI {
     }
 
     return { status: 'set' };
+  }
+
+  // Every group operation below takes effect at once, including from inside a
+  // hook, for removeCharacter's reason: no step is in progress for it to land
+  // in the middle of. Each validates, changes memory, then tells the members,
+  // so a refusal has changed nothing and every group sent is the settled one.
+  // No hook runs on any of them, and nothing is queued, since nothing about a
+  // group is written to the stores.
+  getGroup(playerId: string): IGroupPublic | undefined {
+    if (this.connections?.getPlayer(playerId) === undefined) {
+      return undefined;
+    }
+
+    const group = this.groups.groupOf(playerId);
+    return group === undefined ? undefined : this.groupPublicOf(group);
+  }
+
+  // The connection check is the engine's because the manager cannot see
+  // connections: it would gladly form a group around an id nobody holds.
+  createGroup(playerId: string): CreateGroupResult {
+    if (this.connections?.getPlayer(playerId) === undefined) {
+      return { status: 'no-player' };
+    }
+
+    const result = this.groups.create(playerId);
+
+    switch (result.status) {
+      case 'created':
+        this.sendGroupUpdate(playerId, this.groupPublicOf(result.group));
+        return { status: 'created', group: this.groupPublicOf(result.group) };
+
+      case 'already-grouped':
+        return { status: 'already-grouped' };
+
+      default: {
+        // Unreachable while every member has a case above, and the assignment
+        // turns the next member added to the manager's union into a compile
+        // error here. The same holds for each switch below.
+        const unhandled: never = result;
+        this.logger.error('The group manager gave an unknown answer to a create', {
+          player: playerId,
+          result: unhandled,
+        });
+        return unhandled;
+      }
+    }
+  }
+
+  // Everybody in the group is sent it, the joiner included: the joiner learns
+  // the group they are now in, and every member already there sees the list
+  // grow.
+  joinGroup(playerId: string, groupId: string): JoinGroupResult {
+    if (this.connections?.getPlayer(playerId) === undefined) {
+      return { status: 'no-player' };
+    }
+
+    const result = this.groups.join(groupId, playerId);
+
+    switch (result.status) {
+      case 'joined':
+        this.sendGroupToMembers(result.group);
+        return { status: 'joined', group: this.groupPublicOf(result.group) };
+
+      case 'no-group':
+        return { status: 'no-group' };
+
+      case 'already-grouped':
+        return { status: 'already-grouped' };
+
+      default: {
+        const unhandled: never = result;
+        this.logger.error('The group manager gave an unknown answer to a join', {
+          player: playerId,
+          group: groupId,
+          result: unhandled,
+        });
+        return unhandled;
+      }
+    }
+  }
+
+  // The leaver is sent null rather than the group they left, which is the
+  // contract's word for "in no group". Those still in it are sent it as it
+  // stands now, with whoever leads it after the departure; a departure that
+  // emptied it leaves nobody to tell.
+  leaveGroup(playerId: string): LeaveGroupResult {
+    if (this.connections?.getPlayer(playerId) === undefined) {
+      return { status: 'no-player' };
+    }
+
+    const result = this.groups.leave(playerId);
+
+    switch (result.status) {
+      case 'left':
+        this.sendGroupUpdate(playerId, null);
+        if (result.group !== undefined) {
+          this.sendGroupToMembers(result.group);
+        }
+        return { status: 'left' };
+
+      case 'not-grouped':
+        return { status: 'not-grouped' };
+
+      default: {
+        const unhandled: never = result;
+        this.logger.error('The group manager gave an unknown answer to a leave', {
+          player: playerId,
+          result: unhandled,
+        });
+        return unhandled;
+      }
+    }
+  }
+
+  // No connection check of its own. A player who is not in the group is
+  // not-member, which the manager already answers, and that covers one who is
+  // not connected; a member whose session cannot be found is still a member,
+  // so the manager's answer stands for them too. The members are told only
+  // when the lead actually changed hands: naming the current leader is set,
+  // and a group:update saying nothing new would be a message with nothing in
+  // it.
+  setGroupLeader(groupId: string, playerId: string): SetLeaderResult {
+    const leaderBefore = this.groups.get(groupId)?.leaderId;
+    const result = this.groups.setLeader(groupId, playerId);
+
+    switch (result.status) {
+      case 'set':
+        if (result.group.leaderId !== leaderBefore) {
+          this.sendGroupToMembers(result.group);
+        }
+        return { status: 'set', group: this.groupPublicOf(result.group) };
+
+      case 'no-group':
+        return { status: 'no-group' };
+
+      case 'not-member':
+        return { status: 'not-member' };
+
+      default: {
+        const unhandled: never = result;
+        this.logger.error('The group manager gave an unknown answer to a change of leader', {
+          player: playerId,
+          group: groupId,
+          result: unhandled,
+        });
+        return unhandled;
+      }
+    }
+  }
+
+  // Member by member through deliver(), never through a room: a group is
+  // spread over whatever rooms its members stand in. deliver() is what declines
+  // to write to a member held for a reconnection, exactly as it does for
+  // sendTo.
+  broadcastToGroup(groupId: string, output: GameOutput): void {
+    const group = this.groups.get(groupId);
+    if (group === undefined) {
+      return;
+    }
+
+    for (const memberId of group.memberIds) {
+      const member = this.connections?.getPlayer(memberId);
+      if (member !== undefined) {
+        this.connections?.deliver(member, { type: 'game:output', data: output });
+      }
+    }
+  }
+
+  // A session ending takes its player out of their group, which is what keeps
+  // a group from listing somebody who is no longer in the world. leaveGroup's
+  // notice without its first half: the leaver is not sent null, because their
+  // session is over and there is no screen of theirs left to correct. The
+  // manager has removed them before the members are told, so the group they
+  // are sent no longer lists the leaver. A world hook that already took them
+  // out answers not-grouped here, and there is nothing to do.
+  private removeFromGroupOnDeparture(playerId: string): void {
+    const result = this.groups.leave(playerId);
+
+    switch (result.status) {
+      case 'left':
+        if (result.group !== undefined) {
+          this.sendGroupToMembers(result.group);
+        }
+        return;
+
+      case 'not-grouped':
+        return;
+
+      default: {
+        const unhandled: never = result;
+        this.logger.error('The group manager gave an unknown answer to a departure', {
+          player: playerId,
+          result: unhandled,
+        });
+        return;
+      }
+    }
+  }
+
+  // The manager's ids turned into what a client sees, names included, in the
+  // snapshot's join order. Built fresh on every call and field by field, so
+  // what one caller is handed shares nothing with what another is, nor with
+  // what a transport is in the middle of sending. A member the engine cannot
+  // find is not shown: there is no IPlayerPublic to show for them.
+  private groupPublicOf(group: IGroupSnapshot): IGroupPublic {
+    const members: IPlayerPublic[] = [];
+
+    for (const memberId of group.memberIds) {
+      const member = this.connections?.getPlayer(memberId);
+      if (member !== undefined) {
+        members.push(member.toPublic());
+      }
+    }
+
+    return { id: group.id, leaderId: group.leaderId, members };
+  }
+
+  // Every member is sent the group, each a projection of their own for the
+  // reason groupPublicOf gives.
+  private sendGroupToMembers(group: IGroupSnapshot): void {
+    for (const memberId of group.memberIds) {
+      this.sendGroupUpdate(memberId, this.groupPublicOf(group));
+    }
+  }
+
+  // To one player and quiet when they are not found, as sendTo is: a member
+  // can be gone by the time the group they were in changes.
+  private sendGroupUpdate(playerId: string, data: IGroupPublic | null): void {
+    const player = this.connections?.getPlayer(playerId);
+    if (player === undefined) {
+      return;
+    }
+
+    this.connections?.deliver(player, { type: 'group:update', data });
   }
 
   // The registry's own frozen list, rebuilt on registration rather than per

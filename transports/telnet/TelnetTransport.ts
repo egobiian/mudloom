@@ -1,7 +1,7 @@
 import { createServer } from 'node:net';
 import type { Server, Socket } from 'node:net';
 
-import type { IItemPublic, IRoomState, IStat } from '@mudloom/shared';
+import type { IGroupPublic, IItemPublic, IRoomState, IStat } from '@mudloom/shared';
 
 import type {
   IPlayerConnection,
@@ -217,6 +217,12 @@ class TelnetConnection implements IPlayerConnection {
   // everything else this connection is showing under copies of one line.
   private lastStats = '';
 
+  // The group line as last rendered, with '' standing for no group, for the
+  // reason lastStats gives. The message is the whole group rather than what
+  // changed, so one that repeats what this player already has would otherwise
+  // print the same line again under whatever came between.
+  private lastGroup = '';
+
   private closed = false;
 
   constructor(
@@ -395,6 +401,31 @@ class TelnetConnection implements IPlayerConnection {
             ? `${message.data.player.username} leaves.`
             : `${message.data.player.username} leaves for ${destination}.`,
         );
+        return;
+      }
+
+      case 'group:update': {
+        const rendered = renderGroup(message.data);
+        if (rendered === this.lastGroup) {
+          return;
+        }
+
+        const previous = this.lastGroup;
+        this.lastGroup = rendered;
+
+        if (rendered !== '') {
+          this.write(rendered);
+          return;
+        }
+
+        // Where an emptied stats list says nothing, a group that is gone says
+        // so. Leaving changes who this player is with, and a stream of text
+        // that only ever appends would otherwise leave the last member list on
+        // screen as though it still held. Only after a line that named one, so
+        // the null that follows every welcome prints nothing.
+        if (previous !== '') {
+          this.write('You are not in a group.');
+        }
         return;
       }
 
@@ -643,6 +674,28 @@ function renderStats(stats: readonly IStat[]): string {
         : `${label} ${stat.value}/${stat.max}`;
     })
     .join(' | ');
+}
+
+// A group as one line, members in the order the engine lists them and the
+// leader marked in place rather than moved to the front, or '' for no group.
+// That order is the engine's and it is join order; re-sorting it here would be
+// this transport deciding something about the group the state did not say.
+//
+// A username is the one thing on this line a player chose, and it is flattened
+// for the reason renderStats flattens a label: the message is promised as one
+// line, and write() keeps line breaks on purpose.
+function renderGroup(group: IGroupPublic | null): string {
+  if (group === null) {
+    return '';
+  }
+
+  const names = group.members.map((member) => {
+    const name = member.username.replace(LINE_BREAKS, ' ').trim();
+
+    return member.id === group.leaderId ? `${name} (leader)` : name;
+  });
+
+  return `Group: ${names.join(', ')}`;
 }
 
 // A real telnet client opens by negotiating options — IAC, byte 255, and what

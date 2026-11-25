@@ -1,5 +1,5 @@
 import type { ICommandDef } from './commands.js';
-import type { IEnemyPublic, IItemPublic, INPCPublic, IPlayerPublic, IRoomState, IStat, ItemPlace } from './entities.js';
+import type { IEnemyPublic, IGroupPublic, IItemPublic, INPCPublic, IPlayerPublic, IRoomState, IStat, ItemPlace } from './entities.js';
 import type { ChatMessage, GameOutput } from './events.js';
 import type { JsonValue, SetValueResult } from './values.js';
 
@@ -140,6 +140,44 @@ export type PlaceCharacterResult =
   | { status: 'not-found' }
   | { status: 'no-room' };
 
+// What became of an attempted createGroup. Two failures, because each needs a
+// different answer: no-player means they disconnected before the command ran,
+// which the player cannot fix; already-grouped means they are in a group
+// already, which they can, by leaving it first. A player is in at most one
+// group, so the answer is never to make a second.
+export type CreateGroupResult =
+  | { status: 'created'; group: IGroupPublic }
+  | { status: 'no-player' }
+  | { status: 'already-grouped' };
+
+// What became of an attempted joinGroup. no-group is an id that names no
+// current group, whether it never existed or the group has since dissolved,
+// so a command can say the group is gone rather than that the player erred.
+// no-player and already-grouped mean what they mean on CreateGroupResult.
+export type JoinGroupResult =
+  | { status: 'joined'; group: IGroupPublic }
+  | { status: 'no-player' }
+  | { status: 'no-group' }
+  | { status: 'already-grouped' };
+
+// What became of an attempted leaveGroup. not-grouped is a connected player
+// who is in no group, told apart from no-player because the first is a plain
+// answer to "leave what?" and the second is a player who is no longer there.
+export type LeaveGroupResult =
+  | { status: 'left' }
+  | { status: 'no-player' }
+  | { status: 'not-grouped' };
+
+// What became of an attempted setGroupLeader. no-group is an id that names no
+// current group; not-member is a player who is not in that group, which
+// covers one who is not connected, since a player who is gone is in no group.
+// Two answers because the first is a stale group and the second a wrong
+// choice of person.
+export type SetLeaderResult =
+  | { status: 'set'; group: IGroupPublic }
+  | { status: 'no-group' }
+  | { status: 'not-member' };
+
 // IEngineAPI is a surface of capabilities, not one method per shipped
 // command. It grows a method at a time, as the engine gains more to offer
 // the world — never ahead of the first world-authored command with a
@@ -160,6 +198,43 @@ export interface IEngineAPI {
   // empty list. Each call returns a fresh array, so a caller may keep it or
   // change it without affecting the engine.
   getPlayers(): IPlayerPublic[];
+
+  // Groups: the engine owns who is with whom and how to reach them. Size
+  // limits, invitations, who may lead and anything a group does together
+  // are the world's rules, written from these calls. Every change takes
+  // effect immediately, including from inside a hook, since no step is in
+  // progress for it to wait on — like removeCharacter. Every member whose
+  // view a change affects is sent the whole group on group:update, and a
+  // player who leaves through leaveGroup is sent null. A member whose session
+  // ends is removed after the world's onPlayerLeave, so that hook can still
+  // read the group, and the members left are told; a member held for
+  // reconnection stays in it. Groups live in memory: they survive a
+  // reconnection within the grace period, and a stopped engine keeps none,
+  // so they never survive a restart. Ids, not names: these are calls from
+  // world code, and resolving a name a player typed is matchByName's job
+  // over getPlayers().
+
+  // Undefined for a player who is not connected and for one in no group.
+  // Members come in join order, and a member held for reconnection is still
+  // a member.
+  getGroup(playerId: string): IGroupPublic | undefined;
+
+  // The creator leads and is its only member.
+  createGroup(playerId: string): CreateGroupResult;
+
+  joinGroup(playerId: string, groupId: string): JoinGroupResult;
+
+  // A leader leaving hands the lead to the longest-standing member left. A
+  // group nobody is left in ceases to exist, and its id names nothing
+  // afterwards.
+  leaveGroup(playerId: string): LeaveGroupResult;
+
+  // Naming the current leader answers set and changes nothing.
+  setGroupLeader(groupId: string, playerId: string): SetLeaderResult;
+
+  // To every member wherever they stand. An id that names no group reaches
+  // nobody, the way broadcastToRoom does for an unknown room.
+  broadcastToGroup(groupId: string, output: GameOutput): void;
 
   // The room as data, and deliberately nothing more. There is no
   // describeRoom: how a room reads is the world's to write, and IRoomState

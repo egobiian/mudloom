@@ -148,6 +148,7 @@ describe('joining the demo world', () => {
       'game:welcome',
       'inventory:update',
       'player:stats',
+      'group:update',
       'player:stats',
     ]);
     expect(statLists(client)).toEqual([[], [FULL_HEALTH]]);
@@ -240,13 +241,14 @@ describe('a wound', () => {
 
     const second = await join('Hana', id);
 
-    // Exactly three messages: a takeover sends the current list once and does
+    // Exactly four messages: a takeover sends the current list once and does
     // not run onPlayerJoin, which would add a second player:stats and, worse,
     // could reset what a wound had left.
     expect(second.received.map((message) => message.type)).toEqual([
       'game:welcome',
       'inventory:update',
       'player:stats',
+      'group:update',
     ]);
     expect(statLists(second)).toEqual([[WOUNDED_HEALTH]]);
     expect(engine.getPlayerValue(id, 'vitals')).toEqual(WOUNDED_VALUE);

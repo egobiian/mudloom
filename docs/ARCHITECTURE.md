@@ -204,8 +204,8 @@ mudloom/
 │   │   ├── tsconfig.json
 │   │   └── src/
 │   │       ├── index.ts          # Re-exports everything
-│   │       ├── entities.ts       # IRoomDef, IRoomState, INPCDef, IEnemyDef, IItemDef, ItemPlace, IStat, IWorldDef
-│   │       ├── engine.ts         # IEngineAPI, MoveResult, TeleportResult, InteractResult, TakeResult, DropResult, CreateItemResult, DestroyItemResult, SetStatsResult, RemoveCharacterResult, PlaceCharacterResult
+│   │       ├── entities.ts       # IRoomDef, IRoomState, INPCDef, IEnemyDef, IItemDef, ItemPlace, IStat, IGroupPublic, IWorldDef
+│   │       ├── engine.ts         # IEngineAPI, MoveResult, TeleportResult, InteractResult, TakeResult, DropResult, CreateItemResult, DestroyItemResult, SetStatsResult, RemoveCharacterResult, PlaceCharacterResult, CreateGroupResult, JoinGroupResult, LeaveGroupResult, SetLeaderResult
 │   │       ├── values.ts         # JsonValue, JsonObject, SetValueResult
 │   │       ├── events.ts         # ServerToClientEvents, ClientToServerEvents
 │   │       ├── commands.ts       # ICommandDef
@@ -231,7 +231,8 @@ mudloom/
 │   │       │   ├── WorldManager.ts
 │   │       │   ├── content-files.ts
 │   │       │   ├── directions.ts         # the eight compass points and their abbreviations
-│   │       │   └── characters.ts
+│   │       │   ├── characters.ts
+│   │       │   └── GroupManager.ts       # who is grouped with whom, by id, in memory (§8.3)
 │   │       ├── entities/
 │   │       │   ├── Room.ts
 │   │       │   ├── Player.ts
@@ -273,6 +274,7 @@ mudloom/
 │           │   ├── ChatLog.tsx
 │           │   ├── Minimap.tsx
 │           │   ├── Sidebar.tsx
+│           │   ├── GroupPanel.tsx        # the player's group, hidden when there is none
 │           │   ├── Inventory.tsx
 │           │   └── CommandInput.tsx
 │           └── styles/
@@ -303,6 +305,7 @@ mudloom/
 │   │   ├── equipment.ts          #   wielding a weapon — see §6.5
 │   │   ├── consumables.ts        #   using something up — see §6.5
 │   │   ├── loot.ts               #   what a defeated creature leaves, and when it lapses — see §6.5
+│   │   ├── party.ts              #   invitations, size limit and following over the group calls — see §8.3
 │   │   ├── rhythm.ts             #   periods the world counts off the pulse — see §8.2
 │   │   └── vitals.ts             #   health as a stored value, published as a stat — see §6.2
 │   └── commands/                 # every word about the world itself
@@ -327,6 +330,14 @@ mudloom/
 │       ├── remove.ts             #   aliases: ['unwield']
 │       ├── use.ts
 │       ├── flee.ts
+│       ├── invite.ts
+│       ├── accept.ts
+│       ├── decline.ts
+│       ├── leave.ts
+│       ├── promote.ts
+│       ├── gsay.ts               #   aliases: ['gtell']
+│       ├── follow.ts
+│       ├── assist.ts
 │       └── dance.ts
 │
 └── tests/
@@ -345,7 +356,10 @@ mudloom/
     ├── item-lifecycle.test.ts
     ├── demo-equipment.test.ts
     ├── demo-consumables.test.ts
-    └── demo-loot.test.ts
+    ├── demo-loot.test.ts
+    ├── group-manager.test.ts
+    ├── groups.test.ts
+    └── demo-groups.test.ts
 ```
 
 **The client's appearance follows a design reference the creator maintains outside this repository, titled "Interfaz MUD en React".** Every colour token in `global.css`, both typefaces (IBM Plex Sans, IBM Plex Mono), the three-column layout, and the minimap's grid of glyphs come from it rather than from decisions made while writing the components. The layout is three columns — the character, room and minimap panels on the left, the chat log and the command line together in the centre, who else is present on the right — and the minimap renders visited rooms as a grid of cells rather than as a diagram with drawn connections between them. The reference itself is written in Spanish; the interface it describes stays English regardless (§13.2).
@@ -478,6 +492,16 @@ export interface IStat {
   max?: number;
 }
 
+// ── Groups ───────────────────────────────────────────
+
+// A group of players as everyone in it sees it. members is in join order,
+// oldest first, and the leader is always one of them.
+export interface IGroupPublic {
+  id: string;
+  leaderId: string;
+  members: IPlayerPublic[];
+}
+
 // ── World ────────────────────────────────────────────
 
 // The optional default export of game/world.ts or game/world.js: what the world
@@ -490,6 +514,8 @@ export interface IWorldDef {
 ```
 
 **A player's stats are private to that player.** `IStat` is deliberately apart from `IPlayerPublic`, which every occupant of a room receives: a stat reaches the one client it belongs to, as the `player:stats` event (§6.3). The engine does not know what a stat measures. A client draws a stat with `max` as a bar and one without as a label and a number.
+
+**A group is public to its members and built from `IPlayerPublic`.** `IGroupPublic.members` carries each member's public projection and nothing private, in the order they joined, and `leaderId` names one of them. It reaches a client as the `group:update` event (§6.3); how the engine keeps groups is §8.3.
 
 **A character's stats are public to its room.** `INPCPublic.stats` and `IEnemyPublic.stats` carry what the world chose to show about a character, such as a health bar, to everyone standing with it. They arrive inside `room:update` and change through the `character:stats` event (§6.3). They are absent for a character the world never gave any.
 
@@ -531,7 +557,7 @@ Failing at load rather than picking a winner is the same rule §6.4 states for t
 `IEngineAPI` and `ICommandDef` are mutually recursive: `execute` takes an `IEngineAPI`, and `getCommands()` returns `ICommandDef[]`. Keeping `IEngineAPI` in its own file, reached only through `import type`, keeps the cycle type-only — TypeScript erases those imports, so it never becomes a module-loading problem. Every import between these three files stays `import type`.
 
 ```typescript
-import type { IEnemyPublic, INPCPublic, IItemPublic, IPlayerPublic, IRoomState, IStat, ItemPlace } from './entities.js';
+import type { IEnemyPublic, IGroupPublic, INPCPublic, IItemPublic, IPlayerPublic, IRoomState, IStat, ItemPlace } from './entities.js';
 import type { ChatMessage, GameOutput } from './events.js';
 import type { ICommandDef } from './commands.js';
 import type { JsonValue, SetValueResult } from './values.js';
@@ -610,6 +636,32 @@ export type PlaceCharacterResult =
   | { status: 'not-found' }
   | { status: 'no-room' };
 
+// What became of an attempted createGroup. A player is in at most one group.
+export type CreateGroupResult =
+  | { status: 'created'; group: IGroupPublic }
+  | { status: 'no-player' }
+  | { status: 'already-grouped' };
+
+// What became of an attempted joinGroup. no-group is an id that names no
+// current group, whether it never existed or has since dissolved.
+export type JoinGroupResult =
+  | { status: 'joined'; group: IGroupPublic }
+  | { status: 'no-player' }
+  | { status: 'no-group' }
+  | { status: 'already-grouped' };
+
+// What became of an attempted leaveGroup.
+export type LeaveGroupResult =
+  | { status: 'left' }
+  | { status: 'no-player' }
+  | { status: 'not-grouped' };
+
+// What became of an attempted setGroupLeader.
+export type SetLeaderResult =
+  | { status: 'set'; group: IGroupPublic }
+  | { status: 'no-group' }
+  | { status: 'not-member' };
+
 export interface IEngineAPI {
   sendTo(playerId: string, output: GameOutput): void;
   broadcastToRoom(roomId: string, output: GameOutput): void;
@@ -654,6 +706,14 @@ export interface IEngineAPI {
 
   setPlayerStats(playerId: string, stats: readonly IStat[]): SetStatsResult;
 
+  // Groups are addressed by ids, never by typed names.
+  getGroup(playerId: string): IGroupPublic | undefined;
+  createGroup(playerId: string): CreateGroupResult;
+  joinGroup(playerId: string, groupId: string): JoinGroupResult;
+  leaveGroup(playerId: string): LeaveGroupResult;
+  setGroupLeader(groupId: string, playerId: string): SetLeaderResult;
+  broadcastToGroup(groupId: string, output: GameOutput): void;
+
   getCommands(): readonly ICommandDef[];
 }
 ```
@@ -684,7 +744,7 @@ This is the entire contact a creator's code has with the engine. It is a set of 
 
 `getRoom` is also how a command reaches a *player* by typed name: `IRoomState.players` is the candidate list, `matchByName` the rule.
 
-**Undefined, not thrown.** `getPlayer`, `getPlayerRoomId`, `getRoom`, `getInventory`, `getItemValue`, `getPlayerValue`, `getCharacterValue` and `getCharacterRoomId` return `undefined` when the subject is gone. A player can disconnect between a command arriving and executing.
+**Undefined, not thrown.** `getPlayer`, `getPlayerRoomId`, `getRoom`, `getInventory`, `getItemValue`, `getPlayerValue`, `getCharacterValue`, `getCharacterRoomId` and `getGroup` return `undefined` when the subject is gone. A player can disconnect between a command arriving and executing.
 
 **`getPlayers()`** returns the public projection of everyone in the game, players held for a reconnection included (§8.1), as a fresh array the caller may keep or change. It is how a hook with no player of its own — the world's `onPulse` — walks the players. It answers an empty list while the engine is not running. `who` reads the same list.
 
@@ -749,10 +809,21 @@ A set changes memory at once and storage follows by autosave (§9.4), so a world
 
 `setCharacterStats` sends `character:stats` to everyone in the character's room (§6.3), and deliberately not a `room:update`: a value that changes on every hit must not resend the whole room. A character out of the world keeps the list and shows it inside the `room:update` that placing it sends, with nothing sent meanwhile.
 
+**Groups are the engine's record of who is with whom.** A player is in at most one group, and a group always has a leader who is one of its members. Every change takes effect at once, including from inside a hook, and sends `group:update` (§6.3) to the members it affects. Calls take ids: a command that resolves a typed name does it with `matchByName` over `getPlayers()`. §8.3 gives what the engine owns and what the world writes.
+
+| Call | Answers |
+|---|---|
+| `getGroup` | The player's group, members in join order, a member held for reconnection included; `undefined` for a player who is not connected and for one in no group. |
+| `createGroup` | `created` with a group of one, the caller leading; `no-player` for a player who is not connected; `already-grouped`. |
+| `joinGroup` | `joined` with the group as it now stands, appended last in join order; `no-player`; `no-group` for an id naming no current group; `already-grouped`, which also covers a player naming the group they are already in. |
+| `leaveGroup` | `left`; `no-player`; `not-grouped` for a connected player in no group. The leaver is sent `null` and those still in the group are sent it as it now stands. A leader who leaves hands the lead to the longest-standing member left, and a group nobody is left in ceases to exist, its id naming nothing afterwards. |
+| `setGroupLeader` | `set` with the group; `no-group` for an id naming no current group; `not-member` for a player who is not in that group. Naming the current leader answers `set`, changes nothing and sends nothing. |
+| `broadcastToGroup` | Delivers a `GameOutput` to every member wherever they stand, a member held for reconnection excepted, as for any delivery to a held player (§8.1). An id naming no group reaches nobody. |
+
 ### 6.3 WebSocket Events (`events.ts`)
 
 ```typescript
-import type { IItemPublic, IPlayerPublic, IRoomState, IStat } from './entities.js';
+import type { IGroupPublic, IItemPublic, IPlayerPublic, IRoomState, IStat } from './entities.js';
 
 // ── Payloads ────────────────────────────────────────
 
@@ -820,6 +891,7 @@ export interface ServerToClientEvents {
   'inventory:update': (data: IItemPublic[]) => void;
   'player:stats': (data: IStat[]) => void;
   'character:stats': (data: CharacterStatsPayload) => void;
+  'group:update': (data: IGroupPublic | null) => void;
 }
 
 export interface ClientToServerEvents {
@@ -836,11 +908,13 @@ export interface ClientToServerEvents {
 
 **`resumeId` is what makes reconnection survivable.** socket.io reconnects on its own, which is listed as a feature in §4, but a reconnecting player arrives before their previous connection has died — so the name is still held, by them, and the plain rule would answer `name-taken` and lock them out of their own character until a timeout they cannot see. Presenting the `playerId` from a previous `game:welcome` is a **takeover**, and `ConnectionHandler` carries it out against `IPlayerConnection` rather than against anything socket.io-specific: the old connection is closed, the new one inherits the `Player`, and the room is told nothing because from its side nothing happened — no `onLeave`, no `room:playerLeft`, no `room:playerJoined`. A `resumeId` that does not match the name in hand is ignored, so it grants nothing a plain join would not.
 
-**A dropped connection can also be held, and a held session needs no `resumeId`.** With `reconnectGracePulses` above zero (§6.6) a connection that drops leaves its session in the world for that many pulses (§8.1). The session has no connection for a client to collide with, so a join for its name reclaims it whether or not a `resumeId` came along — a page reload loses the id, and a transport with no such field never sends one. Reclaiming is the same takeover: no `onLeave`, `onEnter` or `onPlayerJoin`, no `room:playerLeft`, no `room:playerJoined`, and the new client receives `game:welcome`, `inventory:update` and `player:stats` as for any takeover. A connected session whose holder presents no matching `resumeId` still answers `name-taken`.
+**A dropped connection can also be held, and a held session needs no `resumeId`.** With `reconnectGracePulses` above zero (§6.6) a connection that drops leaves its session in the world for that many pulses (§8.1). The session has no connection for a client to collide with, so a join for its name reclaims it whether or not a `resumeId` came along — a page reload loses the id, and a transport with no such field never sends one. Reclaiming is the same takeover: no `onLeave`, `onEnter` or `onPlayerJoin`, no `room:playerLeft`, no `room:playerJoined`, and the new client receives `game:welcome`, `inventory:update`, `player:stats` and `group:update` as for any takeover. A connected session whose holder presents no matching `resumeId` still answers `name-taken`.
 
 **`player:stats` carries the whole list, authoritative and replacing what the client holds** — the rule `inventory:update` and `room:update` already follow. It goes to the one player it concerns. The engine sends it after `inventory:update` on every join and every takeover, even when the list is empty, so a client that stayed open across a departure drops the previous session's numbers; a world's own `setPlayerStats` calls send it again afterwards. `PROTOCOL_VERSION` did not change for it. The React client draws a stat with `max` as a bar and one without as a label and a number; the telnet transport prints one compact line, and only when its text differs from the last one printed on that connection.
 
 **`character:stats` carries one character's whole list**, replacing what the client holds for it, and goes to everyone in the character's room: what a world publishes about a character is public there, where `player:stats` is private to one player. It is its own message rather than a `room:update` because a value that changes on every hit must not resend the whole room. A client that receives one for a character it does not hold ignores it; the list also arrives inside `room:update` on `INPCPublic.stats` and `IEnemyPublic.stats`, which is how a character placed in a room, or a client joining one, receives it. The telnet transport deliberately prints nothing for it (§7.3).
+
+**`group:update` carries the whole group, or `null` for none**, replacing what the client holds. It goes to each member a change affects, one by one and never to a room, since a group is spread over whatever rooms its members stand in. A player who leaves through `leaveGroup` is sent `null`; members still in the group are sent it as it now stands. The engine also sends it after `player:stats` on every join and every takeover, `null` when the player is in no group, so a client that stayed open across a departure drops the previous session's group, and a reclaimed held session gets its group back. A member whose session ends is not sent `null`, since there is nothing left to correct. The React client draws it as the group panel; the telnet transport prints one line (§7.3). Groups themselves are §8.3.
 
 **`GameOutput.content` is plain text, and that is a decision rather than an omission.** MUDs want colour and emphasis, and the reachable-looking way to get them is markup in the string, rendered with `dangerouslySetInnerHTML` — which turns every player-supplied username and message into an injection site. Formatting, when it arrives, travels as structured fields beside the text and the client renders them; the string itself is never interpreted. Deciding it now costs a paragraph, and deciding it after the first world ships costs a migration of the contract.
 
@@ -895,9 +969,9 @@ A nullable would collapse two outcomes that are owed different answers: `unknown
 | Origin | Commands | Location |
 |---|---|---|
 | Engine | `help`, `who`, `quit` | `packages/server/src/commands/session/` |
-| World | `look`, `say`, `go`, the eight compass directions, `interact`, `take`, `drop`, `inventory`, `score`, `dance`, `attack`, `flee`, `equip`, `remove`, `use` | `game/commands/` |
+| World | `look`, `say`, `go`, the eight compass directions, `interact`, `take`, `drop`, `inventory`, `score`, `dance`, `attack`, `flee`, `equip`, `remove`, `use`, `invite`, `accept`, `decline`, `leave`, `promote`, `gsay`, `follow`, `assist` | `game/commands/` |
 
-All twenty-two are written: `say`, `look`, `dance`, `go` and the eight compass commands, alongside `interact`, `take`, `drop`, `inventory`, `score`, `attack`, `flee`, `equip`, `remove` and `use` — the whole of the world row this template ships. `score` prints the player's name, health and wielded weapon, read from the player values the world's join hook and `equip` store (§8.1).
+All thirty are written: `say`, `look`, `dance`, `go` and the eight compass commands, alongside `interact`, `take`, `drop`, `inventory`, `score`, `attack`, `flee`, `equip`, `remove` and `use`, and the eight party commands of §8.3 — the whole of the world row this template ships. `score` prints the player's name, health and wielded weapon, read from the player values the world's join hook and `equip` store (§8.1).
 
 None of the three engine commands touches world state or assumes what kind of world this is. `look` presumes rooms read as prose, `go` presumes a compass, `take` presumes items — each is a design decision belonging to whoever designs the game.
 
@@ -1238,7 +1312,7 @@ One route is answered before the static handler: `GET /healthz` answers a JSON b
 
 **The protocol gate lives here, not in the session.** `player:join` carries a `protocol` number, and this transport checks it against `PROTOCOL_VERSION` before the fields around it are trusted at all, answering `game:rejected` with `stale-client` and never calling `ConnectionHandler` when the two disagree (§6.3). It belongs here because what it answers for is a fact about how this page is delivered — a cached browser bundle outliving the deploy that changed the contract — not about a session. A transport with no bundle to go stale, telnet among them, checks nothing and has no `protocol` field to check.
 
-**A session ends the same way regardless of who is watching.** `quit` sends a goodbye, then `game:ended`, then closes the connection (§8.1); `game:ended` is a `ServerMessage` with no `data`, sent ahead of the close so obligation (3) is what gets it read rather than a race with the connection closing under it. Every other `ServerMessage`, `character:stats` included, is emitted under its own name with its payload unchanged. This transport turns `game:ended` into a bare `emit('game:ended')`, which is what lets the client tell a server-ordered ending apart from a dropped network — the two arrive as the same bare `disconnect` event otherwise. `send()` writes nothing once the socket has left the namespace, even while the wire is still open. A server *stopping* does not send it — `stop()` closes every connection without a word — so a client dropped that way still resumes with its `resumeId` the next time it connects, exactly as one that lost its network would.
+**A session ends the same way regardless of who is watching.** `quit` sends a goodbye, then `game:ended`, then closes the connection (§8.1); `game:ended` is a `ServerMessage` with no `data`, sent ahead of the close so obligation (3) is what gets it read rather than a race with the connection closing under it. Every other `ServerMessage`, `character:stats` and `group:update` included, is emitted under its own name with its payload unchanged. This transport turns `game:ended` into a bare `emit('game:ended')`, which is what lets the client tell a server-ordered ending apart from a dropped network — the two arrive as the same bare `disconnect` event otherwise. `send()` writes nothing once the socket has left the namespace, even while the wire is still open. A server *stopping* does not send it — `stop()` closes every connection without a word — so a client dropped that way still resumes with its `resumeId` the next time it connects, exactly as one that lost its network would.
 
 ### 7.3 Other Transports, and an Open Question
 
@@ -1249,6 +1323,8 @@ One route is answered before the static handler: `GET /healthz` answers a JSON b
 **It strips control characters from everything it writes**, text players type, such as chat, included: C0 controls except TAB and line breaks, DEL, the C1 range, and any CR that is not part of a CR LF. The printable remainder of an escape sequence stays visible.
 
 **It prints nothing for `character:stats`, on purpose.** The event can fire on every hit, and a stream of text can only append, so printing it would flood the terminal with what the world's own combat lines already narrate. `player:stats` is printed, as one line and only when it changes.
+
+**It prints `group:update` as one line, and only when the group changes.** `Group: Ada (leader), Ben` lists the members in the order the engine sends them, the leader marked in place. A group that becomes empty prints `You are not in a group.` once, and only after a line that named a group, so the `null` that follows every welcome prints nothing. `MemoryTransport` stores the message whole, like any other.
 
 **What it gives up is a renderer, and that is the open question.** A `ServerMessage` carries state — `IRoomState`, `GameOutput` — because the client that receives it resolves no business logic and needs the state itself rather than a sentence about it; the React client is what turns that state into prose, a layout and colour. A terminal wants the sentence already made, so a decent telnet client needs something that decides what a room reads like, what is worth repeating after a move, how a shopkeeper reads apart from a threat — a renderer `TelnetTransport` does not have and does not pretend to. Whether such a renderer belongs in this repository, and where, is not decided here.
 
@@ -1350,6 +1426,48 @@ The engine keeps one heartbeat, a fixed interval set by `pulseMs` (§6.6; `250` 
 **A pulse runs synchronously and never overlaps the next one.** The engine does not await what a pulse does, so a hook still running when the timer fires again would otherwise share the interval with the pulse behind it, each reading state the other is still writing; kept synchronous instead, a slow pulse only delays the one after it. The interval itself is allowed to drift — nothing here reads a pulse number as a clock time, only as a count other pulses are measured against — so what has to hold is that pulses stay equal to each other and close to the configured rate, not that a given one lands on an exact millisecond.
 
 **A move a hook orders during a pulse is carried out on the next one (§8.1, §6.2).** The queue of such moves is drained before that next pulse's own `onPulse` hooks run, the world's and the rooms' alike, so a room reacting to an arrival on its own beat sees a world already settled by whatever the previous beat set in motion. A chain the world keeps extending this way is bounded at forty moves for one player with no step of their own in between and no pulse that asked nothing for them — any request drained for that player keeps the chain alive that pulse, one that moves nobody or is refused included — long enough that no ordinary trapdoor or current runs into it, and short enough that two rooms handing a player back and forth exhaust it in about ten seconds at the engine's default rate.
+
+### 8.3 Groups
+
+A group is a set of connected players with one leader. The engine keeps the set and delivers to it; every rule about what a group is for is the world's.
+
+| Owner | What it holds |
+|---|---|
+| Engine | Membership: a player is in at most one group, members keep join order, and the leader is always a member. |
+| Engine | Leadership succession: a leader who leaves hands the lead to the longest-standing member left. A group nobody is left in ceases to exist, and its id is never reused (`randomUUID`). |
+| Engine | Delivery: `group:update` to the members a change affects, `broadcastToGroup` to every member wherever they stand (§6.2, §6.3). |
+| Engine | Consistency across sessions: a session that ends leaves its group, a held session stays in it, and every welcome is followed by the player's current group. |
+| Engine | Lifetime: memory only. |
+| World | Size limits, invitations and their lifetime, who may invite, lead or promote, following, assisting, and anything a group does together. |
+
+**`GroupManager` (`packages/server/src/world/GroupManager.ts`) is bookkeeping by id.** It sees no connection, name or room: membership is also indexed by player, so finding a player's group is a single lookup. What it hands out is a frozen snapshot of ids; `GameEngine` turns that into the `IGroupPublic` a client sees, and checks that a player is connected before calling in.
+
+**Changes are immediate.** The group calls take effect at once, including from inside a hook, run no hook and queue nothing, because a group is never written to storage and no step is in progress for a change to land in the middle of.
+
+**A session's life and its group (`ConnectionHandler`).**
+
+| Moment | What happens to the group |
+|---|---|
+| A join or a takeover | `group:update` follows `player:stats`: the player's current group, or `null`. |
+| A connection drops and the session is held | The player stays a member; delivery to them is dropped silently, as for any held player (§8.1). |
+| A session ends (`finishSession`) | The player leaves their group after the world's `onPlayerLeave`, so that hook can still read it. The members left are sent the group as it now stands. |
+| `stop()` | Every group is cleared, after every session has been finished. Nothing is sent. |
+
+**D9: groups live in memory.** A group survives a reconnection within the grace period, since a held member never left it, and does not survive a server restart. Nothing about a group is stored, so no player comes back from a restart grouped with people who may not be there.
+
+**The demo's party.** `game/behaviour/party.ts` and eight commands in `game/commands/` write the rules this table lists over the calls above.
+
+| Rule | How the demo world does it | Primitives it uses |
+|---|---|---|
+| Size | A party holds at most 4, its leader included. | `getGroup` |
+| Forming | `invite <name>` records an invitation in the world's own memory, kept per engine; inviting forms nothing. Only the leader of an existing party may invite. `accept [name]` forms the party if the inviter has none, then joins, and `decline [name]` refuses. An invitation lapses after 240 pulses, swept on the combat round's rhythm. | `getPlayers`, `matchByName`, `createGroup`, `joinGroup` |
+| Leaving and leading | `leave` leaves the party. `promote <name>` hands the lead to another member, and only the leader may. | `leaveGroup`, `setGroupLeader` |
+| Speaking | `gsay <words>`, alias `gtell`, speaks to the whole party wherever it stands. | `broadcastToGroup` |
+| Following | `follow` toggles. When the leader takes a step, each following member standing in the room the leader left takes the same one, unless they are fighting or recovering. Only the leader's own step brings anyone, so followers never chain. | `movePlayer`, `getGroup` |
+| Assisting | `assist [name]` joins the fight of a party member standing in the same room, striking that member's current target; with no name it means the leader. | `getGroup`, `getPlayerRoomId` |
+| Fighting together | Several players may fight one enemy and each strikes every round. The enemy hits one of its current attackers, chosen at random, and a kill ends every attacker's fight. | `onPulse`, `sendTo` |
+
+Invitations and follow flags are the world's memory and, like the groups they belong to, are not stored.
 
 ---
 

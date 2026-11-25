@@ -1,7 +1,8 @@
 import type { ReactNode } from 'react';
 
-import type { IEnemyPublic, IItemPublic, INPCPublic, IPlayerPublic, IRoomState, IStat } from '@mudloom/shared';
+import type { IEnemyPublic, IGroupPublic, IItemPublic, INPCPublic, IPlayerPublic, IRoomState, IStat } from '@mudloom/shared';
 
+import { GroupPanel } from './GroupPanel.js';
 import { Inventory } from './Inventory.js';
 import { StatBar } from './StatBar.js';
 
@@ -11,19 +12,27 @@ export interface SidebarProps {
   // what a room holds, and inventory:update carries what the player holds,
   // two lists the server never merges into one.
   inventory: IItemPublic[];
+  // The player's group as group:update last sent it, null when ungrouped. It
+  // is its own prop for the same reason: a group follows the player from room
+  // to room, so it is no part of what a room holds.
+  group: IGroupPublic | null;
+  // Lets the group mark the player's own entry.
+  playerId: string;
   onCommand: (input: string) => void;
 }
 
-// Who else is in the room, plus what the player is carrying, as the right
-// column shows it: Inventory, then three sibling presence panels, each with
-// its count and its own accent.
+// Who else is in the room, plus what the player is carrying and who they are
+// grouped with, as the right column shows it: the group first, since it is the
+// one panel that is about people rather than the room, then Inventory, then
+// three sibling presence panels, each with its count and its own accent.
 //
 // Not collapsible. The design has them always open, and a section that already
 // disappears when it is empty gains nothing from also being foldable — the fold
 // would only ever hide something the player asked to see.
-export function Sidebar({ room, inventory, onCommand }: SidebarProps) {
+export function Sidebar({ room, inventory, group, playerId, onCommand }: SidebarProps) {
   return (
     <>
+      <GroupPanel group={group} playerId={playerId} />
       <Inventory items={inventory} onCommand={onCommand} />
 
       {/* Players are listed and not clickable. `interact` searches characters —

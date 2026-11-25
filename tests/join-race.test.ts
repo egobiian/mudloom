@@ -231,7 +231,7 @@ describe('a join whose connection dies while the store is still answering', () =
       // colliding with it or duplicating it.
       const welcome = welcomeDataOf(survivor.received[0]);
       expect(welcome.playerId).toBe(abandonedRow?.id);
-      expect(survivor.received).toHaveLength(4);
+      expect(survivor.received).toHaveLength(5);
 
       // Exactly one live player in the start room: the ghost was never
       // indexed and never placed, so nothing had to be swept out for this
@@ -277,7 +277,7 @@ describe('a second player:join sent on the same connection while the first is st
       // welcome nor a rejection — ConnectionHandler.received() only logs a
       // warning for it — so a rejection here would be as wrong a count as a
       // second welcome would be.
-      expect(client.received).toHaveLength(4);
+      expect(client.received).toHaveLength(5);
       const welcome = welcomeDataOf(client.received[0]);
       expect(welcome.playerId).toBe(ilse?.id);
 
@@ -308,7 +308,7 @@ describe('an ordinary join through the same gated store', () => {
 
       const welcome = welcomeDataOf(client.received[0]);
       expect(welcome.room.id).toBe('town-square');
-      expect(client.received).toHaveLength(4);
+      expect(client.received).toHaveLength(5);
 
       const room = harness.engine.getRoom('town-square');
       expect(room?.players).toEqual([{ id: welcome.playerId, username: 'Odalys' }]);
