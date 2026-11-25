@@ -6,7 +6,7 @@ import type { IItemStore, INewItem, IStoredItem, ItemHolder } from '@mudloom/ser
 import type { Database } from './Database.ts';
 
 // The engine's IItemStore over SQLite, on the terms PlayerStore.ts already
-// meets: four methods, each one prepared statement with every value bound. No
+// meets: five methods, each one prepared statement with every value bound. No
 // name a player typed ever reaches this table — an item's name lives in its
 // prototype file — but the rule is kept whole anyway, because a rule with a
 // "does not apply here" is a rule the next column change quietly repeals.
@@ -36,9 +36,10 @@ export class ItemStore implements IItemStore {
     return rows.map(toStoredItem);
   }
 
-  // The id is minted here rather than accepted, as PlayerStore.create mints its
-  // own: the caller has no id to offer, and learns this one from the row handed
-  // back.
+  // The id is minted here, as PlayerStore.create mints its own: this caller has
+  // no id to offer, and learns this one from the row handed back. A caller that
+  // does hold one already uses insert() instead, and both end in the same
+  // statement.
   async create(item: INewItem): Promise<IStoredItem> {
     const stored: IStoredItem = {
       id: randomUUID(),
@@ -46,11 +47,17 @@ export class ItemStore implements IItemStore {
       holder: item.holder,
     };
 
+    await this.insert(stored);
+    return stored;
+  }
+
+  // The id is accepted rather than minted: the engine chose it, because the
+  // synchronous createItem it serves could not wait for this store to choose
+  // one. Nothing is answered, for the reason setHolder answers nothing.
+  async insert(item: IStoredItem): Promise<void> {
     this.database
       .prepare(INSERT)
-      .run(stored.id, stored.prototypeId, stored.holder.kind, stored.holder.id);
-
-    return stored;
+      .run(item.id, item.prototypeId, item.holder.kind, item.holder.id);
   }
 
   // No answer, and no check that a row was actually updated, for the reason

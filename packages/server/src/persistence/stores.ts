@@ -20,7 +20,7 @@ import type { JsonValue } from '@mudloom/shared';
 // implementation beside game/ waits for nothing — its driver is synchronous, so
 // the promise is already resolved when it is handed back — and making one method
 // synchronous because today's driver happens to be would shut the door on the
-// one with a network in the middle. Eleven asynchronous methods is what the swap
+// one with a network in the middle. Twelve asynchronous methods is what the swap
 // costs, and it is what lets IEngineAPI stay synchronous through a change of
 // database engine.
 
@@ -71,6 +71,11 @@ export type ItemHolder = { kind: 'room'; id: string } | { kind: 'player'; id: st
 
 // One particular object in the world, as stored.
 export interface IStoredItem {
+  // Unlike a player's, not always the store's to mint. An instance seeded at
+  // load gets its id from create(), the way a player does; one made while the
+  // world runs arrives through insert() with an id the engine already chose.
+  // Either way it is an opaque string the engine only compares, so who minted it
+  // changes nothing about how it is read.
   id: string;
   // The definition in game/ this instance was made from. The name of something
   // authored, not of another row: prototypes are never stored, so nothing here
@@ -131,7 +136,19 @@ export interface IItemStore {
   // holder for becomes in-memory state, and what it does not is deleted.
   listAll(): Promise<readonly IStoredItem[]>;
 
+  // Stores an instance that has no id yet, and answers the row with the id the
+  // store minted — the counterpart of IPlayerStore.create, and what seeding at
+  // load uses, which is async already and can wait for the answer.
   create(item: INewItem): Promise<IStoredItem>;
+
+  // Stores an instance whose id the caller has already minted, and answers
+  // nothing. Here beside create() because IEngineAPI is synchronous: a
+  // createItem called from a command has to hand the new item back on the spot,
+  // and cannot wait for a store to tell it what the item is called. So the
+  // engine mints the id with randomUUID, puts the item in the world, and this
+  // only records the row — a write-through like setHolder, with no outcome left
+  // for the engine to react to.
+  insert(item: IStoredItem): Promise<void>;
 
   // Who holds it now — the one write that a take and a drop both are.
   setHolder(itemId: string, holder: ItemHolder): Promise<void>;

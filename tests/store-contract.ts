@@ -9,6 +9,7 @@ import type { JsonValue } from '@mudloom/shared';
 import type {
   INewItem,
   INewPlayer,
+  IStoredItem,
   IStores,
   ItemHolder,
 } from '../packages/server/src/persistence/stores.ts';
@@ -402,6 +403,91 @@ export function runStoreContractSuite(config: StoreContractConfig): void {
         const stores = config.createStore();
 
         await expect(stores.items.delete('no-such-item')).resolves.toBeUndefined();
+
+        await stores.close();
+      });
+
+      it('insert stores the row exactly as given, the caller id included', async () => {
+        const stores = config.createStore();
+        const item: IStoredItem = {
+          id: 'minted-by-the-caller',
+          prototypeId: 'sword',
+          holder: { kind: 'room', id: 'start' },
+        };
+
+        await expect(stores.items.insert(item)).resolves.toBeUndefined();
+
+        await expect(stores.items.listAll()).resolves.toEqual([item]);
+
+        await stores.close();
+      });
+
+      it('carries an id, a prototype id and a holder id with quotes, a percent sign and characters outside ASCII through insert unchanged', async () => {
+        const stores = config.createStore();
+        const item: IStoredItem = {
+          id: HOSTILE_TEXT,
+          prototypeId: HOSTILE_TEXT,
+          holder: { kind: 'player', id: HOSTILE_TEXT },
+        };
+
+        await stores.items.insert(item);
+
+        await expect(stores.items.listAll()).resolves.toEqual([item]);
+
+        await stores.close();
+      });
+
+      it('an inserted row is moved by setHolder like a created one', async () => {
+        const stores = config.createStore();
+        await stores.items.insert({
+          id: 'item-1',
+          prototypeId: 'sword',
+          holder: { kind: 'room', id: 'start' },
+        });
+        const newHolder: ItemHolder = { kind: 'player', id: 'player-1' };
+
+        await stores.items.setHolder('item-1', newHolder);
+
+        await expect(stores.items.listAll()).resolves.toEqual([
+          { id: 'item-1', prototypeId: 'sword', holder: newHolder },
+        ]);
+
+        await stores.close();
+      });
+
+      it('an inserted row is removed by delete like a created one', async () => {
+        const stores = config.createStore();
+        await stores.items.insert({
+          id: 'item-1',
+          prototypeId: 'sword',
+          holder: { kind: 'room', id: 'start' },
+        });
+
+        await stores.items.delete('item-1');
+
+        await expect(stores.items.listAll()).resolves.toEqual([]);
+
+        await stores.close();
+      });
+
+      it('insert of an id that already exists is rejected and leaves the original row as the only one', async () => {
+        const stores = config.createStore();
+        const original: IStoredItem = {
+          id: 'item-1',
+          prototypeId: 'sword',
+          holder: { kind: 'room', id: 'start' },
+        };
+        await stores.items.insert(original);
+
+        await expect(
+          stores.items.insert({
+            id: 'item-1',
+            prototypeId: 'shield',
+            holder: { kind: 'player', id: 'player-1' },
+          }),
+        ).rejects.toThrow();
+
+        await expect(stores.items.listAll()).resolves.toEqual([original]);
 
         await stores.close();
       });
