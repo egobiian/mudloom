@@ -81,6 +81,11 @@ const drops: readonly IItemDef[] = [healingDraught];
 // that does whenever it has no instance anywhere at boot, so a drop of it that
 // expired would be back in its spawn rooms on the next restart: a creature
 // would be restocking the world rather than leaving something behind.
+//
+// The set names prototypes, not where an instance came from, and the sweep
+// below treats every instance of one as loot once it lies on a floor. A draught
+// bought from the merchant is one of them, and set down it expires like one a
+// goblin left: nothing records who made an instance, and a floor is a floor.
 const droppable = new Set(drops.filter((def) => def.spawn === undefined).map((def) => def.id));
 
 // The floors expiry is enforced on, by import, as combat.ts lists its enemies
@@ -88,9 +93,11 @@ const droppable = new Set(drops.filter((def) => def.spawn === undefined).map((de
 // lies there for good.
 //
 // Floors only. A carried item is never swept, whatever it carries: what a player
-// picked up is theirs to keep. One put down again keeps the expiry it was
-// dropped with, since its values travel with it, so taking a drop and setting it
-// back down is not a way to wind its clock back.
+// picked up or paid for is theirs to keep for as long as they hold it. One put
+// down again keeps the expiry it was dropped with, since its values travel with
+// it, so taking a drop and setting it back down is not a way to wind its clock
+// back. One that never had an expiry, a bought draught, is given one by the
+// sweep the first time it finds it down here.
 const floors: readonly IRoomDef[] = [darkCave, forestPath, tavern, townSquare];
 
 // Checked rather than believed, because a creature's file runs type-stripped:
@@ -348,16 +355,19 @@ function restamp(item: IItemPublic, roomId: string, engine: IEngineAPI): Step {
 //
 // Item values are stored by autosave while the instance itself is written at
 // once, so a crash in the interval after a drop can leave the drop on its floor
-// with no expiry. That is closed here rather than left to linger: every
-// instance of a droppable prototype came from dropLoot, since none declares
-// spawn and nothing else in this world makes one, so one without a readable
-// expiry can only be a drop whose value was lost, and it is given one now. A
-// world that starts handing these out some other road, a merchant selling
-// draughts, has to tell those apart from loot before it does, or anything it
-// sells that is set down on a floor goes the way of a drop.
+// with no expiry. That is closed here rather than left to linger: an instance
+// of a droppable prototype found on a floor without a readable expiry is given
+// a whole lifetime from now, whoever made it. Most are a drop whose value was
+// lost. The rest are draughts the merchant sold, which carry no expiry because
+// nothing sets one on a purchase, and the rule is the same for them on purpose:
+// a draught set down on a floor goes the way of loot, so a bought one is the
+// buyer's for as long as they carry it and no longer than any other once they
+// let it go. Telling the two apart would take a record of where each instance
+// came from, for a difference no player standing over one could see.
 //
 // Anything else with no expiry is not loot and is left where it is: the sword in
-// the cave and the fountain in the square are never touched. A fault is held to
+// the cave, an iron sword somebody bought and put down, and the fountain in the
+// square are never touched. A fault is held to
 // the end and raised once, as a tick holds its healing, so one floor that fails
 // costs no other floor its sweep.
 export function sweepExpiredLoot(engine: IEngineAPI): void {

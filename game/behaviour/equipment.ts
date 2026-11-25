@@ -1,6 +1,7 @@
 import { matchByName } from '@mudloom/shared';
 import type { IEngineAPI, IItemDef, IItemPublic, SetValueResult } from '@mudloom/shared';
 
+import ironSword from '../items/iron-sword.ts';
 import rustySword from '../items/rusty-sword.ts';
 
 // What a player has in hand, written where a rule about one game belongs. The
@@ -35,8 +36,9 @@ const WIELDING_KEY = 'wielding';
 
 // The world's weapons by import, as combat.ts and provoke.ts list enemies and
 // for their reason: a second walk of game/items/ would be a loader to keep in
-// step with the engine's.
-const arms: readonly IItemDef[] = [rustySword];
+// step with the engine's. A new blade goes here as well as in game/items/, or
+// it is carried and never wielded.
+const arms: readonly IItemDef[] = [ironSword, rustySword];
 
 // What every weapon made from one definition has in common.
 export interface IWeapon {
