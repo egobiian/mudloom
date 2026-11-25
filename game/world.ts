@@ -13,6 +13,12 @@ import {
   settleRecoveries,
 } from './behaviour/combat.ts';
 import { sweepExpiredLoot } from './behaviour/loot.ts';
+import {
+  announceDeparture,
+  forgetInvitations,
+  recordPulse,
+  sweepLapsedInvitations,
+} from './behaviour/party.ts';
 import { completesPeriod, ROUND_PULSES, TICK_PULSES } from './behaviour/rhythm.ts';
 import {
   HEALTH_PER_TICK,
@@ -212,15 +218,46 @@ const world: IWorldDef = {
     resumeRecovery(playerId, engine);
   },
 
-  // The session is over, so whatever it was fighting stops being fought by it.
-  // A held connection does not reach this until its hold runs out, which is what
-  // keeps a closed tab in the fight.
+  // The session is over, so whatever it was fighting stops being fought by it,
+  // their party hears that they have gone and whatever they had offered or been
+  // offered goes with them. A held connection does not reach this until its hold
+  // runs out, which is what keeps a closed tab in the fight and in the party.
   onPlayerLeave(playerId, engine) {
-    endFight(playerId, engine);
+    const failures: string[] = [];
+
+    const fightFailure = attempt(() => endFight(playerId, engine));
+
+    if (fightFailure !== undefined) {
+      failures.push(fightFailure);
+    }
+
+    // Here and not later: the engine takes them out of their party once this
+    // hook returns, and after that there is no party left to read.
+    const departureFailure = attempt(() => announceDeparture(playerId, engine));
+
+    if (departureFailure !== undefined) {
+      failures.push(departureFailure);
+    }
+
+    const invitationFailure = attempt(() => forgetInvitations(playerId, engine));
+
+    if (invitationFailure !== undefined) {
+      failures.push(invitationFailure);
+    }
+
+    // Raised once each step has run, so a fight that fails to end costs nobody
+    // their goodbye, and the engine's hook containment still logs it.
+    if (failures.length > 0) {
+      throw new Error(failures.join('; '));
+    }
   },
 
   onPulse(pulse, engine) {
     const failures: string[] = [];
+
+    // Before anything else, and on every beat, because a command run between
+    // this pulse and the next stamps an invitation's lapse from it.
+    recordPulse(pulse, engine);
 
     // First, so nobody whose move has landed is still refused a fight this beat.
     const recoveryFailure = attempt(() => settleRecoveries(engine));
@@ -261,6 +298,14 @@ const world: IWorldDef = {
 
       if (failure !== undefined) {
         failures.push(failure);
+      }
+
+      // Its own attempt beside the round, so a fight that fails costs no
+      // invitation its lapse and the other way round.
+      const invitationFailure = attempt(() => sweepLapsedInvitations(pulse, engine));
+
+      if (invitationFailure !== undefined) {
+        failures.push(invitationFailure);
       }
     }
 
