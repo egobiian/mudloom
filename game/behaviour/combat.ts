@@ -26,6 +26,7 @@ import {
   splitReward,
 } from './progression.ts';
 import type { IShare } from './progression.ts';
+import { creditKill } from './quests.ts';
 import { queueReturn, returnPulsesOf, takeDueReturns } from './respawn.ts';
 import { readVitals, writeVitals } from './vitals.ts';
 import type { Vitals } from './vitals.ts';
@@ -746,7 +747,11 @@ function playerStrikes(
     const rewards = rewardsFor(foe, playerId, engine);
     const defeated = defeatFoe(target, pulse, fights, engine);
     const paid = payRewards(rewards, engine);
-    const faults = [defeated, paid].flatMap((step) =>
+    // Behind the reward, so a quest the kill moved on is the last thing said
+    // about it, and with the same recipients, so whoever is paid for a kill is
+    // exactly whoever it counts for.
+    const credited = creditKill(foe.id, rewards.recipients, engine);
+    const faults = [defeated, paid, credited].flatMap((step) =>
       step.status === 'faulty' ? [step.message] : [],
     );
 
@@ -766,6 +771,9 @@ function playerStrikes(
 
 // What a felled creature was worth, as the shares each kind of reward came to.
 interface IRewards {
+  // Everybody who shares in the kill, whether or not a share of either came to
+  // anything for them, since a quest's credit is not divided.
+  readonly recipients: readonly string[];
   readonly experience: readonly IShare[];
   readonly gold: readonly IShare[];
 }
@@ -784,6 +792,7 @@ function rewardsFor(foe: IFoe, killerId: string, engine: IEngineAPI): IRewards {
   const recipients = rewardRecipients(killerId, engine.getPlayerRoomId(killerId), engine);
 
   return {
+    recipients,
     experience: splitReward(foe.experience, killerId, recipients),
     gold: splitReward(foe.gold, killerId, recipients),
   };
