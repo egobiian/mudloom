@@ -14,7 +14,13 @@ import goblin from '../enemies/goblin.ts';
 import { readWielded } from './equipment.ts';
 import { dropLoot, lootTableOf } from './loot.ts';
 import type { ILootEntry } from './loot.ts';
-import { experienceOf, grantExperience, publishStats } from './progression.ts';
+import {
+  experienceOf,
+  grantExperience,
+  publishStats,
+  rewardRecipients,
+  splitReward,
+} from './progression.ts';
 import { queueReturn, takeDueReturns } from './respawn.ts';
 import { readVitals, writeVitals } from './vitals.ts';
 import type { Vitals } from './vitals.ts';
@@ -678,12 +684,12 @@ function playerStrikes(
       engine,
     );
 
-    // Decided before the defeat and paid after it. Before, because the defeat
-    // ends every fight against the creature, and a rule handing a share to each
-    // of them has to find those fights still standing. After, so the reward is
-    // the last word of the kill: the creature has gone and its loot has fallen
-    // by the time the player reads what it was worth.
-    const rewards = rewardsFor(foe, playerId);
+    // Decided before the defeat and paid after it. Before, because who shares
+    // in the kill is read off the room the creature fell in, and the defeat
+    // takes it out of the world. After, so the reward is the last word of the
+    // kill: the creature has gone and its loot has fallen by the time the
+    // player reads what it was worth.
+    const rewards = rewardsFor(foe, playerId, engine);
     const defeated = defeatFoe(target, pulse, fights, engine);
     const paid = payRewards(rewards, engine);
     const faults = [defeated, paid].flatMap((step) =>
@@ -710,12 +716,18 @@ interface IReward {
   readonly experience: number;
 }
 
-// Who is owed what for one creature falling, as a list so that the day a kill is
-// shared, the rule changes here and nothing that pays it does. Today the whole of
-// it goes to the blow that felled the creature, and a creature worth nothing owes
+// Who is owed what for one creature falling: the killer and the members of their
+// party beside them, dividing it as splitReward does, so nobody else in the room
+// and no member elsewhere is paid. The killer's room is the creature's, since a
+// blow is only struck by somebody who shares it. A creature worth nothing owes
 // nobody anything, so it costs no write and no line.
-function rewardsFor(foe: IFoe, killerId: string): readonly IReward[] {
-  return foe.experience > 0 ? [{ playerId: killerId, experience: foe.experience }] : [];
+function rewardsFor(foe: IFoe, killerId: string, engine: IEngineAPI): readonly IReward[] {
+  const recipients = rewardRecipients(killerId, engine.getPlayerRoomId(killerId), engine);
+
+  return splitReward(foe.experience, killerId, recipients).map(({ playerId, amount }) => ({
+    playerId,
+    experience: amount,
+  }));
 }
 
 // One share paid and said. To the player alone, since stats are private and what

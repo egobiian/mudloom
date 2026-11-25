@@ -283,8 +283,8 @@ export type GrantResult =
 
 // Adding experience to one player, and whatever levels it carries them across.
 // One recipient and one amount, so that whoever decides who is owed what — today
-// combat.ts, handing a kill to the blow that made it — calls this once for each
-// share and nothing here changes when there is more than one.
+// combat.ts, dividing a kill with splitReward below — calls this once for each
+// share and nothing here knows how many there are.
 //
 // Everything that can refuse is checked before anything is written, so a refusal
 // leaves both values as they were and the two can never come to disagree about
@@ -392,4 +392,75 @@ export function experienceOf(enemy: IEnemyDef): number {
   return experience !== undefined && Number.isSafeInteger(experience) && experience > 0
     ? experience
     : 0;
+}
+
+// One player's part of something shared out.
+export interface IShare {
+  readonly playerId: string;
+  readonly amount: number;
+}
+
+// How one whole amount is divided between the players owed it, written for no
+// one kind of amount: experience is paid through it today, and anything else a
+// kill is worth can be divided the same way without this changing. The killer is
+// always one of the recipients and always the first, whether or not the list
+// handed in names them, and a name listed twice is counted once.
+//
+// Each recipient gets the same whole part, rounded down, and whatever rounding
+// down left over goes to the killer. Down, because a share rounded up would pay
+// out more than there was; the leftover goes somewhere, because a share rounded
+// down and nothing else would pay out less. What is paid therefore adds up to the
+// total exactly. The killer is the one it goes to because theirs was the blow
+// that made the kill. It is always less than the number of recipients, so it
+// only ever tips the killer's share by a little.
+//
+// A recipient whose part comes to nothing is left off rather than listed at 0, so
+// a reward smaller than the group costs those players no write and no line. A
+// total that is not a positive whole number shares out nothing: every amount this
+// world divides is checked where it is read, so there is nothing to divide.
+export function splitReward(
+  total: number,
+  killerId: string,
+  recipientIds: readonly string[],
+): IShare[] {
+  if (!Number.isSafeInteger(total) || total <= 0) {
+    return [];
+  }
+
+  const recipients = [...new Set([killerId, ...recipientIds])];
+  const part = Math.floor(total / recipients.length);
+  const leftover = total - part * recipients.length;
+
+  return recipients.flatMap((playerId) => {
+    const amount = playerId === killerId ? part + leftover : part;
+    return amount > 0 ? [{ playerId, amount }] : [];
+  });
+}
+
+// Who shares in a kill made in this room: the killer, then every member of their
+// party standing in it, in the order they joined. A member anywhere else was not
+// in the fight and is owed nothing, and a player fighting beside the killer
+// without being in their party is not on this list at all. A member held for
+// reconnection is still in the party and still in their room, so they count.
+//
+// The room is the caller's, read before the creature leaves the world, since
+// where it fell is the one place that decides this. A killer in no party, or with
+// no room to read, shares with nobody.
+export function rewardRecipients(
+  killerId: string,
+  roomId: string | undefined,
+  engine: IEngineAPI,
+): string[] {
+  const group = engine.getGroup(killerId);
+
+  if (group === undefined || roomId === undefined) {
+    return [killerId];
+  }
+
+  return [
+    killerId,
+    ...group.members
+      .filter((member) => member.id !== killerId && engine.getPlayerRoomId(member.id) === roomId)
+      .map((member) => member.id),
+  ];
 }
