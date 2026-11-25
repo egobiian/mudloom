@@ -13,6 +13,7 @@ import {
   settleRecoveries,
 } from './behaviour/combat.ts';
 import { settleGold } from './behaviour/economy.ts';
+import { restockFloors } from './behaviour/item-respawn.ts';
 import { sweepExpiredLoot } from './behaviour/loot.ts';
 import {
   freshVitals,
@@ -371,6 +372,16 @@ const world: IWorldDef = {
 
     if (returnFailure !== undefined) {
       failures.push(returnFailure);
+    }
+
+    // Every pulse as well, for the same reason, and its own attempt so a floor
+    // that fails to restock costs no creature its return. Where it falls against
+    // the loot sweep makes no difference: the sweep never touches what this puts
+    // down, and what the sweep clears is loot, which this never counts.
+    const restockFailure = attempt(() => restockFloors(pulse, engine));
+
+    if (restockFailure !== undefined) {
+      failures.push(restockFailure);
     }
 
     // Healing before blows, so that somebody defeated on a beat both periods
