@@ -7,6 +7,9 @@ import type { IWeaponDef } from '../behaviour/equipment.ts';
 const ironSword: IWeaponDef = {
   id: 'iron-sword',
   name: 'Iron Sword',
+  // The command name and not its alias: `wield` is a promise equip.ts makes
+  // and may take back, while `equip` is what the registry keys it by.
+  verb: 'equip',
   // One line, as every item's is. Written for where it comes from: a trader's
   // stock in a market town, laid out new on a trestle, so what a player reads
   // is the grinding still on the edge and the seller's mark still on the grip,

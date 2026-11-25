@@ -7,6 +7,7 @@ import type { IWeaponDef } from '../behaviour/equipment.ts';
 const rustySword: IWeaponDef = {
   id: 'rusty-sword',
   name: 'Rusty Sword',
+  verb: 'equip',
   // One line, because that is all an item carries: description is the brief
   // prose a client shows beside the name, and detail belongs to rooms alone.
   // Written for the cave it is found in rather than for swords — the walls run

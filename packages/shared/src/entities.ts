@@ -156,6 +156,13 @@ export interface IEnemyPublic extends IEntityBase {
 export interface IItemDef extends IEntityBase {
   spawn?: string[];
   portable?: boolean;
+  // The one command this item proposes to whoever carries it, written as
+  // the command word a player would type: equip, use. The engine gives it
+  // no meaning and runs nothing from it; at load it only checks that it is
+  // a single non-empty word, and passes it on to clients. A client may draw
+  // a button that sends `<verb> <item name>`, and the command itself still
+  // decides what happens. Absent means the item offers nothing.
+  verb?: string;
 }
 
 // One instance of an IItemDef. protoId is what lets the client group
@@ -168,6 +175,10 @@ export interface IItemPublic extends IEntityBase {
   // not-portable. A hint for drawing, such as hiding a take button, not a
   // rule: the server still decides, exactly as before.
   portable?: boolean;
+  // Mirrors IItemDef.verb. Sent only when the definition declares one. A
+  // hint for drawing, such as an equip or use button, not a rule: the
+  // command it names still decides what happens.
+  verb?: string;
 }
 
 // Where an item instance is: on the floor of a room, by room id, or carried

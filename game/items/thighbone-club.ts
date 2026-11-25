@@ -7,6 +7,9 @@ import type { IWeaponDef } from '../behaviour/equipment.ts';
 const thighboneClub: IWeaponDef = {
   id: 'thighbone-club',
   name: 'Thighbone Club',
+  // `equip`, for the reason the iron sword gives: the command name, never an
+  // alias that could be dropped from under the button.
+  verb: 'equip',
   // One line, as every item's is. Written for where it comes from: a bone off
   // the bed against the hollow's far wall, of something bigger than anything
   // else in the world, held for years in a fist bigger than a player's. What a

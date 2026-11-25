@@ -6,6 +6,8 @@ import type { IConsumableDef } from '../behaviour/consumables.ts';
 const healingDraught: IConsumableDef = {
   id: 'healing-draught',
   name: 'Healing Draught',
+  // What a client offers on it: `use`, which is the command that spends it.
+  verb: 'use',
   // One line, as every item's is. Written for something carried into a fight
   // and fumbled for halfway through it: what a hand finds in a pack is the
   // shape and the stopper, and what the nose finds once it is open.

@@ -83,6 +83,40 @@ describe('Item', () => {
       portable: false,
     });
   });
+
+  it('toPublic() carries the verb a definition declares, so a client can draw the button that sends it', () => {
+    const proto: IItemDef = { id: 'lamp', name: 'Lamp', verb: 'use' };
+    const stored: IStoredItem = {
+      id: 'instance-3',
+      prototypeId: 'lamp',
+      holder: { kind: 'room', id: 'cellar' },
+      data: {},
+    };
+
+    expect(new Item(stored, proto).toPublic()).toEqual({
+      id: 'instance-3',
+      name: 'Lamp',
+      protoId: 'lamp',
+      verb: 'use',
+    });
+  });
+
+  it('toPublic() sends no verb key at all for an item whose definition declares none', () => {
+    const proto: IItemDef = { id: 'stone', name: 'Stone' };
+    const stored: IStoredItem = {
+      id: 'instance-4',
+      prototypeId: 'stone',
+      holder: { kind: 'room', id: 'cellar' },
+      data: {},
+    };
+
+    const projected = new Item(stored, proto).toPublic();
+
+    expect(projected).toEqual({ id: 'instance-4', name: 'Stone', protoId: 'stone' });
+    // toEqual treats a key set to undefined as absent, so the absence is
+    // asserted on its own: an item that offers nothing sends no key.
+    expect('verb' in projected).toBe(false);
+  });
 });
 
 // Every world built here lives under the OS temp directory and is removed
@@ -266,6 +300,39 @@ describe('reconciliation: a prototype the world no longer declares', () => {
   });
 });
 
+describe('an item verb that is not one word', () => {
+  // Each case is a world whose only fault is the verb, so the load can only be
+  // failing on it; the message is matched on the item id and the field, which
+  // is what a creator needs to find the line.
+  it.each([
+    ['empty', ''],
+    ['containing a space', 'drink up'],
+  ])('fails the load when the verb is %s', async (_label, verb) => {
+    await withTempDir(async (dir) => {
+      const gamePath = join(dir, 'game');
+      await writeWorld(gamePath, {
+        rooms: { start: { id: 'start-room', name: 'Start Room', start: true, exits: {} } },
+        items: { flask: { id: 'flask', name: 'Flask', verb, spawn: ['start-room'] } },
+      });
+
+      const engine = new GameEngine({
+        name: 'Bad Verb Test World',
+        gamePath,
+        logger: silentLogger,
+        stores: makeSqliteStores({ dbPath: ':memory:', logger: silentLogger }),
+        transports: [],
+      });
+      try {
+        await expect(engine.loadWorld()).rejects.toThrow(
+          `item 'flask' has verb set to ${JSON.stringify(verb)}, not a single word`,
+        );
+      } finally {
+        await engine.stop();
+      }
+    });
+  });
+});
+
 describe('taking and dropping items', () => {
   // One engine, in memory, for the whole block: none of these cases needs a
   // restart, so the default isolation applies. Every test below reaches for
@@ -290,6 +357,7 @@ describe('taking and dropping items', () => {
         coin: { id: 'coin', name: 'Coin', spawn: ['start-room', 'start-room'] },
         pebble: { id: 'pebble', name: 'Pebble', spawn: ['start-room'] },
         feather: { id: 'feather', name: 'Feather', spawn: ['start-room'] },
+        lantern: { id: 'lantern', name: 'Lantern', verb: 'use', spawn: ['start-room'] },
       },
     });
 
@@ -391,6 +459,36 @@ describe('taking and dropping items', () => {
     // toEqual treats a key set to undefined as absent, so the absence is
     // asserted on its own: the ordinary case sends no key at all.
     expect('portable' in feather).toBe(false);
+  });
+
+  it('a declared verb crosses the wire: in the welcome, in inventory:update once carried, and in room:update once dropped', async () => {
+    const { client: watcher } = await joinPlayer('Lamplighter');
+    const { playerId: carrier, client } = await joinPlayer('Porter');
+
+    // The Lantern, which no other case in this block touches. The room the
+    // watcher's welcome carries already shows it on the floor, verb and all,
+    // before anybody moves it.
+    const onFloor = welcomeDataOf(watcher.received[0]).room.items.find(
+      (item) => item.protoId === 'lantern',
+    );
+    expect(onFloor).toEqual({ id: onFloor?.id, name: 'Lantern', protoId: 'lantern', verb: 'use' });
+
+    const taken = engine.takeItem(carrier, 'Lantern');
+    if (taken.status !== 'taken') {
+      throw new Error(`Expected 'taken', got '${taken.status}'.`);
+    }
+
+    const packs = client.received.filter((message) => message.type === 'inventory:update');
+    expect(inventoryDataOf(packs.at(-1))).toEqual([
+      { id: taken.item.id, name: 'Lantern', protoId: 'lantern', verb: 'use' },
+    ]);
+
+    // Dropped back, so the floor this block shares ends as it began, and the
+    // room:update the drop sends everyone standing there carries the verb.
+    expect(engine.dropItem(carrier, 'Lantern').status).toBe('dropped');
+    const after = watcher.received.filter((message) => message.type === 'room:update');
+    const back = roomUpdateDataOf(after.at(-1)).items.find((item) => item.protoId === 'lantern');
+    expect(back).toEqual({ id: taken.item.id, name: 'Lantern', protoId: 'lantern', verb: 'use' });
   });
 
   it('two instances of one prototype: a take picks up exactly one, leaving the other on the floor', async () => {
