@@ -470,12 +470,12 @@ describe('the order of a round', () => {
     const { client, id } = await enterCave(running, 'Pia');
     expect(running.engine.setCharacterValue('goblin', 'health', 4)).toEqual({ status: 'set' });
     say(client, 'attack goblin');
-    const spy = stubRandom(LOW);
+    const spy = stubRandom(LOW, HIGH);
 
     round(running.engine);
 
     // Only the player's roll: no pick and no goblin roll were taken.
-    expect(spy.calls()).toBe(1);
+    expect(spy.calls()).toBe(2);
     expect(goblinHealth(running.engine)).toBe(0);
     expect(playerHealth(running.engine, id)).toBe(FULL_HEALTH);
     expect(lastOutput(client).content).toBe('You bring the Goblin down.');
@@ -546,9 +546,9 @@ function fellGoblin(running: IRunning, entered: { client: IMemoryClient; id: str
   expect(running.engine.setCharacterValue('goblin', 'health', 4)).toEqual({ status: 'set' });
   say(entered.client, 'attack goblin');
   expect(lastOutput(entered.client).content).toBe('You attack the Goblin.');
-  const spy = stubRandom(LOW);
+  const spy = stubRandom(LOW, HIGH);
   round(running.engine);
-  expect(spy.calls()).toBe(1);
+  expect(spy.calls()).toBe(2);
   vi.restoreAllMocks();
 }
 
@@ -560,18 +560,18 @@ describe('a goblin brought to zero', () => {
     expect(running.engine.setCharacterValue('goblin', 'health', 4)).toEqual({ status: 'set' });
     say(first.client, 'attack goblin');
     say(second.client, 'attack goblin');
-    const spy = stubRandom(LOW);
+    const spy = stubRandom(LOW, HIGH);
 
     round(running.engine);
 
     // The first blow felled it, so the second attacker never struck.
-    expect(spy.calls()).toBe(1);
+    expect(spy.calls()).toBe(2);
     expect(running.engine.getCharacterRoomId('goblin')).toBeUndefined();
     expect(goblinsIn(running.engine, 'dark-cave')).toEqual([]);
 
     round(running.engine);
 
-    expect(spy.calls()).toBe(1);
+    expect(spy.calls()).toBe(2);
     expect(playerHealth(running.engine, first.id)).toBe(FULL_HEALTH);
     expect(playerHealth(running.engine, second.id)).toBe(FULL_HEALTH);
     say(first.client, 'flee');
@@ -665,10 +665,10 @@ describe('a goblin brought to zero', () => {
     expect(running.engine.setCharacterValue('goblin', 'health', 4)).toEqual({ status: 'set' });
     say(entered.client, 'attack goblin');
     expect(lastOutput(entered.client).content).toBe('You attack the Goblin.');
-    const spy = stubRandom(LOW);
+    const spy = stubRandom(LOW, HIGH);
     // The next round after the first return, a pulse of its own.
     world.onPulse?.(ROUND_PULSES * 32, running.engine);
-    expect(spy.calls()).toBe(1);
+    expect(spy.calls()).toBe(2);
     vi.restoreAllMocks();
 
     expect(goblinsIn(running.engine, 'dark-cave')).toEqual([]);
@@ -1406,9 +1406,9 @@ describe('the Cave Rats', () => {
     say(entered.client, 'attack cave rat');
     expect(lastOutput(entered.client).content).toBe('You attack the Cave Rat.');
 
-    const spy = stubRandom(HIGH);
+    const spy = stubRandom(HIGH, HIGH);
     round(running.engine);
-    expect(spy.calls()).toBe(1);
+    expect(spy.calls()).toBe(2);
     vi.restoreAllMocks();
 
     expect(running.engine.getCharacterRoomId('cave-rat')).toBeUndefined();
@@ -1430,11 +1430,11 @@ describe('the Cave Rats', () => {
 
     // The first falls on the round at pulse 8, the second on the one at 16.
     say(entered.client, 'attack cave rat');
-    stubRandom(HIGH);
+    stubRandom(HIGH, HIGH);
     world.onPulse?.(ROUND_PULSES, running.engine);
     vi.restoreAllMocks();
     say(entered.client, 'attack cave rat');
-    stubRandom(HIGH);
+    stubRandom(HIGH, HIGH);
     world.onPulse?.(ROUND_PULSES * 2, running.engine);
     vi.restoreAllMocks();
     expect(enemyIdsIn(running.engine, 'forest-path')).toEqual([]);

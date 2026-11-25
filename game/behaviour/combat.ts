@@ -12,6 +12,8 @@ import type {
 import caveRat from '../enemies/cave-rat.ts';
 import goblin from '../enemies/goblin.ts';
 import { readWielded } from './equipment.ts';
+import { dropLoot, lootTableOf } from './loot.ts';
+import type { ILootEntry } from './loot.ts';
 import { queueReturn, takeDueReturns } from './respawn.ts';
 import { publishVitals, readVitals, writeVitals } from './vitals.ts';
 import type { Vitals } from './vitals.ts';
@@ -56,6 +58,11 @@ interface IFoe {
   readonly maxHealth: number;
   // Zero for a creature that does not hit back.
   readonly damage: number;
+  // What it may leave when it falls, already checked by loot.ts. Read here with
+  // the rest of the definition because a felled creature is out of every room's
+  // list by the time it drops anything, and the foe it carries is all that is
+  // left to say what it was.
+  readonly loot: readonly ILootEntry[];
 }
 
 // Only what can be fought gets an entry, so a missing one is the whole answer to
@@ -71,7 +78,12 @@ const foes = new Map<string, IFoe>(
 
     const blow = damage !== undefined && Number.isInteger(damage) && damage > 0 ? damage : 0;
 
-    return [[id, { id, name, home: room, maxHealth: health, damage: blow }]];
+    return [
+      [
+        id,
+        { id, name, home: room, maxHealth: health, damage: blow, loot: lootTableOf(enemy) },
+      ],
+    ];
   }),
 );
 
@@ -438,21 +450,35 @@ export function isRecovering(playerId: string, engine: IEngineAPI): boolean {
 
 // All in one step, so no later blow this round can find the creature half gone.
 // Queued only once it is really out, since a return is what follows a removal.
+//
+// Loot falls after the removal and not before, so the room's update showing the
+// creature gone arrives ahead of the one showing what it left, which is the
+// order a player reads them in. The room is read first because a creature out of
+// the world answers no room at all. One that was already out had nowhere to fall
+// and drops nothing, so a creature is never looted twice for one defeat.
 function defeatFoe(
   creature: ICreature,
   pulse: number,
   fights: Fights,
   engine: IEngineAPI,
 ): Step {
+  const roomId = engine.getCharacterRoomId(creature.id);
+
   endFightsAgainst(creature.id, fights);
 
   const removed = stepAfterRemoval(creature.id, engine.removeCharacter(creature.id));
 
-  if (removed.status === 'settled') {
-    queueReturn(creature.id, creature.foe.id, pulse, engine);
+  if (removed.status !== 'settled') {
+    return removed;
   }
 
-  return removed;
+  queueReturn(creature.id, creature.foe.id, pulse, engine);
+
+  if (roomId === undefined) {
+    return removed;
+  }
+
+  return dropLoot(creature.foe.loot, creature.foe.name, roomId, engine);
 }
 
 // Half the ceiling, and at least 1 so a tiny maximum cannot bring them back dead.

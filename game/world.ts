@@ -12,6 +12,7 @@ import {
   runDueReturns,
   settleRecoveries,
 } from './behaviour/combat.ts';
+import { sweepExpiredLoot } from './behaviour/loot.ts';
 import { completesPeriod, ROUND_PULSES, TICK_PULSES } from './behaviour/rhythm.ts';
 import {
   HEALTH_PER_TICK,
@@ -242,6 +243,16 @@ const world: IWorldDef = {
 
       if (failure !== undefined) {
         failures.push(failure);
+      }
+
+      // Its own attempt, so a floor that fails to clear costs nobody their
+      // healing and healing that fails costs no floor its sweep. Ahead of the
+      // round or behind it makes no difference: whatever a kill drops this beat
+      // is not due for minutes.
+      const sweepFailure = attempt(() => sweepExpiredLoot(engine));
+
+      if (sweepFailure !== undefined) {
+        failures.push(sweepFailure);
       }
     }
 

@@ -1,3 +1,4 @@
+import type { ILootBearer } from '../behaviour/loot.ts';
 import type { IReactive } from '../behaviour/provoke.ts';
 
 // What each verb costs the goblin, as the odds it answers at all. On the
@@ -41,7 +42,7 @@ const PROVOCATION: Record<string, number> = {
 // room and a description, hands a client a name and a kind, and leaves the rest
 // of the object alone. Extending the contract is the world's to do and the
 // world's to carry, and nothing was asked of the engine for any of this.
-const goblin: IReactive = {
+const goblin: IReactive & ILootBearer = {
   id: 'goblin',
   name: 'Goblin',
   room: 'dark-cave',
@@ -57,6 +58,11 @@ const goblin: IReactive = {
   // The most one blow can take. combat.ts rolls from half of this, rounded up,
   // so a goblin hits for 3 to 6.
   damage: 6,
+  // What falls when it does, rolled by game/behaviour/loot.ts on each defeat
+  // and gone from the floor again a few minutes later. Even odds on a draught,
+  // so a player who came out of the fight hurt has a fair chance of something
+  // to mend it with, and no promise of one.
+  loot: [{ item: 'healing-draught', chance: 1 / 2 }],
 
   // Parameters unannotated: the object is declared IReactive, so that
   // interface's own signature types them, and playerId is a string, engine an
