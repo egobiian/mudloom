@@ -11,6 +11,7 @@ const dance: ICommandDef = {
   name: 'dance',
   description: 'Dance where you stand, for whoever is watching.',
   usage: 'dance',
+  category: 'Social',
   // _args rather than a dropped parameter: dance takes none, and the underscore
   // is what says the arguments were considered instead of forgotten.
   execute(playerId, _args, engine) {

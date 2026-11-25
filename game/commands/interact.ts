@@ -19,6 +19,7 @@ const interact: ICommandDef = {
   aliases: ['talk', 'greet'],
   description: 'Address someone standing in the room with you.',
   usage: 'interact <name>',
+  category: 'Social',
   execute(playerId, args, engine) {
     // Joined rather than taken as the first word: a name is prose the creator
     // wrote, and `Old Merchant` is two words of it. The parser has already

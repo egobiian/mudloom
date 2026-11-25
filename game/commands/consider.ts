@@ -19,6 +19,7 @@ const consider: ICommandDef = {
   aliases: ['x'],
   description: 'Take a closer look at someone or something here.',
   usage: 'consider <name>',
+  category: 'World & movement',
   execute(playerId, args, engine) {
     const roomId = engine.getPlayerRoomId(playerId);
     const room = roomId === undefined ? undefined : engine.getRoom(roomId);

@@ -10,6 +10,7 @@ const follow: ICommandDef = {
   // directory never claims for one verb on the alphabet's say-so.
   description: "Start or stop following your party's leader.",
   usage: 'follow',
+  category: 'Party',
   // Anything typed after the word is not read. Following means whoever leads
   // the party, so a name could only ever repeat the one answer there is.
   execute(playerId, _args, engine) {

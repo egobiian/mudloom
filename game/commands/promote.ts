@@ -10,6 +10,7 @@ const promote: ICommandDef = {
   name: 'promote',
   description: 'Hand the lead of your party to another member.',
   usage: 'promote <name>',
+  category: 'Party',
   execute(playerId, args, engine) {
     const player = engine.getPlayer(playerId);
 

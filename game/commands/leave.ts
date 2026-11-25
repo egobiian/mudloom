@@ -12,6 +12,7 @@ const leave: ICommandDef = {
   // type the wrong one.
   description: 'Leave the party you are in.',
   usage: 'leave',
+  category: 'Party',
   execute(playerId, _args, engine) {
     const player = engine.getPlayer(playerId);
 

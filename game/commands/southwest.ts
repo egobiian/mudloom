@@ -7,6 +7,7 @@ const southwest: ICommandDef = {
   aliases: ['sw'],
   description: 'Walk southwest.',
   usage: 'southwest',
+  category: 'World & movement',
   execute(playerId, _args, engine) {
     step(playerId, 'southwest', engine);
   },

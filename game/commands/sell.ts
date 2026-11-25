@@ -14,6 +14,7 @@ const sellCommand: ICommandDef = {
   // principle, and there is no second word for this a player types first.
   description: 'Sell something you are carrying to the merchant here.',
   usage: 'sell <item>',
+  category: 'Character & trade',
   execute(playerId, args, engine) {
     // Joined rather than taken as the first word, for the reason `take` joins
     // one: a name is prose the creator wrote, and the parser has already split

@@ -11,6 +11,7 @@ const look: ICommandDef = {
   aliases: ['l'],
   description: 'Look around the room you are standing in.',
   usage: 'look',
+  category: 'World & movement',
   execute(playerId, _args, engine) {
     const roomId = engine.getPlayerRoomId(playerId);
     const room = roomId === undefined ? undefined : engine.getRoom(roomId);

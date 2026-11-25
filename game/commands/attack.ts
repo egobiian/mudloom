@@ -13,6 +13,7 @@ const attack: ICommandDef = {
   aliases: ['kill'],
   description: 'Start fighting an enemy in the room.',
   usage: 'attack <name>',
+  category: 'Combat & items',
   execute(playerId, args, engine) {
     const player = engine.getPlayer(playerId);
     const roomId = engine.getPlayerRoomId(playerId);

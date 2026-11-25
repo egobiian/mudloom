@@ -7,6 +7,7 @@ const tell: ICommandDef = {
   name: 'tell',
   description: 'Speak privately to one player, wherever they are.',
   usage: 'tell <name> <message>',
+  category: 'Social',
   execute(playerId, args, engine) {
     const player = engine.getPlayer(playerId);
 

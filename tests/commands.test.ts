@@ -23,6 +23,7 @@ import { CommandLoader } from '../packages/server/src/commands/CommandLoader.ts'
 import { CommandParser } from '../packages/server/src/commands/CommandParser.ts';
 import type { ParseResult } from '../packages/server/src/commands/CommandParser.ts';
 import { CommandRegistry } from '../packages/server/src/commands/CommandRegistry.ts';
+import { createHelp } from '../packages/server/src/commands/session/help.ts';
 import { GameEngine } from '../packages/server/src/engine/GameEngine.ts';
 import type { ILogger } from '../packages/server/src/logging/logger.ts';
 // Every engine in this file gets its own in-memory database: isolation with
@@ -541,6 +542,236 @@ describe('CommandLoader', () => {
       expect(error.message).toContain(join(dir, 'foo.ts'));
       expect(error.message).toContain('foo');
     });
+  });
+
+  // help groups by this exact value and prints it as a heading, so a blank one
+  // would otherwise load and print as rows under a heading of nothing.
+  it.each([
+    ['an empty', "''"],
+    ['a whitespace-only', "'   '"],
+    ['a non-string', '7'],
+  ])('rejects %s category at load, naming the file and the command', async (_label, literal) => {
+    await withTempDir(async (dir) => {
+      await writeCommandFile(
+        dir,
+        'wave.ts',
+        'export default {\n' +
+          "  name: 'wave',\n" +
+          "  description: 'Wave.',\n" +
+          "  usage: 'wave',\n" +
+          `  category: ${literal},\n` +
+          '  execute() {},\n' +
+          '};\n',
+      );
+      const registry = new CommandRegistry();
+      const loader = new CommandLoader(registry);
+
+      const error = await captureError(loader.loadCommands(dir));
+
+      expect(error.message).toContain(join(dir, 'wave.ts'));
+      expect(error.message).toContain('wave');
+      expect(error.message).toContain('category');
+      expect(registry.resolve('wave')).toBeUndefined();
+    });
+  });
+
+  it('loads a command that declares a non-empty category, keeping it as written', async () => {
+    await withTempDir(async (dir) => {
+      await writeCommandFile(
+        dir,
+        'wave.ts',
+        "export default { name: 'wave', description: 'Wave.', usage: 'wave', " +
+          "category: 'Social & such', execute() {} };\n",
+      );
+      const registry = new CommandRegistry();
+      const loader = new CommandLoader(registry);
+
+      await loader.loadCommands(dir);
+
+      expect(registry.resolve('wave')?.category).toBe('Social & such');
+    });
+  });
+});
+
+// ── help (engine command): the categorised listing ─────
+
+// The listing exactly as a player receives it: help run against a real
+// registry, with the engine's three registered first the way the GameEngine
+// constructor does it, and the world's afterwards.
+function listingFor(world: readonly ICommandDef[]): string {
+  const registry = new CommandRegistry();
+  const help = createHelp(registry);
+  registry.registerDefaults(
+    help,
+    makeCommand('who', { description: 'List everyone connected.' }),
+    makeCommand('quit', { description: 'Leave.' }),
+  );
+  registry.register(...world);
+
+  const engine = createFakeEngine();
+  help.execute('player-1', [], engine);
+
+  expect(engine.sentTo).toHaveLength(1);
+  expect(engine.sentTo[0]?.output.type).toBe('info');
+  return engine.sentTo[0]?.output.content ?? '';
+}
+
+const RULE_LINE = /^\u2500+$/;
+
+// A heading is the line directly above a rule, which is the one thing that
+// tells it apart from a row or the footer.
+function headingsOf(listing: string): string[] {
+  const lines = listing.split('\n');
+  return lines.filter((_line, index) => RULE_LINE.test(lines[index + 1] ?? ''));
+}
+
+// The command names under one heading occurrence, read back out of the rows.
+// `occurrence` picks between two sections that share a heading.
+function sectionRows(listing: string, heading: string, occurrence = 0): string[] {
+  const lines = listing.split('\n');
+  const starts = lines.flatMap((line, index) =>
+    line === heading && RULE_LINE.test(lines[index + 1] ?? '') ? [index + 2] : [],
+  );
+  const start = starts[occurrence];
+  if (start === undefined) {
+    throw new Error(`No section '${heading}' (occurrence ${occurrence}) in:\n${listing}`);
+  }
+  const rows: string[] = [];
+  for (let index = start; index < lines.length && (lines[index] ?? '') !== ''; index += 1) {
+    rows.push(lines[index] ?? '');
+  }
+  return rows;
+}
+
+describe('help listing', () => {
+  it('prints session first, then world categories by first appearance, then Other', () => {
+    const listing = listingFor([
+      makeCommand('alpha', { category: 'Movement' }),
+      makeCommand('bravo'),
+      makeCommand('charlie', { category: 'Combat & items' }),
+      makeCommand('delta', { category: 'Movement' }),
+      makeCommand('echo', { category: 'Session' }),
+    ]);
+
+    expect(headingsOf(listing)).toEqual(['SESSION', 'MOVEMENT', 'COMBAT & ITEMS', 'SESSION', 'OTHER']);
+    // A later command joins the section its category first opened, in
+    // registration order, rather than opening a second one.
+    expect(sectionRows(listing, 'MOVEMENT').map((row) => row.trim().split(/\s+/)[0])).toEqual([
+      'alpha',
+      'delta',
+    ]);
+  });
+
+  it('keeps the engine commands alone in the first section, even beside a world category named Session', () => {
+    const listing = listingFor([makeCommand('echo', { category: 'Session' })]);
+
+    const engineRows = sectionRows(listing, 'SESSION', 0).map((row) => row.trim().split(/\s+/)[0]);
+    const worldRows = sectionRows(listing, 'SESSION', 1).map((row) => row.trim().split(/\s+/)[0]);
+
+    expect(headingsOf(listing)[0]).toBe('SESSION');
+    expect(engineRows).toEqual(['help', 'who', 'quit']);
+    expect(worldRows).toEqual(['echo']);
+  });
+
+  it('lists uncategorised world commands under Other, last', () => {
+    const listing = listingFor([
+      makeCommand('alpha'),
+      makeCommand('bravo', { category: 'Movement' }),
+      makeCommand('charlie'),
+    ]);
+
+    expect(headingsOf(listing).at(-1)).toBe('OTHER');
+    expect(sectionRows(listing, 'OTHER').map((row) => row.trim().split(/\s+/)[0])).toEqual([
+      'alpha',
+      'charlie',
+    ]);
+  });
+
+  it('prints no Other section when every world command is categorised', () => {
+    const listing = listingFor([
+      makeCommand('alpha', { category: 'Movement' }),
+      makeCommand('bravo', { category: 'Social' }),
+    ]);
+
+    expect(headingsOf(listing)).toEqual(['SESSION', 'MOVEMENT', 'SOCIAL']);
+    expect(listing).not.toMatch(/^OTHER$/m);
+  });
+
+  it('starts every description in the same column, across every section', () => {
+    const world = [
+      makeCommand('go', { usage: 'go <direction>', category: 'Movement' }),
+      makeCommand('n', { usage: 'n', category: 'Movement' }),
+      makeCommand('tell', { usage: 'tell <name> <message>', category: 'Social' }),
+      makeCommand('dance', { usage: 'dance' }),
+    ];
+    const listing = listingFor(world);
+    const lines = listing.split('\n');
+    const widestUsage = 'tell <name> <message>'.length;
+
+    // Every row in the listing, session ones included: a usage is single-spaced
+    // words, so the first run of two or more spaces is the gap before the
+    // description, wherever it falls.
+    const rows = lines.filter((line) => line.startsWith('  '));
+    const columns = rows.map((row) => /^ {2}\S+(?: \S+)* {2,}/.exec(row)?.[0].length);
+
+    expect(rows).toHaveLength(3 + world.length);
+    for (const command of world) {
+      expect(rows.some((row) => row.startsWith(`  ${command.usage} `))).toBe(true);
+    }
+    expect(new Set(columns)).toEqual(new Set([2 + widestUsage + 2]));
+  });
+
+  it('prints the whole table in the stated shape', () => {
+    const listing = listingFor([
+      makeCommand('go', { usage: 'go <direction>', description: 'Walk.', category: 'World & movement' }),
+      makeCommand('dance', { description: 'Dance.' }),
+    ]);
+
+    // The widest line is the help row: two spaces, 14 columns of usage, two
+    // spaces, 43 of description.
+    const rule = '\u2500'.repeat(61);
+    expect(listing).toBe(
+      [
+        'SESSION',
+        rule,
+        '  help [command]  List every command, or explain one of them.',
+        '  who             List everyone connected.',
+        '  quit            Leave.',
+        '',
+        'WORLD & MOVEMENT',
+        rule,
+        '  go <direction>  Walk.',
+        '',
+        'OTHER',
+        rule,
+        '  dance           Dance.',
+        '',
+        'Type help <command> for the detail of one.',
+      ].join('\n'),
+    );
+  });
+
+  // The shipped world, read the way the engine reads it: every command it
+  // authors carries a heading, so a player never meets a demo verb filed under
+  // Other, and the headings come out in the order their first files sort in.
+  it('files every demo command under a category', async () => {
+    const registry = new CommandRegistry();
+    const help = createHelp(registry);
+    registry.registerDefaults(help);
+    await new CommandLoader(registry).loadCommands(join(import.meta.dirname, '..', 'game', 'commands'));
+    const engine = createFakeEngine();
+
+    help.execute('player-1', [], engine);
+
+    expect(registry.getWorld().filter((command) => command.category === undefined)).toEqual([]);
+    expect(headingsOf(engine.sentTo[0]?.output.content ?? '')).toEqual([
+      'SESSION',
+      'PARTY',
+      'COMBAT & ITEMS',
+      'CHARACTER & TRADE',
+      'WORLD & MOVEMENT',
+      'SOCIAL',
+    ]);
   });
 });
 

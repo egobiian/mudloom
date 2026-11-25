@@ -16,6 +16,7 @@ const buyCommand: ICommandDef = {
   // longer: nobody reaches for it first.
   description: 'Buy something the merchant here sells.',
   usage: 'buy <item>',
+  category: 'Character & trade',
   execute(playerId, args, engine) {
     // Joined rather than taken as the first word, for the reason `take` joins
     // one: a name is prose the creator wrote, and the parser has already split

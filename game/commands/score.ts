@@ -41,6 +41,7 @@ const score: ICommandDef = {
   // can claim afterwards.
   description: 'Show your name, health, level, gold and weapon.',
   usage: 'score',
+  category: 'Character & trade',
   // _args rather than a dropped parameter: score takes none, and the underscore
   // is what says the arguments were considered instead of forgotten.
   execute(playerId, _args, engine) {

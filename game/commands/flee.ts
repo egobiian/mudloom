@@ -9,6 +9,7 @@ const flee: ICommandDef = {
   name: 'flee',
   description: 'Run from a fight through a random exit.',
   usage: 'flee',
+  category: 'Combat & items',
   execute(playerId, _args, engine) {
     const roomId = engine.getPlayerRoomId(playerId);
     const room = roomId === undefined ? undefined : engine.getRoom(roomId);

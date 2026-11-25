@@ -16,6 +16,7 @@ const inventory: ICommandDef = {
   aliases: ['i', 'inv'],
   description: 'List what you are carrying.',
   usage: 'inventory',
+  category: 'Character & trade',
   // _args rather than a dropped parameter: inventory takes none, and the
   // underscore is what says the arguments were considered instead of forgotten.
   execute(playerId, _args, engine) {

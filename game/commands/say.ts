@@ -7,6 +7,7 @@ const say: ICommandDef = {
   name: 'say',
   description: 'Speak out loud to everyone in the room.',
   usage: 'say <words>',
+  category: 'Social',
   execute(playerId, args, engine) {
     // The arguments arrive already split on whitespace, so joining them is what
     // puts the sentence back together.

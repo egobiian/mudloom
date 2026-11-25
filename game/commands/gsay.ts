@@ -10,6 +10,7 @@ const gsay: ICommandDef = {
   aliases: ['gtell'],
   description: 'Speak to everyone in your party, wherever they are.',
   usage: 'gsay <words>',
+  category: 'Party',
   execute(playerId, args, engine) {
     const player = engine.getPlayer(playerId);
 

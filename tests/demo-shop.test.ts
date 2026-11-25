@@ -542,8 +542,8 @@ describe('help', () => {
     const listing = answerTo(client, 'help').at(-1)?.content ?? '';
 
     expect(listing).toMatch(/^\s+list\s+See what the merchant here sells, what he pays, and your gold\.$/m);
-    expect(listing).toMatch(/^\s+buy\s+Buy something the merchant here sells\.$/m);
-    expect(listing).toMatch(/^\s+sell\s+Sell something you are carrying to the merchant here\.$/m);
+    expect(listing).toMatch(/^\s+buy <item>\s+Buy something the merchant here sells\.$/m);
+    expect(listing).toMatch(/^\s+sell <item>\s+Sell something you are carrying to the merchant here\.$/m);
   });
 });
 

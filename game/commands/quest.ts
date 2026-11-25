@@ -30,6 +30,7 @@ const quest: ICommandDef = {
   // word typed now and then.
   description: 'Show how far you have got with the quest.',
   usage: 'quest',
+  category: 'Character & trade',
   // _args rather than a dropped parameter, as in score: none are taken, and the
   // underscore says so.
   //

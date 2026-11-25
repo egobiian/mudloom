@@ -11,6 +11,7 @@ const acceptCommand: ICommandDef = {
   // The name is optional because the usual case is answering the line just
   // read, and several standing at once is the exception.
   usage: 'accept [name]',
+  category: 'Party',
   execute(playerId, args, engine) {
     const typed = args.join(' ');
     report(playerId, typed, accept(playerId, typed, engine), engine);

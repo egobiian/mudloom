@@ -15,6 +15,7 @@ const remove: ICommandDef = {
   aliases: ['unwield'],
   description: 'Put away the weapon you are wielding.',
   usage: 'remove [item]',
+  category: 'Combat & items',
   execute(playerId, args, engine) {
     const target = args.join(' ');
 

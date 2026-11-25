@@ -16,6 +16,7 @@ const list: ICommandDef = {
   // what anybody types to ask for it.
   description: 'See what the merchant here sells, what he pays, and your gold.',
   usage: 'list',
+  category: 'Character & trade',
   // _args rather than a dropped parameter: list takes none, and the underscore
   // is what says the arguments were considered instead of forgotten.
   execute(playerId, _args, engine) {

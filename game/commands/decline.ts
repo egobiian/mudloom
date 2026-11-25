@@ -9,6 +9,7 @@ const declineCommand: ICommandDef = {
   name: 'decline',
   description: 'Decline an invitation to join a party.',
   usage: 'decline [name]',
+  category: 'Party',
   execute(playerId, args, engine) {
     const typed = args.join(' ');
     report(playerId, typed, decline(playerId, typed, engine), engine);
