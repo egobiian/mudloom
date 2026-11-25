@@ -823,6 +823,13 @@ export class GameEngine implements IEngineAPI {
       flushPlayerValues: (playerId) => {
         this.flushPlayerValues(playerId);
       },
+      // Closed over getGroup, the same reader the world calls, so what follows a
+      // welcome is the group the world would be told about. null for undefined,
+      // because on the wire null is the contract's word for "in no group".
+      groupOf: (playerId) => this.getGroup(playerId) ?? null,
+      removeFromGroup: (playerId) => {
+        this.removeFromGroupOnDeparture(playerId);
+      },
       reconnectGracePulses: this.reconnectGracePulses,
       // A closure, because a hold is measured from the pulse it starts on and
       // this count moves for as long as the run lasts.
@@ -1058,6 +1065,14 @@ export class GameEngine implements IEngineAPI {
     // session — so the occupants come out by hand, or the next start() greets
     // its first player with a crowd of ghosts.
     this.connections?.clear();
+
+    // Groups never survive a restart, and after the line above rather than
+    // before it, so every session the teardown ended has already left its group
+    // the ordinary way, members told and hooks run. clear() removes whoever is
+    // left without any of that, so this is also what takes out the members
+    // whose teardown never ran: nothing would ever remove them otherwise, and
+    // the next run would find them grouped with nobody connected.
+    this.groups.clear();
 
     // After the teardown above rather than beside the clearInterval at the top,
     // because that teardown can still add to this: ending the held sessions and
@@ -2673,6 +2688,37 @@ export class GameEngine implements IEngineAPI {
       const member = this.connections?.getPlayer(memberId);
       if (member !== undefined) {
         this.connections?.deliver(member, { type: 'game:output', data: output });
+      }
+    }
+  }
+
+  // A session ending takes its player out of their group, which is what keeps
+  // a group from listing somebody who is no longer in the world. leaveGroup's
+  // notice without its first half: the leaver is not sent null, because their
+  // session is over and there is no screen of theirs left to correct. The
+  // manager has removed them before the members are told, so the group they
+  // are sent no longer lists the leaver. A world hook that already took them
+  // out answers not-grouped here, and there is nothing to do.
+  private removeFromGroupOnDeparture(playerId: string): void {
+    const result = this.groups.leave(playerId);
+
+    switch (result.status) {
+      case 'left':
+        if (result.group !== undefined) {
+          this.sendGroupToMembers(result.group);
+        }
+        return;
+
+      case 'not-grouped':
+        return;
+
+      default: {
+        const unhandled: never = result;
+        this.logger.error('The group manager gave an unknown answer to a departure', {
+          player: playerId,
+          result: unhandled,
+        });
+        return;
       }
     }
   }

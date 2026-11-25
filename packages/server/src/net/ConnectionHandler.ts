@@ -1,4 +1,4 @@
-import type { IPlayerPublic, IRoomState, JoinRejection } from '@mudloom/shared';
+import type { IGroupPublic, IPlayerPublic, IRoomState, JoinRejection } from '@mudloom/shared';
 import { PROTOCOL_VERSION } from '@mudloom/shared';
 
 import { Player } from '../entities/Player.js';
@@ -83,6 +83,15 @@ export interface ConnectionHandlerOptions {
   // than left waiting on a timer. A callback for the reason the two above are:
   // the values are a field on the engine.
   flushPlayerValues: (playerId: string) => void;
+  // The group this player is in as a client sees it, or null for none, which
+  // is what follows every welcome. A callback for the reason the ones above
+  // are: the groups are a field on the engine, and so are the names that turn
+  // a group's ids into something a client can show.
+  groupOf: (playerId: string) => IGroupPublic | null;
+  // Takes a player whose session has ended out of their group, and tells the
+  // members still in it. The engine's for the same reason; this class decides
+  // only when a session is over, which is the moment it is called.
+  removeFromGroup: (playerId: string) => void;
   // How many pulses a session outlives the connection it lost, already validated
   // by the engine that owns the option. Zero is no hold at all: a dropped
   // connection ends its session on the spot.
@@ -112,6 +121,8 @@ export class ConnectionHandler {
   private readonly attachInventory: (player: Player) => void;
   private readonly detachInventory: (player: Player) => void;
   private readonly flushPlayerValues: (playerId: string) => void;
+  private readonly groupOf: (playerId: string) => IGroupPublic | null;
+  private readonly removeFromGroup: (playerId: string) => void;
   private readonly reconnectGracePulses: number;
   private readonly currentPulse: () => number;
   // Three views of the players in the world, each answering a question the
@@ -189,6 +200,8 @@ export class ConnectionHandler {
     this.attachInventory = options.attachInventory;
     this.detachInventory = options.detachInventory;
     this.flushPlayerValues = options.flushPlayerValues;
+    this.groupOf = options.groupOf;
+    this.removeFromGroup = options.removeFromGroup;
     this.reconnectGracePulses = options.reconnectGracePulses;
     this.currentPulse = options.currentPulse;
   }
@@ -769,6 +782,15 @@ export class ConnectionHandler {
     // publishes from onPlayerJoin lands after this one rather than being wiped.
     this.deliver(player, { type: 'player:stats', data: player.getStats() });
 
+    // Behind the stats, through deliver() for the same reason, and sent even
+    // when the answer is null, which is what it normally is here: a session that
+    // ended took its player out of their group, and a group never outlives a
+    // stop. The message replaces what the client holds, so a client that stayed
+    // open across a departure is told it is in no group rather than left
+    // showing the last session's. Ahead of the hooks for the reason the stats
+    // are, so a group the world forms from onPlayerJoin lands after this.
+    this.deliver(player, { type: 'group:update', data: this.groupOf(player.id) });
+
     // The newcomer left out, whose own view of this arrived above. No `origin`:
     // it is absent exactly when a player spawns into the world rather than
     // walking in from somewhere (§6.3) — which is what returning to the room
@@ -934,6 +956,12 @@ export class ConnectionHandler {
     // the reconnection, and only this puts it back on the new client's screen.
     this.deliver(player, { type: 'player:stats', data: player.getStats() });
 
+    // Here the answer may well be a group: a held player is still a member,
+    // since they never left. No hook runs on a takeover to say so again and the
+    // client that arrived holds nothing, so only this puts the group back on
+    // its screen. Sent whatever the answer, for the rule the join's follows.
+    this.deliver(player, { type: 'group:update', data: this.groupOf(player.id) });
+
     this.logger.info('Player resumed a session', { player: player.username, room: room.id });
   }
 
@@ -1066,6 +1094,14 @@ export class ConnectionHandler {
     if (this.joinHookRan.delete(player)) {
       this.runPlayerLeaveHook(player.id);
     }
+
+    // After onPlayerLeave, so that hook still finds the player in their group
+    // and can read it or speak to it on the way out, and outside both checks
+    // above, because a member leaves their group whether or not the join hook
+    // ran and whether or not they stand in a room. The members still in it are
+    // told and the leaver is not: their session is over. A hook that already
+    // called leaveGroup leaves nothing to do here.
+    this.removeFromGroup(player.id);
 
     if (room !== undefined) {
       room.removePlayer(player.id);

@@ -311,14 +311,14 @@ describe('taking and dropping items', () => {
     }
     expect(taken.item).toEqual({ id: taken.item.id, name: 'Trinket', protoId: 'trinket' });
 
-    // Welcome, its inventory:update and the player:stats behind it sit at 0, 1
-    // and 2 (memory-transport-session.test.ts's own indexing); take.ts's own comment in
+    // Welcome, its inventory:update, the player:stats and the group:update behind
+    // it sit at 0 to 3 (memory-transport-session.test.ts's own indexing); take.ts's own comment in
     // GameEngine.ts says why the floor goes out before the pack: the room
     // changes for everyone in it first, then the taker alone is told what
     // they now carry.
-    const afterTakeRoom = roomUpdateDataOf(client.received[3]);
+    const afterTakeRoom = roomUpdateDataOf(client.received[4]);
     expect(afterTakeRoom.items.some((item) => item.name === 'Trinket')).toBe(false);
-    expect(inventoryDataOf(client.received[4])).toEqual([taken.item]);
+    expect(inventoryDataOf(client.received[5])).toEqual([taken.item]);
 
     const dropped = engine.dropItem(playerId, 'Trinket');
     if (dropped.status !== 'dropped') {
@@ -327,8 +327,8 @@ describe('taking and dropping items', () => {
 
     // The mirror image: what the dropper carries is told first, then the
     // floor everyone else sees.
-    expect(inventoryDataOf(client.received[5])).toEqual([]);
-    const afterDropRoom = roomUpdateDataOf(client.received[6]);
+    expect(inventoryDataOf(client.received[6])).toEqual([]);
+    const afterDropRoom = roomUpdateDataOf(client.received[7]);
     expect(afterDropRoom.items.some((item) => item.name === 'Trinket')).toBe(true);
   });
 

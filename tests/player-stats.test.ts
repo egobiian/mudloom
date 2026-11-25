@@ -207,6 +207,7 @@ describe('player:stats on a join', () => {
       'game:welcome',
       'inventory:update',
       'player:stats',
+      'group:update',
     ]);
     expect(statsOf(client.received[2])).toEqual([]);
   });
@@ -222,6 +223,7 @@ describe('player:stats on a join', () => {
       'game:welcome',
       'inventory:update',
       'player:stats',
+      'group:update',
     ]);
     expect(statsOf(second.received[2])).toEqual([HEALTH, GOLD]);
     // The old connection was closed by the takeover, so it is told nothing more.
@@ -238,6 +240,7 @@ describe('player:stats on a join', () => {
       'game:welcome',
       'inventory:update',
       'player:stats',
+      'group:update',
     ]);
     expect(statsOf(second.received[2])).toEqual([]);
   });

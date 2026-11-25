@@ -76,8 +76,9 @@ export interface ServerToClientEvents {
   'character:stats': (data: CharacterStatsPayload) => void;
   // The whole group, authoritative and replacing what the client holds — the
   // same rule inventory:update follows. Sent to every member a change
-  // affects. null tells a client its player is in no group, and it is what
-  // someone who left is sent.
+  // affects, and behind every welcome, null included, so a client that stayed
+  // open across sessions never keeps a stale group. null tells a client its
+  // player is in no group, and it is what someone who left is sent.
   'group:update': (data: IGroupPublic | null) => void;
   'room:playerJoined': (data: PlayerNotification) => void;
   'room:playerLeft': (data: PlayerNotification) => void;

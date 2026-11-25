@@ -3,13 +3,14 @@ import type { Socket as NetSocket } from 'node:net';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { setImmediate } from 'node:timers';
+import { setImmediate, setTimeout } from 'node:timers';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
 import type { IGroupPublic } from '@mudloom/shared';
 
 import { GameEngine } from '../packages/server/src/engine/GameEngine.ts';
+import type { GameEngineConfig } from '../packages/server/src/engine/GameEngine.ts';
 import type { ILogger } from '../packages/server/src/logging/logger.ts';
 import type {
   ClientMessage,
@@ -99,9 +100,16 @@ async function settle(): Promise<void> {
 interface Running {
   readonly engine: GameEngine;
   readonly transport: MemoryTransport;
+  // Every error the engine logged, so a test can say a teardown logged none.
+  readonly errors: string[];
 }
 
-async function boot(withHook = false): Promise<Running> {
+// A world is the hook that forms a group on join, a world.ts of the test's own
+// source, or none.
+async function boot(
+  world: boolean | string = false,
+  extra: Partial<GameEngineConfig> = {},
+): Promise<Running> {
   const dir = await mkdtemp(join(tmpdir(), 'mudloom-groups-'));
   directories.push(dir);
   await mkdir(join(dir, 'rooms'));
@@ -109,32 +117,43 @@ async function boot(withHook = false): Promise<Running> {
   await writeFile(join(dir, 'rooms', 'hub.ts'), HUB_SOURCE, 'utf8');
   await writeFile(join(dir, 'rooms', 'annex.ts'), ANNEX_SOURCE, 'utf8');
   await writeFile(join(dir, 'commands', 'go.ts'), GO_SOURCE, 'utf8');
-  if (withHook) {
-    await writeFile(join(dir, 'world.ts'), WORLD_SOURCE, 'utf8');
+  if (world !== false) {
+    await writeFile(join(dir, 'world.ts'), world === true ? WORLD_SOURCE : world, 'utf8');
   }
 
+  const errors: string[] = [];
+  const logger: ILogger = { ...silent, error: (message: string) => errors.push(message) };
   const transport = new MemoryTransport();
   const engine = new GameEngine({
     name: 'Groups Test World',
     gamePath: dir,
-    logger: silent,
+    logger,
     stores: makeSqliteStores({ dbPath: ':memory:', logger: silent }),
     transports: [transport],
+    ...extra,
   });
   engines.push(engine);
   await engine.loadWorld();
   await engine.start();
-  return { engine, transport };
+  return { engine, transport, errors };
 }
 
 function hasWelcome(client: IMemoryClient): boolean {
   return client.received.some((m: ServerMessage) => m.type === 'game:welcome');
 }
 
-async function joinGame(running: Running, username: string): Promise<IMemoryClient> {
+async function joinGame(
+  running: Running,
+  username: string,
+  resumeId?: string,
+): Promise<IMemoryClient> {
   const client = running.transport.connect();
   clients.push(client);
-  client.send({ type: 'player:join', username });
+  client.send(
+    resumeId === undefined
+      ? { type: 'player:join', username }
+      : { type: 'player:join', username, resumeId },
+  );
   await until(() => hasWelcome(client));
   return client;
 }
@@ -522,6 +541,291 @@ describe('a call from inside a hook', () => {
     expect(group?.members).toEqual([{ id: idOf(ada), username: 'Ada' }]);
     await until(() => groupUpdates(ada).some((g) => g !== null));
     expect(groupUpdates(ada).filter((g) => g !== null)).toEqual([group]);
+  });
+});
+
+// Pulses are real here, because a hold is measured in them; the bound only
+// turns a condition that never holds into a failure instead of a hang.
+async function waitFor(what: string, condition: () => boolean): Promise<void> {
+  const deadline = Date.now() + 3000;
+  while (!condition()) {
+    if (Date.now() > deadline) {
+      throw new Error(`Timed out waiting for ${what}.`);
+    }
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 1);
+    });
+  }
+}
+
+function count(client: IMemoryClient, type: ServerMessage['type']): number {
+  return client.received.filter((m: ServerMessage) => m.type === type).length;
+}
+
+function types(client: IMemoryClient): string[] {
+  return client.received.map((m: ServerMessage) => m.type);
+}
+
+// The last group a client was told about, or undefined for none sent at all.
+function lastGroup(client: IMemoryClient): IGroupPublic | null | undefined {
+  return groupUpdates(client).at(-1);
+}
+
+async function gone(running: Running, client: IMemoryClient): Promise<void> {
+  const id = idOf(client);
+  client.close();
+  await until(() => running.engine.getPlayer(id) === undefined);
+}
+
+// A world that says something on join, to see what lands ahead of it.
+const JOIN_SAYS_SOURCE = `
+export default {
+  onPlayerJoin(playerId, engine) {
+    engine.sendTo(playerId, { type: 'system', content: 'hello-from-hook' });
+  },
+};
+`;
+
+// A leave hook that reads the group and speaks to it on the way out.
+const LEAVE_READS_SOURCE = `
+export default {
+  onPlayerLeave(playerId, engine) {
+    const group = engine.getGroup(playerId);
+    if (group === undefined) {
+      return;
+    }
+    engine.broadcastToGroup(group.id, {
+      type: 'system',
+      content: 'saw:' + group.members.map((m) => m.username).join(','),
+    });
+  },
+};
+`;
+
+// A leave hook that takes the player out of their group itself.
+const LEAVE_LEAVES_SOURCE = `
+export default {
+  onPlayerLeave(playerId, engine) {
+    engine.leaveGroup(playerId);
+  },
+};
+`;
+
+describe('a group and the life of a session', () => {
+  it('sends a fresh join exactly one group:update, null, right after player:stats', async () => {
+    const running = await boot();
+    const ada = await joinGame(running, 'Ada');
+    await settle();
+
+    expect(groupUpdates(ada)).toEqual([null]);
+    const order = types(ada);
+    expect(order.indexOf('group:update')).toBe(order.indexOf('player:stats') + 1);
+  });
+
+  it('sends the null before anything the join hook says', async () => {
+    const running = await boot(JOIN_SAYS_SOURCE);
+    const ada = await joinGame(running, 'Ada');
+    await settle();
+
+    expect(groupUpdates(ada)).toEqual([null]);
+    expect(outputs(ada)).toContain('hello-from-hook');
+    const order = ada.received.map((m: ServerMessage) =>
+      m.type === 'game:output' && m.data.content === 'hello-from-hook' ? 'hook' : m.type,
+    );
+    expect(order.indexOf('player:stats')).toBeLessThan(order.indexOf('group:update'));
+    expect(order.indexOf('group:update')).toBeLessThan(order.indexOf('hook'));
+  });
+
+  it('lets a group the join hook forms land after the null', async () => {
+    const running = await boot(true);
+    const ada = await joinGame(running, 'Ada');
+    await settle();
+
+    const group = running.engine.getGroup(idOf(ada));
+    expect(groupUpdates(ada)).toEqual([null, group]);
+  });
+
+  it('removes a player whose session ends, and tells the members left the group without them', async () => {
+    const running = await boot();
+    const { ada, ben, groupId } = await pairInGroup(running);
+    const cat = await joinGame(running, 'Cat');
+    running.engine.joinGroup(idOf(cat), groupId);
+    await settle();
+    const adaBefore = count(ada, 'group:update');
+    const benBefore = count(ben, 'group:update');
+    const catBefore = count(cat, 'group:update');
+
+    await gone(running, ben);
+    await settle();
+
+    const remaining = expectedGroup(groupId, ada, [
+      [ada, 'Ada'],
+      [cat, 'Cat'],
+    ]);
+    expect(running.engine.getGroup(idOf(ada))).toEqual(remaining);
+    expect(groupUpdates(ada).slice(adaBefore)).toEqual([remaining]);
+    expect(groupUpdates(cat).slice(catBefore)).toEqual([remaining]);
+    // The leaver is sent nothing: their session is over.
+    expect(count(ben, 'group:update')).toBe(benBefore);
+    expect(running.errors).toEqual([]);
+  });
+
+  it('hands the lead to the longest-standing member left when the leader disconnects', async () => {
+    const running = await boot();
+    const { ada, ben, groupId } = await pairInGroup(running);
+    const cat = await joinGame(running, 'Cat');
+    running.engine.joinGroup(idOf(cat), groupId);
+    await settle();
+
+    await gone(running, ada);
+    await settle();
+
+    const remaining = expectedGroup(groupId, ben, [
+      [ben, 'Ben'],
+      [cat, 'Cat'],
+    ]);
+    expect(running.engine.getGroup(idOf(cat))).toEqual(remaining);
+    expect(lastGroup(ben)).toEqual(remaining);
+    expect(lastGroup(cat)).toEqual(remaining);
+  });
+
+  it('dissolves a group whose only member disconnects, and its id names nothing afterwards', async () => {
+    const running = await boot();
+    const ada = await joinGame(running, 'Ada');
+    const ben = await joinGame(running, 'Ben');
+    const created = running.engine.createGroup(idOf(ada));
+    if (created.status !== 'created') {
+      throw new Error('Expected a created group.');
+    }
+
+    await gone(running, ada);
+    await settle();
+
+    expect(running.engine.joinGroup(idOf(ben), created.group.id)).toEqual({ status: 'no-group' });
+    expect(running.engine.setGroupLeader(created.group.id, idOf(ben))).toEqual({ status: 'no-group' });
+    expect(count(ben, 'group:update')).toBe(1);
+    expect(running.errors).toEqual([]);
+  });
+
+  it('lets the leave hook read the group with the leaver still in it, and the others hear its broadcast', async () => {
+    const running = await boot(LEAVE_READS_SOURCE);
+    const { ada, ben, groupId } = await pairInGroup(running);
+    await settle();
+
+    await gone(running, ben);
+    await settle();
+
+    expect(outputs(ada).filter((c) => c === 'saw:Ada,Ben')).toHaveLength(1);
+    // After the hook, the group is the one without the leaver.
+    expect(running.engine.getGroup(idOf(ada))).toEqual(
+      expectedGroup(groupId, ada, [[ada, 'Ada']]),
+    );
+    expect(lastGroup(ada)).toEqual(expectedGroup(groupId, ada, [[ada, 'Ada']]));
+    expect(running.errors).toEqual([]);
+  });
+
+  it('survives a leave hook that leaves the group itself, telling the others once', async () => {
+    const running = await boot(LEAVE_LEAVES_SOURCE);
+    const { ada, ben, groupId } = await pairInGroup(running);
+    await settle();
+    const before = count(ada, 'group:update');
+
+    await gone(running, ben);
+    await settle();
+
+    const remaining = expectedGroup(groupId, ada, [[ada, 'Ada']]);
+    expect(groupUpdates(ada).slice(before)).toEqual([remaining]);
+    expect(running.engine.getGroup(idOf(ada))).toEqual(remaining);
+    expect(running.errors).toEqual([]);
+  });
+});
+
+describe('a group and a reconnect grace', () => {
+  const LONG_GRACE = 40;
+  const SHORT_GRACE = 3;
+  const PULSE_MS = 5;
+
+  it('keeps a dropped member in the group and tells the others nothing', async () => {
+    const running = await boot(false, { reconnectGracePulses: LONG_GRACE, pulseMs: PULSE_MS });
+    const { ada, ben, groupId } = await pairInGroup(running);
+    await settle();
+    const before = ada.received.length;
+
+    ben.close();
+    const pulse = running.engine.getPulseCount() + 3;
+    await waitFor('a few pulses', () => running.engine.getPulseCount() >= pulse);
+
+    expect(running.engine.getGroup(idOf(ada))).toEqual(
+      expectedGroup(groupId, ada, [
+        [ada, 'Ada'],
+        [ben, 'Ben'],
+      ]),
+    );
+    expect(ada.received.slice(before)).toEqual([]);
+  });
+
+  it('sends the takeover connection the group right after its player:stats', async () => {
+    const running = await boot(false, { reconnectGracePulses: LONG_GRACE, pulseMs: PULSE_MS });
+    const { ada, ben, groupId } = await pairInGroup(running);
+    const benId = idOf(ben);
+    await settle();
+    const before = ada.received.length;
+
+    ben.close();
+    const resumed = await joinGame(running, 'Ben', benId);
+    await settle();
+
+    const whole = expectedGroup(groupId, ada, [
+      [ada, 'Ada'],
+      [ben, 'Ben'],
+    ]);
+    expect(groupUpdates(resumed)).toEqual([whole]);
+    const order = types(resumed);
+    expect(order.indexOf('group:update')).toBe(order.indexOf('player:stats') + 1);
+    expect(running.engine.getGroup(benId)).toEqual(whole);
+    // Nobody else was told anything: the member never left.
+    expect(ada.received.slice(before)).toEqual([]);
+  });
+
+  it('removes a member whose hold expires, and tells the others', async () => {
+    const running = await boot(false, { reconnectGracePulses: SHORT_GRACE, pulseMs: PULSE_MS });
+    const { ada, ben, groupId } = await pairInGroup(running);
+    const benId = idOf(ben);
+    await settle();
+    const before = count(ada, 'group:update');
+
+    ben.close();
+    await waitFor('the hold to expire', () => running.engine.getPlayer(benId) === undefined);
+    await settle();
+
+    const remaining = expectedGroup(groupId, ada, [[ada, 'Ada']]);
+    expect(groupUpdates(ada).slice(before)).toEqual([remaining]);
+    expect(running.engine.getGroup(idOf(ada))).toEqual(remaining);
+    expect(running.errors).toEqual([]);
+  });
+});
+
+describe('a group and a restart', () => {
+  it('keeps no group across stop and start, and a rejoining player is told null', async () => {
+    const running = await boot();
+    const { ada, ben, groupId } = await pairInGroup(running);
+    const adaId = idOf(ada);
+    await settle();
+
+    await running.engine.stop();
+    ada.close();
+    ben.close();
+    await running.engine.start();
+
+    const again = await joinGame(running, 'Ada');
+    await settle();
+    expect(running.engine.getGroup(idOf(again))).toBeUndefined();
+    expect(groupUpdates(again)).toEqual([null]);
+    expect(running.engine.getGroup(adaId)).toBeUndefined();
+
+    const fresh = await joinGame(running, 'Cat');
+    expect(running.engine.joinGroup(idOf(fresh), groupId)).toEqual({ status: 'no-group' });
+    expect(running.engine.setGroupLeader(groupId, idOf(fresh))).toEqual({ status: 'no-group' });
   });
 });
 

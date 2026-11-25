@@ -205,10 +205,14 @@ export interface IEngineAPI {
   // effect immediately, including from inside a hook, since no step is in
   // progress for it to wait on — like removeCharacter. Every member whose
   // view a change affects is sent the whole group on group:update, and a
-  // player who leaves is sent null. Groups live in memory: they survive a
-  // reconnection within the grace period and never a restart. Ids, not
-  // names: these are calls from world code, and resolving a name a player
-  // typed is matchByName's job over getPlayers().
+  // player who leaves through leaveGroup is sent null. A member whose session
+  // ends is removed after the world's onPlayerLeave, so that hook can still
+  // read the group, and the members left are told; a member held for
+  // reconnection stays in it. Groups live in memory: they survive a
+  // reconnection within the grace period, and a stopped engine keeps none,
+  // so they never survive a restart. Ids, not names: these are calls from
+  // world code, and resolving a name a player typed is matchByName's job
+  // over getPlayers().
 
   // Undefined for a player who is not connected and for one in no group.
   // Members come in join order, and a member held for reconnection is still
