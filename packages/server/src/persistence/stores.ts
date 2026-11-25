@@ -1,4 +1,4 @@
-import type { JsonValue } from '@mudloom/shared';
+import type { ItemPlace, JsonObject, JsonValue } from '@mudloom/shared';
 
 // What the engine needs from persistence, and the whole of it. The engine
 // declares this and is handed an implementation, exactly as it declares its
@@ -20,9 +20,9 @@ import type { JsonValue } from '@mudloom/shared';
 // implementation beside game/ waits for nothing — its driver is synchronous, so
 // the promise is already resolved when it is handed back — and making one method
 // synchronous because today's driver happens to be would shut the door on the
-// one with a network in the middle. Eleven asynchronous methods is what the swap
-// costs, and it is what lets IEngineAPI stay synchronous through a change of
-// database engine.
+// one with a network in the middle. Thirteen asynchronous methods is what the
+// swap costs, and it is what lets IEngineAPI stay synchronous through a change
+// of database engine.
 
 // A player as stored: who they are, and where they were when the server last
 // heard from them. Nothing about a run appears here — a connection and the room
@@ -63,14 +63,23 @@ export interface IStoredPlayerValue {
   value: JsonValue;
 }
 
-// Where an item instance is: standing in a room, or carried by a player. A union
-// rather than a room id beside a player id, because an instance is in exactly
-// one of the two places and a shape with both fields would be free to say
-// otherwise — or neither.
-export type ItemHolder = { kind: 'room'; id: string } | { kind: 'player'; id: string };
+// Where an item instance is, as stored: the contract's ItemPlace under the name
+// this file has always used for it. An alias and not a second declaration,
+// because createItem and destroyItem take a place from world code and the engine
+// hands that same value to insert() and setHolder() — two shapes that merely
+// agreed today would be free to drift apart, and a row could then record a place
+// the world had never been able to name. Shared rather than server-owned on the
+// strength of that one use: the client never sees a stored row, but world code
+// does have to spell where an item goes.
+export type ItemHolder = ItemPlace;
 
 // One particular object in the world, as stored.
 export interface IStoredItem {
+  // Unlike a player's, not always the store's to mint. An instance seeded at
+  // load gets its id from create(), the way a player does; one made while the
+  // world runs arrives through insert() with an id the engine already chose.
+  // Either way it is an opaque string the engine only compares, so who minted it
+  // changes nothing about how it is read.
   id: string;
   // The definition in game/ this instance was made from. The name of something
   // authored, not of another row: prototypes are never stored, so nothing here
@@ -78,11 +87,22 @@ export interface IStoredItem {
   // under.
   prototypeId: string;
   holder: ItemHolder;
+  // Every value the world keeps on this instance, as one object under the
+  // world's own keys. Whole and on the row, unlike a player's values, because
+  // an instance's values only ever travel with it: they are read with the row at
+  // load, written as a whole by setData(), and gone with the row on delete(). An
+  // instance nobody has set anything on carries an empty object, never a missing
+  // field, so a reader has one shape to handle.
+  data: JsonObject;
 }
 
+// data is required here too, although a new instance always starts without
+// values: an explicit {} is what the row records, and a field the caller could
+// leave out is one an implementation would have to invent a default for.
 export interface INewItem {
   prototypeId: string;
   holder: ItemHolder;
+  data: JsonObject;
 }
 
 export interface IPlayerStore {
@@ -131,15 +151,36 @@ export interface IItemStore {
   // holder for becomes in-memory state, and what it does not is deleted.
   listAll(): Promise<readonly IStoredItem[]>;
 
+  // Stores an instance that has no id yet, and answers the row with the id the
+  // store minted — the counterpart of IPlayerStore.create, and what seeding at
+  // load uses, which is async already and can wait for the answer.
   create(item: INewItem): Promise<IStoredItem>;
+
+  // Stores an instance whose id the caller has already minted, and answers
+  // nothing. Here beside create() because IEngineAPI is synchronous: a
+  // createItem called from a command has to hand the new item back on the spot,
+  // and cannot wait for a store to tell it what the item is called. So the
+  // engine mints the id with randomUUID, puts the item in the world, and this
+  // only records the row — a write-through like setHolder, with no outcome left
+  // for the engine to react to.
+  insert(item: IStoredItem): Promise<void>;
 
   // Who holds it now — the one write that a take and a drop both are.
   setHolder(itemId: string, holder: ItemHolder): Promise<void>;
 
-  // Removes one instance for good. This is reconciliation's answer to an
-  // instance whose prototype or whose room the world no longer has: the object
-  // has nowhere left to be, and a row nothing can point at is worse than none.
+  // Removes one instance for good. It is the write behind destroyItem, and also
+  // reconciliation's answer to an instance whose prototype or whose room the
+  // world no longer has: the object has nowhere left to be, and a row nothing
+  // can point at is worse than none. Its values go with it, being part of it.
   delete(itemId: string): Promise<void>;
+
+  // Makes this the whole of the instance's values, replacing whatever was there:
+  // the engine holds the complete bag in memory and writes it as one, so there
+  // is no merge for an implementation to get wrong. Nothing is answered, for the
+  // reason setHolder answers nothing, and an id that matches nothing updates
+  // nothing — an instance destroyed after this write was queued has no row left
+  // for it to land on, and none should be made.
+  setData(itemId: string, data: JsonObject): Promise<void>;
 }
 
 // The pair, as GameEngineConfig takes them, with the two calls that bracket a

@@ -51,6 +51,7 @@ describe('Item', () => {
       id: 'instance-1',
       prototypeId: 'sword',
       holder: { kind: 'room', id: 'dark-cave' },
+      data: {},
     };
 
     const item = new Item(stored, proto);

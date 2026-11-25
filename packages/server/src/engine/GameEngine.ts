@@ -1,17 +1,22 @@
+import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { clearInterval, setInterval } from 'node:timers';
 
 import type {
   ChatMessage,
+  CreateItemResult,
+  DestroyItemResult,
   DropResult,
   GameOutput,
   ICommandDef,
   IEngineAPI,
+  IItemDef,
   IItemPublic,
   InteractResult,
   IPlayerPublic,
   IRoomState,
   IStat,
+  ItemPlace,
   JsonValue,
   MoveOptions,
   MoveResult,
@@ -39,7 +44,7 @@ import { consoleLogger } from '../logging/logger.js';
 import { ConnectionHandler } from '../net/ConnectionHandler.js';
 import type { ITransport, ITransportHost } from '../net/transport.js';
 import { toFrozenJson } from '../persistence/json-value.js';
-import type { IStores } from '../persistence/stores.js';
+import type { IStoredItem, IStores } from '../persistence/stores.js';
 import { WriteQueue } from '../persistence/WriteQueue.js';
 import { findCharacterIn } from '../world/characters.js';
 import { resolveDirection } from '../world/directions.js';
@@ -269,6 +274,26 @@ export class GameEngine implements IEngineAPI {
   // the pair here has nothing to add, and a store slower than the flush interval
   // holds at most one waiting write per key instead of a growing backlog.
   private readonly pendingValueWrites = new Map<string, Set<string>>();
+  // The item instances whose values changed in memory since they were last
+  // handed to the queue, or whose write failed, keyed by instance id. The marks
+  // dirtyValues keeps for a player, kept per instance rather than per key because
+  // the store writes an instance's values as one bag. The Item itself is held
+  // and not only its id, because the write reads the bag off the instance and
+  // nothing here can find an instance by id without knowing where it stands.
+  private readonly dirtyItems = new Map<string, Item>();
+  // The instances with a write already in the queue, by id, for the reason
+  // pendingValueWrites exists: that write reads the latest bag when its turn
+  // comes, so a store slower than the flush interval holds at most one waiting
+  // write per instance. Mapped to the Item the write was queued for, so the
+  // write can tell that a load has since replaced the instance and its mark.
+  private readonly pendingItemWrites = new Map<string, Item>();
+  // The instances destroyItem has removed. A write already queued for one, or
+  // one that failed while the destroy happened, must not land after the delete
+  // or mark the instance dirty again. Keyed by the object and held weakly, so
+  // an entry lasts exactly as long as the queued writes that still hold the
+  // instance and the set never grows with every item a world has ever
+  // destroyed.
+  private readonly destroyedItems = new WeakSet<Item>();
 
   constructor(config: GameEngineConfig) {
     this.name = config.name;
@@ -494,6 +519,14 @@ export class GameEngine implements IEngineAPI {
   private async loadItemInstances(): Promise<void> {
     const stored = await this.stores.items.listAll();
 
+    // Both together, for loadPlayerValues' reason: a mark left from before
+    // describes an instance this load is about to replace. Clearing the pending
+    // ones is also what tells a write still queued for one of those instances
+    // that it has been overtaken, since what this load read is what storage
+    // holds.
+    this.dirtyItems.clear();
+    this.pendingItemWrites.clear();
+
     // Which prototypes have any instance at all, floor or inventory. Seeding
     // reads this and not a per-room count, because that is the rule: a
     // prototype with one surviving instance anywhere seeds nothing, which is
@@ -525,13 +558,14 @@ export class GameEngine implements IEngineAPI {
           deletedForRoom += 1;
           continue;
         }
-        room.addItem(new Item(row, proto));
+        room.addItem(this.toLoadedItem(row, proto));
       } else {
+        const item = this.toLoadedItem(row, proto);
         const inventory = this.offlineInventories.get(row.holder.id);
         if (inventory === undefined) {
-          this.offlineInventories.set(row.holder.id, [new Item(row, proto)]);
+          this.offlineInventories.set(row.holder.id, [item]);
         } else {
-          inventory.push(new Item(row, proto));
+          inventory.push(item);
         }
       }
 
@@ -565,6 +599,7 @@ export class GameEngine implements IEngineAPI {
         const created = await this.stores.items.create({
           prototypeId: proto.id,
           holder: { kind: 'room', id: roomId },
+          data: {},
         });
         room.addItem(new Item(created, proto));
         seeded += 1;
@@ -595,6 +630,49 @@ export class GameEngine implements IEngineAPI {
         instances: seeded,
       });
     }
+  }
+
+  // A surviving row as an instance in memory, its values checked on
+  // loadPlayerValues' terms: the row may have been written by an older version
+  // of this code, by hand, or by a store that is not the one beside game/. One
+  // value the engine refuses costs that value, and a bag that is not an object
+  // at all costs the bag, never the boot — the instance is still a perfectly
+  // good sword, and a world seeing a key as never set is the smaller harm.
+  //
+  // Each value is checked on its own rather than the bag as one, because that
+  // is how they were accepted: setItemValue bounds every value at 64 KiB, so a
+  // bag holding several large ones can weigh more than that in total and still
+  // be exactly what the world was allowed to keep.
+  private toLoadedItem(row: IStoredItem, proto: IItemDef): Item {
+    const bag: unknown = row.data;
+    if (typeof bag !== 'object' || bag === null || Array.isArray(bag)) {
+      this.logger.error('Ignored the stored values of an item instance: they are not an object', {
+        world: this.name,
+        item: row.id,
+        prototype: row.prototypeId,
+      });
+      return new Item({ ...row, data: {} }, proto);
+    }
+
+    const kept: [string, JsonValue][] = [];
+    for (const [key, value] of Object.entries(bag)) {
+      const frozen = toFrozenJson(value);
+      if (frozen === undefined) {
+        this.logger.error('Skipped a stored item value the engine refuses to hold', {
+          world: this.name,
+          item: row.id,
+          prototype: row.prototypeId,
+          key,
+        });
+        continue;
+      }
+
+      kept.push([key, frozen]);
+    }
+
+    // fromEntries defines each property rather than assigning it, so a key
+    // named __proto__ stays an ordinary entry on its way into the instance.
+    return new Item({ ...row, data: Object.fromEntries(kept) }, proto);
   }
 
   // The one read of the stored values a run makes; from here on memory is the
@@ -979,10 +1057,10 @@ export class GameEngine implements IEngineAPI {
     // next start() would open by moving the last run's ghosts.
     this.scheduledMoves.length = 0;
 
-    // Every value still unsaved, on the last turn the queue will accept it. Here
-    // and not beside the timer at the top, because ending the held sessions and
-    // closing the transports ran every leave hook above, and any of them may have
-    // set a value.
+    // Every value still unsaved, a player's or an item's, on the last turn the
+    // queue will accept it. Here and not beside the timer at the top, because
+    // ending the held sessions and closing the transports ran every leave hook
+    // above, and any of them may have set a value.
     this.flushDirtyValues();
 
     // Drained here, after everything above that could still add to it and before
@@ -993,11 +1071,14 @@ export class GameEngine implements IEngineAPI {
     // the close would fail every write it was holding.
     await this.writes?.stop();
     // Emptied the moment the drain is over. A write offered to a stopped queue is
-    // dropped without its run ever firing, so the pair it marked would otherwise
-    // stay pending into the next run and silently block that key's writes there.
-    // The dirty marks go too: nothing is left to write them to in this run.
+    // dropped without its run ever firing, so the pair or the instance it marked
+    // would otherwise stay pending into the next run and silently block its
+    // writes there. The dirty marks go too: nothing is left to write them to in
+    // this run.
     this.pendingValueWrites.clear();
     this.dirtyValues.clear();
+    this.pendingItemWrites.clear();
+    this.dirtyItems.clear();
     this.writes = undefined;
 
     // Closed like a transport, and a failure treated like one: reported and
@@ -1645,15 +1726,16 @@ export class GameEngine implements IEngineAPI {
     return { status: 'interacted', character: character.toPublic() };
   }
 
-  // The three below stand on the mirror loadItemInstances dealt out — floor
+  // The five below stand on the mirror loadItemInstances dealt out — floor
   // instances to their rooms, carried ones to the sessions and to the offline
   // keeping — and every question they answer is a memory read: nothing here
-  // ever asks the store where anything is. Two of them also change that
-  // mirror, and they change it in relocate's order — memory first, then the
-  // row behind it handed to the queue, then the people who can see the
-  // difference told. The store is written through and never read back, which
-  // is what lets these stay synchronous by contract like everything else on
-  // IEngineAPI.
+  // ever asks the store where anything is. Four of them also change that
+  // mirror — a take and a drop by moving an instance, a create and a destroy by
+  // adding or removing one — and they change it in relocate's order: memory
+  // first, then the row behind it handed to the queue, then the people who can
+  // see the difference told. None of them runs a hook. The store is written
+  // through and never read back, which is what lets these stay synchronous by
+  // contract like everything else on IEngineAPI.
 
   getInventory(playerId: string): IItemPublic[] | undefined {
     // Undefined for a player who is gone, a list for one who is here — the
@@ -1813,6 +1895,262 @@ export class GameEngine implements IEngineAPI {
     return { status: 'dropped', item: item.toPublic() };
   }
 
+  // Ids rather than names on both of these, because the caller is world code
+  // and not a player: a command or a hook already holds the room, the player
+  // or the instance it means, so there is no name to match and no list owed
+  // back on a miss.
+  //
+  // An engine that is not started answers no-place for a room as well as for a
+  // player, although its rooms are loaded and one could be found. Nothing it
+  // made there would be stored — the queue is per run and does not exist yet —
+  // so the item would be real until the next boot and then gone, which is a
+  // promise this method would be breaking rather than keeping.
+  createItem(prototypeId: string, place: ItemPlace): CreateItemResult {
+    // Checked at runtime because world files are type-stripped: the signature
+    // promises a string, and nothing has verified that by the time this runs.
+    const proto =
+      typeof prototypeId === 'string' ? this.world.getItemPrototype(prototypeId) : undefined;
+    if (proto === undefined) {
+      return { status: 'no-prototype' };
+    }
+
+    // Both read into locals and both required. The queue is what makes the
+    // item outlive the run, and stop() empties it before it lets go of the
+    // session index, so for the length of the stores' close there is an index
+    // with no queue behind it; anything made in that window would be told to
+    // the room and never written.
+    const connections = this.connections;
+    const writes = this.writes;
+    if (connections === undefined || writes === undefined) {
+      return { status: 'no-place' };
+    }
+
+    const target = this.resolveItemPlace(place, connections);
+    if (target === undefined) {
+      return { status: 'no-place' };
+    }
+
+    // Minted here and not by the store, which is the whole reason insert()
+    // exists beside create(): this method is synchronous and has to hand the
+    // instance back now, so it cannot wait for a store to say what the
+    // instance is called. The holder is rebuilt from what was resolved rather
+    // than passed through, so the row records the place the engine checked
+    // and not whatever else the caller's object happened to carry.
+    const holder: ItemPlace =
+      target.kind === 'room'
+        ? { kind: 'room', id: target.room.id }
+        : { kind: 'player', id: target.player.id };
+    // No values yet: an instance starts with none, and the row says so with an
+    // explicit empty bag for setData to replace later.
+    const stored: IStoredItem = { id: randomUUID(), prototypeId: proto.id, holder, data: {} };
+    const item = new Item(stored, proto);
+
+    if (target.kind === 'room') {
+      target.room.addItem(item);
+    } else {
+      target.player.addItem(item);
+    }
+
+    // Queued rather than awaited, for takeItem's reason, and at the same cost
+    // when it fails: logged with these ids, and the instance lives in memory
+    // only until the next start.
+    writes.enqueue(
+      'items.insert',
+      { item: stored.id, prototype: proto.id, [holder.kind]: holder.id },
+      async () => {
+        await this.stores.items.insert(stored);
+      },
+    );
+
+    this.notifyItemPlace(target, connections);
+
+    return { status: 'created', item: item.toPublic() };
+  }
+
+  // Removes one instance for good: from memory now, from the store when its
+  // turn in the queue comes. The queue is serial, so a create and a destroy of
+  // the same instance in one turn queue an insert and then a delete, and leave
+  // no row behind — the order they were asked for is the order they land in.
+  //
+  // What a destroy does not do is make a prototype gone. loadItemInstances
+  // seeds every prototype that declares spawn and has no instance anywhere, so
+  // destroying the last instance of one of those puts a fresh one back in its
+  // spawn rooms at the next boot. That is the seeding rule working as written,
+  // and the contract says so where a creator reads it.
+  destroyItem(place: ItemPlace, itemId: string): DestroyItemResult {
+    // The same two locals and the same answer as createItem, for its reason:
+    // with no queue, the delete would never be written and the instance would
+    // be back at the next boot.
+    const connections = this.connections;
+    const writes = this.writes;
+    if (connections === undefined || writes === undefined) {
+      return { status: 'no-place' };
+    }
+
+    const target = this.resolveItemPlace(place, connections);
+    if (target === undefined) {
+      return { status: 'no-place' };
+    }
+
+    const item = this.findItemAt(target, itemId);
+    if (item === undefined) {
+      return { status: 'not-found' };
+    }
+
+    if (target.kind === 'room') {
+      target.room.removeItem(item.id);
+    } else {
+      target.player.removeItem(item.id);
+    }
+
+    // Its values go with it. The dirty mark is dropped so no flush ever queues
+    // a write for an instance that is gone, and the instance is recorded as
+    // destroyed for a write that was queued already — or is in flight — when
+    // this ran: the delete below lands after it in the queue, and that write
+    // has to know to stand aside rather than mark the instance dirty again.
+    this.dirtyItems.delete(item.id);
+    this.destroyedItems.add(item);
+
+    writes.enqueue('items.delete', { item: item.id, prototype: item.protoId }, async () => {
+      await this.stores.items.delete(item.id);
+    });
+
+    this.notifyItemPlace(target, connections);
+
+    return { status: 'destroyed', item: item.toPublic() };
+  }
+
+  // The room or the connected player a place from world code names, or
+  // undefined when it names neither — one way to be absent, so a nullable.
+  // Checked field by field because world files are type-stripped: the union
+  // the signature promises has been verified by nothing, and a null, a kind
+  // the contract does not have or an id that is not a string has to come back
+  // as no-place rather than as a throw out of somebody's command.
+  //
+  // A player only through the session index, which is what makes an offline
+  // player no-place: their pack sits in the offline keeping until they join,
+  // and nobody could be told of a change made to it. A player held for a
+  // reconnection is still in the index, and is reached like anyone present.
+  private resolveItemPlace(
+    place: ItemPlace,
+    connections: ConnectionHandler,
+  ): { kind: 'room'; room: Room } | { kind: 'player'; player: Player } | undefined {
+    const candidate: unknown = place;
+    if (
+      typeof candidate !== 'object' ||
+      candidate === null ||
+      !('kind' in candidate) ||
+      !('id' in candidate)
+    ) {
+      return undefined;
+    }
+
+    const { kind, id } = candidate;
+    if (typeof id !== 'string') {
+      return undefined;
+    }
+
+    if (kind === 'room') {
+      const room = this.world.getRoom(id);
+      return room === undefined ? undefined : { kind: 'room', room };
+    }
+    if (kind === 'player') {
+      const player = connections.getPlayer(id);
+      return player === undefined ? undefined : { kind: 'player', player };
+    }
+    return undefined;
+  }
+
+  // The instance with this id among what a resolved place holds, or undefined.
+  // By id and by strict equality, so an id that is not a string — the runtime
+  // check these signatures need — is simply one that matches nothing.
+  private findItemAt(
+    target: { kind: 'room'; room: Room } | { kind: 'player'; player: Player },
+    itemId: string,
+  ): Item | undefined {
+    const held = target.kind === 'room' ? target.room.getItems() : target.player.getItems();
+    return held.find((candidate) => candidate.id === itemId);
+  }
+
+  // What a create and a destroy both owe the people who can see the change,
+  // and the same two messages takeItem and dropItem send for their halves: the
+  // room's state to everyone standing in it, or the whole inventory to the
+  // player alone — what somebody carries is theirs to see.
+  private notifyItemPlace(
+    target: { kind: 'room'; room: Room } | { kind: 'player'; player: Player },
+    connections: ConnectionHandler,
+  ): void {
+    if (target.kind === 'room') {
+      connections.sendToRoom(target.room.id, {
+        type: 'room:update',
+        data: connections.stateOf(target.room),
+      });
+    } else {
+      connections.deliver(target.player, {
+        type: 'inventory:update',
+        data: target.player.getItems().map((carried) => carried.toPublic()),
+      });
+    }
+  }
+
+  // Values on an instance, addressed as destroyItem addresses one and answered
+  // from the Item itself, so wherever a take or a drop has carried it the
+  // values are already there. The frozen value itself, as getPlayerValue hands
+  // one out. An engine that is not started answers undefined, room places
+  // included: resolveItemPlace stands on the session index, and every method
+  // that writes to an instance refuses there, so a reader answering for a room
+  // would be the one route reaching a place none of the others can.
+  getItemValue(place: ItemPlace, itemId: string, key: string): JsonValue | undefined {
+    const connections = this.connections;
+    if (connections === undefined) {
+      return undefined;
+    }
+
+    const target = this.resolveItemPlace(place, connections);
+    if (target === undefined) {
+      return undefined;
+    }
+
+    return this.findItemAt(target, itemId)?.getValue(key);
+  }
+
+  // setPlayerValue's checks in setPlayerValue's order, and for its reason:
+  // world files are type-stripped. Memory changes now and the instance is
+  // marked, and the next flush writes its whole bag. Nobody is told, because
+  // values never reach a client. A queue is not required here, unlike
+  // createItem: a set made while there is none stays marked, and the mark is
+  // what the next flush reads.
+  setItemValue(place: ItemPlace, itemId: string, key: string, value: JsonValue): SetValueResult {
+    const connections = this.connections;
+    if (connections === undefined) {
+      return { status: 'no-target' };
+    }
+
+    const target = this.resolveItemPlace(place, connections);
+    if (target === undefined) {
+      return { status: 'no-target' };
+    }
+
+    const item = this.findItemAt(target, itemId);
+    if (item === undefined) {
+      return { status: 'no-target' };
+    }
+
+    if (typeof key !== 'string' || key.trim() === '') {
+      return { status: 'invalid-key' };
+    }
+
+    const frozen = toFrozenJson(value);
+    if (frozen === undefined) {
+      return { status: 'invalid-value' };
+    }
+
+    item.setValue(key, frozen);
+    this.dirtyItems.set(item.id, item);
+
+    return { status: 'set' };
+  }
+
   // Answered from memory, and the frozen value itself rather than a copy: a
   // world cannot change it by mutating what it read, so there is nothing a copy
   // would protect.
@@ -1855,12 +2193,14 @@ export class GameEngine implements IEngineAPI {
     return { status: 'set' };
   }
 
-  // Every player's unsaved values: the autosave's whole body, and the last thing
-  // stop() does before the queue drains.
+  // Every unsaved value, every player's and every item instance's: the
+  // autosave's whole body, and the last thing stop() does before the queue
+  // drains.
   private flushDirtyValues(): void {
     for (const playerId of this.dirtyValues.keys()) {
       this.flushPlayerValues(playerId);
     }
+    this.flushItemValues();
   }
 
   // Moves one player's dirty pairs into the queue. With no queue they stay
@@ -1938,6 +2278,73 @@ export class GameEngine implements IEngineAPI {
     if (pendingKeys?.size === 0) {
       this.pendingValueWrites.delete(playerId);
     }
+  }
+
+  // Moves every dirty instance into the queue, on flushPlayerValues' terms:
+  // with no queue the marks stay, since consuming them would be losing the
+  // record that those bags are unsaved.
+  private flushItemValues(): void {
+    if (this.writes === undefined) {
+      return;
+    }
+
+    const items = [...this.dirtyItems.values()];
+    this.dirtyItems.clear();
+    for (const item of items) {
+      this.queueItemValueWrite(item);
+    }
+  }
+
+  // Hands the queue one write for this instance unless one is already waiting:
+  // queueValueWrite's design, with the whole bag as the unit instead of a key.
+  private queueItemValueWrite(item: Item): void {
+    const writes = this.writes;
+    if (writes === undefined) {
+      return;
+    }
+
+    if (this.pendingItemWrites.has(item.id)) {
+      return;
+    }
+    this.pendingItemWrites.set(item.id, item);
+
+    writes.enqueue('items.setData', { item: item.id, prototype: item.protoId }, async () => {
+      // A mark that is gone, or that now names another object, means a load
+      // replaced this instance after the write was queued, and what that load
+      // read is what storage already holds — this bag would put storage ahead
+      // of memory.
+      if (this.pendingItemWrites.get(item.id) !== item) {
+        return;
+      }
+      // Off before the bag is read and before the store is awaited, for
+      // queueValueWrite's reason: a set landing during that await has changed
+      // something this write may not carry.
+      this.pendingItemWrites.delete(item.id);
+
+      // An instance destroyed after this write was queued still has its row
+      // here, because its delete was queued behind this write. Nothing would be
+      // resurrected by writing — setData is an update and never makes a row,
+      // and the delete lands right after — but the write is skipped anyway:
+      // the world has let go of this instance, and a write that the queue is
+      // about to undo is a store round trip spent on nothing.
+      if (this.destroyedItems.has(item)) {
+        return;
+      }
+
+      try {
+        await this.stores.items.setData(item.id, item.valuesAsObject());
+      } catch (error) {
+        // Marked again for the next flush, exactly as a player value is, unless
+        // the instance was destroyed while this write was in flight: a mark on
+        // it would only queue another write for a row that is gone.
+        if (!this.destroyedItems.has(item)) {
+          this.dirtyItems.set(item.id, item);
+        }
+
+        // Rethrown so the queue reports it like any other failed write.
+        throw error;
+      }
+    });
   }
 
   // Asks nothing of the connections, because a character exists whether or not

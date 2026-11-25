@@ -1,5 +1,6 @@
 import type { ICommandDef } from '@mudloom/shared';
 
+import { readWielded } from '../behaviour/equipment.ts';
 import { readVitals } from '../behaviour/vitals.ts';
 
 // Who you are and how you are holding up, in words. A client that can draw a
@@ -10,7 +11,7 @@ const score: ICommandDef = {
   // No alias. `s` is south's, and anything longer saves a player a letter or two
   // on a word they type now and then, at the price of a name no other command
   // can claim afterwards.
-  description: 'Show your name and health.',
+  description: 'Show your name, health and weapon.',
   usage: 'score',
   // _args rather than a dropped parameter: score takes none, and the underscore
   // is what says the arguments were considered instead of forgotten.
@@ -37,9 +38,18 @@ const score: ICommandDef = {
       return;
     }
 
+    // Through readWielded, so a blade that is no longer in the pack reads as
+    // the empty hand a fight would treat it as, and the two never disagree.
+    // Said either way, since an empty hand is an answer and a missing line
+    // would look like something forgotten.
+    const wielded = readWielded(playerId, engine);
+    const weapon = wielded === undefined ? 'nothing' : wielded.item.name;
+
     engine.sendTo(playerId, {
       type: 'narrative',
-      content: `${player.username}\nHealth: ${vitals.health}/${vitals.maxHealth}`,
+      content:
+        `${player.username}\nHealth: ${vitals.health}/${vitals.maxHealth}` +
+        `\nWielding: ${weapon}`,
     });
 
     // No provoke, for the reason inventory has none: taking stock of yourself is
