@@ -1,5 +1,5 @@
 import type { ICommandDef } from './commands.js';
-import type { IEnemyPublic, IItemPublic, INPCPublic, IPlayerPublic, IRoomState, IStat } from './entities.js';
+import type { IEnemyPublic, IItemPublic, INPCPublic, IPlayerPublic, IRoomState, IStat, ItemPlace } from './entities.js';
 import type { ChatMessage, GameOutput } from './events.js';
 import type { JsonValue, SetValueResult } from './values.js';
 
@@ -97,6 +97,24 @@ export type DropResult =
   | { status: 'no-player' }
   | { status: 'broken-world' };
 
+// What became of an attempted createItem. no-prototype is an id that names
+// no item definition in this world; no-place is a room id the world does not
+// declare, or a player who is not connected — an offline player's pack
+// cannot be reached through this. Ids, not names: these are calls from world
+// code, not text a player typed, so the failures carry nothing to list back.
+export type CreateItemResult =
+  | { status: 'created'; item: IItemPublic }
+  | { status: 'no-prototype' }
+  | { status: 'no-place' };
+
+// What became of an attempted destroyItem. no-place means what it means on
+// CreateItemResult; not-found is a place that exists but holds no instance
+// with that id. Ids again, so nothing is carried back.
+export type DestroyItemResult =
+  | { status: 'destroyed'; item: IItemPublic }
+  | { status: 'not-found' }
+  | { status: 'no-place' };
+
 // What became of an attempted setPlayerStats or setCharacterStats. no-target
 // is a player who is not connected, or a character id the world does not
 // have; invalid-stats is a list the engine refused, and nothing was
@@ -192,6 +210,19 @@ export interface IEngineAPI {
   // the player is carrying rather than what the room holds, then moving
   // the instance back.
   dropItem(playerId: string, target: string): DropResult;
+
+  // createItem makes a new instance of a prototype at a place, with an id the
+  // engine mints; the instance is stored and survives a restart. destroyItem
+  // removes one instance for good. Both take effect immediately, including
+  // from inside a hook: like removeCharacter, there is no step in progress to
+  // wait on. Clients that can see the change are sent the updated room or the
+  // player's inventory.
+  //
+  // A prototype that declares spawn and has no instance anywhere is seeded
+  // again at the next boot, so a prototype meant to be consumed or dropped as
+  // loot should not declare spawn.
+  createItem(prototypeId: string, place: ItemPlace): CreateItemResult;
+  destroyItem(place: ItemPlace, itemId: string): DestroyItemResult;
 
   // Values are opaque to the engine: the world keys and shapes them, and no
   // key carries any meaning here. Undefined for a player who is not

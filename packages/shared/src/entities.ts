@@ -151,6 +151,11 @@ export interface IItemPublic extends IEntityBase {
   protoId: string;
 }
 
+// Where an item instance is: on the floor of a room, by room id, or carried
+// by a player, by player id. A union because an instance is in exactly one
+// of the two places at any time.
+export type ItemPlace = { kind: 'room'; id: string } | { kind: 'player'; id: string };
+
 // ── World ────────────────────────────────────────────
 
 // The optional default export of a world.ts or world.js at the root of game/:

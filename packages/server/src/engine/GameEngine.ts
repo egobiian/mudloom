@@ -1,8 +1,11 @@
+import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { clearInterval, setInterval } from 'node:timers';
 
 import type {
   ChatMessage,
+  CreateItemResult,
+  DestroyItemResult,
   DropResult,
   GameOutput,
   ICommandDef,
@@ -12,6 +15,7 @@ import type {
   IPlayerPublic,
   IRoomState,
   IStat,
+  ItemPlace,
   JsonValue,
   MoveOptions,
   MoveResult,
@@ -39,7 +43,7 @@ import { consoleLogger } from '../logging/logger.js';
 import { ConnectionHandler } from '../net/ConnectionHandler.js';
 import type { ITransport, ITransportHost } from '../net/transport.js';
 import { toFrozenJson } from '../persistence/json-value.js';
-import type { IStores } from '../persistence/stores.js';
+import type { IStoredItem, IStores } from '../persistence/stores.js';
 import { WriteQueue } from '../persistence/WriteQueue.js';
 import { findCharacterIn } from '../world/characters.js';
 import { resolveDirection } from '../world/directions.js';
@@ -1645,15 +1649,16 @@ export class GameEngine implements IEngineAPI {
     return { status: 'interacted', character: character.toPublic() };
   }
 
-  // The three below stand on the mirror loadItemInstances dealt out — floor
+  // The five below stand on the mirror loadItemInstances dealt out — floor
   // instances to their rooms, carried ones to the sessions and to the offline
   // keeping — and every question they answer is a memory read: nothing here
-  // ever asks the store where anything is. Two of them also change that
-  // mirror, and they change it in relocate's order — memory first, then the
-  // row behind it handed to the queue, then the people who can see the
-  // difference told. The store is written through and never read back, which
-  // is what lets these stay synchronous by contract like everything else on
-  // IEngineAPI.
+  // ever asks the store where anything is. Four of them also change that
+  // mirror — a take and a drop by moving an instance, a create and a destroy by
+  // adding or removing one — and they change it in relocate's order: memory
+  // first, then the row behind it handed to the queue, then the people who can
+  // see the difference told. None of them runs a hook. The store is written
+  // through and never read back, which is what lets these stay synchronous by
+  // contract like everything else on IEngineAPI.
 
   getInventory(playerId: string): IItemPublic[] | undefined {
     // Undefined for a player who is gone, a list for one who is here — the
@@ -1811,6 +1816,186 @@ export class GameEngine implements IEngineAPI {
     connections.sendToRoom(room.id, { type: 'room:update', data: connections.stateOf(room) });
 
     return { status: 'dropped', item: item.toPublic() };
+  }
+
+  // Ids rather than names on both of these, because the caller is world code
+  // and not a player: a command or a hook already holds the room, the player
+  // or the instance it means, so there is no name to match and no list owed
+  // back on a miss.
+  //
+  // An engine that is not started answers no-place for a room as well as for a
+  // player, although its rooms are loaded and one could be found. Nothing it
+  // made there would be stored — the queue is per run and does not exist yet —
+  // so the item would be real until the next boot and then gone, which is a
+  // promise this method would be breaking rather than keeping.
+  createItem(prototypeId: string, place: ItemPlace): CreateItemResult {
+    // Checked at runtime because world files are type-stripped: the signature
+    // promises a string, and nothing has verified that by the time this runs.
+    const proto =
+      typeof prototypeId === 'string' ? this.world.getItemPrototype(prototypeId) : undefined;
+    if (proto === undefined) {
+      return { status: 'no-prototype' };
+    }
+
+    // Both read into locals and both required. The queue is what makes the
+    // item outlive the run, and stop() empties it before it lets go of the
+    // session index, so for the length of the stores' close there is an index
+    // with no queue behind it; anything made in that window would be told to
+    // the room and never written.
+    const connections = this.connections;
+    const writes = this.writes;
+    if (connections === undefined || writes === undefined) {
+      return { status: 'no-place' };
+    }
+
+    const target = this.resolveItemPlace(place, connections);
+    if (target === undefined) {
+      return { status: 'no-place' };
+    }
+
+    // Minted here and not by the store, which is the whole reason insert()
+    // exists beside create(): this method is synchronous and has to hand the
+    // instance back now, so it cannot wait for a store to say what the
+    // instance is called. The holder is rebuilt from what was resolved rather
+    // than passed through, so the row records the place the engine checked
+    // and not whatever else the caller's object happened to carry.
+    const holder: ItemPlace =
+      target.kind === 'room'
+        ? { kind: 'room', id: target.room.id }
+        : { kind: 'player', id: target.player.id };
+    const stored: IStoredItem = { id: randomUUID(), prototypeId: proto.id, holder };
+    const item = new Item(stored, proto);
+
+    if (target.kind === 'room') {
+      target.room.addItem(item);
+    } else {
+      target.player.addItem(item);
+    }
+
+    // Queued rather than awaited, for takeItem's reason, and at the same cost
+    // when it fails: logged with these ids, and the instance lives in memory
+    // only until the next start.
+    writes.enqueue(
+      'items.insert',
+      { item: stored.id, prototype: proto.id, [holder.kind]: holder.id },
+      async () => {
+        await this.stores.items.insert(stored);
+      },
+    );
+
+    this.notifyItemPlace(target, connections);
+
+    return { status: 'created', item: item.toPublic() };
+  }
+
+  // Removes one instance for good: from memory now, from the store when its
+  // turn in the queue comes. The queue is serial, so a create and a destroy of
+  // the same instance in one turn queue an insert and then a delete, and leave
+  // no row behind — the order they were asked for is the order they land in.
+  //
+  // What a destroy does not do is make a prototype gone. loadItemInstances
+  // seeds every prototype that declares spawn and has no instance anywhere, so
+  // destroying the last instance of one of those puts a fresh one back in its
+  // spawn rooms at the next boot. That is the seeding rule working as written,
+  // and the contract says so where a creator reads it.
+  destroyItem(place: ItemPlace, itemId: string): DestroyItemResult {
+    // The same two locals and the same answer as createItem, for its reason:
+    // with no queue, the delete would never be written and the instance would
+    // be back at the next boot.
+    const connections = this.connections;
+    const writes = this.writes;
+    if (connections === undefined || writes === undefined) {
+      return { status: 'no-place' };
+    }
+
+    const target = this.resolveItemPlace(place, connections);
+    if (target === undefined) {
+      return { status: 'no-place' };
+    }
+
+    // By id and by strict equality, so an id that is not a string — the
+    // runtime check this signature needs — is simply one that matches nothing.
+    const held = target.kind === 'room' ? target.room.getItems() : target.player.getItems();
+    const item = held.find((candidate) => candidate.id === itemId);
+    if (item === undefined) {
+      return { status: 'not-found' };
+    }
+
+    if (target.kind === 'room') {
+      target.room.removeItem(item.id);
+    } else {
+      target.player.removeItem(item.id);
+    }
+
+    writes.enqueue('items.delete', { item: item.id, prototype: item.protoId }, async () => {
+      await this.stores.items.delete(item.id);
+    });
+
+    this.notifyItemPlace(target, connections);
+
+    return { status: 'destroyed', item: item.toPublic() };
+  }
+
+  // The room or the connected player a place from world code names, or
+  // undefined when it names neither — one way to be absent, so a nullable.
+  // Checked field by field because world files are type-stripped: the union
+  // the signature promises has been verified by nothing, and a null, a kind
+  // the contract does not have or an id that is not a string has to come back
+  // as no-place rather than as a throw out of somebody's command.
+  //
+  // A player only through the session index, which is what makes an offline
+  // player no-place: their pack sits in the offline keeping until they join,
+  // and nobody could be told of a change made to it. A player held for a
+  // reconnection is still in the index, and is reached like anyone present.
+  private resolveItemPlace(
+    place: ItemPlace,
+    connections: ConnectionHandler,
+  ): { kind: 'room'; room: Room } | { kind: 'player'; player: Player } | undefined {
+    const candidate: unknown = place;
+    if (
+      typeof candidate !== 'object' ||
+      candidate === null ||
+      !('kind' in candidate) ||
+      !('id' in candidate)
+    ) {
+      return undefined;
+    }
+
+    const { kind, id } = candidate;
+    if (typeof id !== 'string') {
+      return undefined;
+    }
+
+    if (kind === 'room') {
+      const room = this.world.getRoom(id);
+      return room === undefined ? undefined : { kind: 'room', room };
+    }
+    if (kind === 'player') {
+      const player = connections.getPlayer(id);
+      return player === undefined ? undefined : { kind: 'player', player };
+    }
+    return undefined;
+  }
+
+  // What a create and a destroy both owe the people who can see the change,
+  // and the same two messages takeItem and dropItem send for their halves: the
+  // room's state to everyone standing in it, or the whole inventory to the
+  // player alone — what somebody carries is theirs to see.
+  private notifyItemPlace(
+    target: { kind: 'room'; room: Room } | { kind: 'player'; player: Player },
+    connections: ConnectionHandler,
+  ): void {
+    if (target.kind === 'room') {
+      connections.sendToRoom(target.room.id, {
+        type: 'room:update',
+        data: connections.stateOf(target.room),
+      });
+    } else {
+      connections.deliver(target.player, {
+        type: 'inventory:update',
+        data: target.player.getItems().map((carried) => carried.toPublic()),
+      });
+    }
   }
 
   // Answered from memory, and the frozen value itself rather than a copy: a

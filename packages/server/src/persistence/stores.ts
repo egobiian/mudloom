@@ -1,4 +1,4 @@
-import type { JsonValue } from '@mudloom/shared';
+import type { ItemPlace, JsonValue } from '@mudloom/shared';
 
 // What the engine needs from persistence, and the whole of it. The engine
 // declares this and is handed an implementation, exactly as it declares its
@@ -63,11 +63,15 @@ export interface IStoredPlayerValue {
   value: JsonValue;
 }
 
-// Where an item instance is: standing in a room, or carried by a player. A union
-// rather than a room id beside a player id, because an instance is in exactly
-// one of the two places and a shape with both fields would be free to say
-// otherwise — or neither.
-export type ItemHolder = { kind: 'room'; id: string } | { kind: 'player'; id: string };
+// Where an item instance is, as stored: the contract's ItemPlace under the name
+// this file has always used for it. An alias and not a second declaration,
+// because createItem and destroyItem take a place from world code and the engine
+// hands that same value to insert() and setHolder() — two shapes that merely
+// agreed today would be free to drift apart, and a row could then record a place
+// the world had never been able to name. Shared rather than server-owned on the
+// strength of that one use: the client never sees a stored row, but world code
+// does have to spell where an item goes.
+export type ItemHolder = ItemPlace;
 
 // One particular object in the world, as stored.
 export interface IStoredItem {
@@ -153,9 +157,10 @@ export interface IItemStore {
   // Who holds it now — the one write that a take and a drop both are.
   setHolder(itemId: string, holder: ItemHolder): Promise<void>;
 
-  // Removes one instance for good. This is reconciliation's answer to an
-  // instance whose prototype or whose room the world no longer has: the object
-  // has nowhere left to be, and a row nothing can point at is worse than none.
+  // Removes one instance for good. It is the write behind destroyItem, and also
+  // reconciliation's answer to an instance whose prototype or whose room the
+  // world no longer has: the object has nowhere left to be, and a row nothing
+  // can point at is worse than none.
   delete(itemId: string): Promise<void>;
 }
 
