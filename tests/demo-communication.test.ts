@@ -180,13 +180,13 @@ describe('tell', () => {
   it('reaches a username with a space by its first word', async () => {
     const running = await start();
     const ada = await running.join('Ada');
-    const tom = await running.join('Old Tom');
-    const tomSees = watch(tom);
+    const pell = await running.join('Pell Marsh');
+    const pellSees = watch(pell);
 
-    const sent = await answerTo(ada, 'tell old hello');
+    const sent = await answerTo(ada, 'tell pell hello');
 
-    expect(sent).toEqual([{ type: 'dialogue', content: 'You tell Old Tom: hello' }]);
-    expect(tomSees()).toEqual([{ type: 'dialogue', content: 'Ada tells you: hello' }]);
+    expect(sent).toEqual([{ type: 'dialogue', content: 'You tell Pell Marsh: hello' }]);
+    expect(pellSees()).toEqual([{ type: 'dialogue', content: 'Ada tells you: hello' }]);
   });
 
   it('refuses with a prompt when given no arguments', async () => {
