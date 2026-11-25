@@ -126,24 +126,13 @@ export function placeRoom(
   });
 }
 
-function directionBetween(from: VisitedRoom, to: VisitedRoom): string | undefined {
-  const dx = to.x - from.x;
-  const dy = to.y - from.y;
-  for (const [direction, offset] of Object.entries(OFFSETS)) {
-    if (offset.x === dx && offset.y === dy) {
-      return direction;
-    }
-  }
-  return undefined;
-}
-
 export interface MinimapProps {
   // Room id to where it sits. Only rooms the player has actually stood in.
   visited: ReadonlyMap<string, VisitedRoom>;
   currentRoomId: string;
-  // The exits of the room the player is in, which is what lets the map show a
-  // neighbour it has never been to: the room itself is unknown, but the fact
-  // that something is that way is not.
+  // The exits of the room the player is in. They alone decide what the map
+  // offers: a neighbour is shown because an exit leads there, whether or not
+  // the player has been.
   currentExits: readonly string[];
   onCommand: (input: string) => void;
 }
@@ -153,9 +142,19 @@ interface Cell {
   glyph: string;
   label: string;
   state: 'here' | 'visited' | 'known' | 'empty';
-  direction?: string;
+  // Offset from the centre, which is also where the cell sits on the grid.
+  dx: number;
+  dy: number;
+  // The exit's own name, as the room lists it. Present only on a cell that
+  // can be walked into.
+  exit?: string;
 }
 
+// A fixed 3x3 window centred on the player, not a map of everywhere they have
+// been: the grid answers "where can I go from here", so it never grows and a
+// visited room that no exit from here reaches is not drawn. Exits that are
+// not compass points (up, portal) have no square and are left to the room
+// bar, which lists every exit.
 export function Minimap({ visited, currentRoomId, currentExits, onCommand }: MinimapProps) {
   const here = visited.get(currentRoomId);
 
@@ -164,103 +163,91 @@ export function Minimap({ visited, currentRoomId, currentExits, onCommand }: Min
     return null;
   }
 
-  // Turned around once, so the grid can ask "what is at this square?" directly.
-  // Scanning the whole map per cell would make drawing it quadratic in the
-  // number of rooms, for an answer that does not change while it is drawn.
-  const byPosition = new Map<string, { roomId: string; room: VisitedRoom }>();
-  for (const [roomId, room] of visited) {
-    byPosition.set(`${room.x},${room.y}`, { roomId, room });
+  // Turned around once, so each square can ask "what room is at this
+  // coordinate?" directly instead of scanning the whole map.
+  const byPosition = new Map<string, VisitedRoom>();
+  for (const room of visited.values()) {
+    byPosition.set(`${room.x},${room.y}`, room);
   }
-
-  // Somewhere an exit points but the player has not been. Placed by offset from
-  // where they stand, and only from there: an exit of a room two steps back
-  // would need that room's exits, which the client no longer holds.
-  const frontier = new Map<string, string>();
-  for (const exit of currentExits) {
-    const offset = offsetOf(exit);
-    if (offset === undefined) {
-      continue;
-    }
-    const key = `${here.x + offset.x},${here.y + offset.y}`;
-    if (!byPosition.has(key)) {
-      frontier.set(key, exit);
-    }
-  }
-
-  const points = [...visited.values(), ...[...frontier.keys()].map(toPoint)];
-  const minX = Math.min(...points.map((p) => p.x));
-  const maxX = Math.max(...points.map((p) => p.x));
-  const minY = Math.min(...points.map((p) => p.y));
-  const maxY = Math.max(...points.map((p) => p.y));
 
   const cells: Cell[] = [];
-  for (let y = minY; y <= maxY; y += 1) {
-    for (let x = minX; x <= maxX; x += 1) {
-      cells.push(cellAt(x, y));
+  for (let dy = -1; dy <= 1; dy += 1) {
+    for (let dx = -1; dx <= 1; dx += 1) {
+      cells.push(cellAt(dx, dy));
     }
   }
 
-  function cellAt(x: number, y: number): Cell {
-    const key = `${x},${y}`;
-
-    const entry = byPosition.get(key);
-    if (entry !== undefined) {
-      const { roomId, room } = entry;
-      if (roomId === currentRoomId) {
-        return { key, glyph: '■', label: `${room.name} (you are here)`, state: 'here' };
-      }
-      // Offered only when it is one step away. A click on somewhere further off
-      // would have to be a route, and the engine answers one direction at a
-      // time — so the button would send a move the player cannot make.
-      const direction = here === undefined ? undefined : directionBetween(here, room);
-      const cell: Cell = { key, glyph: '□', label: room.name, state: 'visited' };
-      if (direction !== undefined) {
-        cell.direction = direction;
-      }
-      return cell;
+  function cellAt(dx: number, dy: number): Cell {
+    const key = `${dx},${dy}`;
+    if (dx === 0 && dy === 0) {
+      return { key, dx, dy, glyph: '■', label: `${here?.name ?? ''} (you are here)`, state: 'here' };
     }
 
-    const exit = frontier.get(key);
-    if (exit !== undefined) {
-      return { key, glyph: '·', label: `Unexplored, ${exit}`, state: 'known', direction: exit };
+    const exit = currentExits.find((name) => {
+      const offset = offsetOf(name);
+      return offset !== undefined && offset.x === dx && offset.y === dy;
+    });
+    if (exit === undefined || here === undefined) {
+      return { key, dx, dy, glyph: '', label: '', state: 'empty' };
     }
 
-    return { key, glyph: '', label: '', state: 'empty' };
+    const room = byPosition.get(`${here.x + dx},${here.y + dy}`);
+    return room !== undefined
+      ? { key, dx, dy, glyph: '□', label: room.name, state: 'visited', exit }
+      : { key, dx, dy, glyph: '·', label: `Unexplored, ${exit}`, state: 'known', exit };
   }
 
-  const columns = maxX - minX + 1;
+  // The centre cell reaches exactly the cells that exist, and no others: a
+  // cell is drawn only because the current room has an exit that way, so each
+  // line is a real connection. Nothing is ever joined by adjacency alone.
+  const links = cells.filter((cell) => cell.exit !== undefined && cell.state !== 'here');
 
   return (
-    <div className="panel minimap">
-      <span className="section-label">Minimap</span>
-      <div
-        className="minimap-grid"
-        role="group"
-        aria-label="Map of the rooms you have visited"
-        // The one value here that is data rather than styling: the grid is
-        // derived from where the player has been, so its width cannot live in
-        // a stylesheet that was written before they walked anywhere.
-        style={{ gridTemplateColumns: `repeat(${columns}, 1fr)` }}
-      >
-        {cells.map((cell) =>
-          cell.state === 'empty' ? (
-            <div key={cell.key} className="minimap-cell minimap-cell-empty" aria-hidden="true" />
-          ) : (
-            <button
+    <div className="panel">
+      <div className="minimap-header">
+        <span className="section-label">Minimap</span>
+        {/* Orientation only: north is up, as the grid is drawn. */}
+        <span className="minimap-north" aria-hidden="true">N ↑</span>
+      </div>
+      <div className="minimap-board">
+        {/* The grid is three equal tracks, so in a 3x3 viewBox a cell's centre
+            is its row and column plus a half, whatever size the stylesheet
+            gives the cells. Drawn behind the buttons, which cover the line's
+            ends and leave only the stretch between cells visible. */}
+        <svg className="minimap-lines" viewBox="0 0 3 3" aria-hidden="true">
+          {links.map((cell) => (
+            <line
               key={cell.key}
-              type="button"
-              className={`minimap-cell minimap-cell-${cell.state}`}
-              // A grid of single glyphs says nothing to a screen reader, so
-              // every cell that means something carries the name of what it is.
-              aria-label={cell.label}
-              aria-current={cell.state === 'here' ? 'location' : undefined}
-              disabled={cell.direction === undefined}
-              onClick={cell.direction === undefined ? undefined : () => onCommand(`go ${cell.direction ?? ''}`)}
-            >
-              {cell.glyph}
-            </button>
-          ),
-        )}
+              className="minimap-line"
+              x1={1.5}
+              y1={1.5}
+              x2={cell.dx + 1.5}
+              y2={cell.dy + 1.5}
+            />
+          ))}
+        </svg>
+        <div className="minimap-grid" role="group" aria-label="Exits from this room">
+          {cells.map((cell) =>
+            cell.state === 'empty' ? (
+              <div key={cell.key} className="minimap-cell minimap-cell-empty" aria-hidden="true" />
+            ) : (
+              <button
+                key={cell.key}
+                type="button"
+                className={`minimap-cell minimap-cell-${cell.state}`}
+                // A grid of single glyphs says nothing to a screen reader, so
+                // every cell that means something carries the name of what it is.
+                aria-label={cell.label}
+                title={cell.label}
+                aria-current={cell.state === 'here' ? 'location' : undefined}
+                disabled={cell.exit === undefined}
+                onClick={cell.exit === undefined ? undefined : () => onCommand(`go ${cell.exit ?? ''}`)}
+              >
+                {cell.glyph}
+              </button>
+            ),
+          )}
+        </div>
       </div>
       <div className="minimap-legend">
         <span>■ here</span>
@@ -269,9 +256,4 @@ export function Minimap({ visited, currentRoomId, currentExits, onCommand }: Min
       </div>
     </div>
   );
-}
-
-function toPoint(key: string): { x: number; y: number } {
-  const [x, y] = key.split(',');
-  return { x: Number(x), y: Number(y) };
 }

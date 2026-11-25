@@ -93,6 +93,7 @@ export function CommandInput({ onCommand, disabled = false }: CommandInputProps)
       />
       <button type="submit" className="command-input-send" disabled={disabled}>
         Send
+        <span className="command-input-send-glyph" aria-hidden="true">↵</span>
       </button>
     </form>
   );

@@ -16,6 +16,7 @@ const use: ICommandDef = {
   // and this one could only keep it about one.
   description: 'Use up something you are carrying.',
   usage: 'use <item>',
+  category: 'Combat & items',
   execute(playerId, args, engine) {
     // Joined rather than taken as the first word, for the reason `take` joins
     // one: a name is prose the creator wrote, and the parser has already split

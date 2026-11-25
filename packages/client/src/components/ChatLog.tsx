@@ -2,7 +2,7 @@ import { useEffect, useRef } from 'react';
 
 import type { ChatMessage, GameOutput, PlayerNotification } from '@mudloom/shared';
 
-// The log holds four shapes that arrive on different events: GameOutput, which
+// The log holds five shapes that arrive on different events: GameOutput, which
 // the engine and the world send; ChatMessage, which is somebody speaking; and
 // PlayerNotification, which arrives twice over — once for the room a player
 // walks into and once for the room they left. Arrival and departure are kept
@@ -17,7 +17,8 @@ export type LogEntry =
   | { kind: 'output'; id: number; at: number; output: GameOutput }
   | { kind: 'chat'; id: number; chat: ChatMessage }
   | { kind: 'arrival'; id: number; at: number; notification: PlayerNotification }
-  | { kind: 'departure'; id: number; at: number; notification: PlayerNotification };
+  | { kind: 'departure'; id: number; at: number; notification: PlayerNotification }
+  | { kind: 'location'; id: number; at: number; roomName: string };
 
 // A counter and not a timestamp: two messages can land in the same millisecond,
 // and React needs the key to be unique rather than merely plausible.
@@ -53,6 +54,15 @@ export function departureEntry(notification: PlayerNotification): LogEntry {
   return { kind: 'departure', id: nextId, at: Date.now(), notification };
 }
 
+// A waypoint: the player is somewhere new. Built from a room name the client
+// already holds, never from parsing server text, and only ever appended when
+// the room itself changed (see App), so it marks where the text below it
+// happened.
+export function locationEntry(roomName: string): LogEntry {
+  nextId += 1;
+  return { kind: 'location', id: nextId, at: Date.now(), roomName };
+}
+
 // Four sentences, not two: origin/destination being absent is a different
 // event from a room name that failed to arrive, so the short form is not a
 // fallback — it is what a login or a disconnect actually looks like. The
@@ -73,6 +83,9 @@ export interface ChatLogProps {
   entries: readonly LogEntry[];
   // Printed at the top right of the log, beside the section label.
   roomName?: string;
+  // Asked for by the Clear button. What clearing means is App's decision; the
+  // log holds no state of its own to empty.
+  onClear: () => void;
 }
 
 // Built by hand rather than through Intl, so the column is the same width on
@@ -101,6 +114,8 @@ function classOf(entry: LogEntry): string {
       return 'log-line-arrival';
     case 'departure':
       return 'log-line-departure';
+    case 'location':
+      return 'log-line-location';
   }
 }
 
@@ -111,7 +126,7 @@ function classOf(entry: LogEntry): string {
 // this stays plain text simply by never reaching for dangerouslySetInnerHTML.
 // That is the rule (§6.3), not a habit: a username is otherwise an injection
 // site, which is why GameOutput.content is specified as text and never markup.
-export function ChatLog({ entries, roomName }: ChatLogProps) {
+export function ChatLog({ entries, roomName, onClear }: ChatLogProps) {
   const bodyRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -127,7 +142,18 @@ export function ChatLog({ entries, roomName }: ChatLogProps) {
     <div className="log">
       <div className="log-header">
         <span className="section-label">Log</span>
-        {roomName !== undefined ? <span className="log-header-room">{roomName}</span> : null}
+        <div className="log-header-actions">
+          {roomName !== undefined ? <span className="log-header-room">{roomName}</span> : null}
+          <button
+            type="button"
+            className="log-clear"
+            aria-label="Clear the log"
+            disabled={entries.length === 0}
+            onClick={onClear}
+          >
+            Clear
+          </button>
+        </div>
       </div>
 
       <div className="log-body" ref={bodyRef}>
@@ -148,6 +174,13 @@ export function ChatLog({ entries, roomName }: ChatLogProps) {
                     <span className="log-from">{entry.output.from}</span>
                   ) : null}
                   {entry.output.content}
+                </>
+              ) : entry.kind === 'location' ? (
+                <>
+                  <span className="log-glyph" aria-hidden="true">
+                    ›
+                  </span>
+                  {entry.roomName}
                 </>
               ) : entry.kind === 'arrival' ? (
                 <>

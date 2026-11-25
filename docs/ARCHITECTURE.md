@@ -245,7 +245,7 @@ mudloom/
 │   │           ├── CommandRegistry.ts
 │   │           ├── CommandLoader.ts
 │   │           └── session/       # the only commands the engine ships
-│   │               ├── help.ts    #   lists the whole registry
+│   │               ├── help.ts    #   lists the whole registry, by category
 │   │               ├── who.ts     #   lists players in the game
 │   │               └── quit.ts    #   closes your own session
 │   │
@@ -255,11 +255,6 @@ mudloom/
 │       ├── tsconfig.node.json    # vite.config.ts alone, types: ["node"]
 │       ├── vite.config.ts
 │       ├── index.html
-│       ├── public/
-│       │   └── game/
-│       │       ├── npc.svg
-│       │       ├── enemy.svg
-│       │       └── item.svg
 │       └── src/
 │           ├── main.tsx
 │           ├── App.tsx
@@ -267,15 +262,19 @@ mudloom/
 │           │   └── useSocket.ts          # Typed hook with ServerToClientEvents
 │           ├── components/
 │           │   ├── LoginScreen.tsx
-│           │   ├── GameLayout.tsx
-│           │   ├── Header.tsx
-│           │   ├── CharacterPanel.tsx
-│           │   ├── RoomPanel.tsx
+│           │   ├── GameLayout.tsx        # the full-viewport shell: header and three columns
+│           │   ├── Header.tsx            # logo, connection indicator, Disconnect
+│           │   ├── CharacterPanel.tsx    # name, level badge, stats as bars
+│           │   ├── StatBar.tsx           # one stat: a bar with a max, a label and number without
+│           │   ├── stat-tones.ts         # tint by stat id, neutral fallback; the level badge
+│           │   ├── RoomPanel.tsx         # the room bar: name, brief line, exit buttons
 │           │   ├── ChatLog.tsx
-│           │   ├── Minimap.tsx
-│           │   ├── Sidebar.tsx
+│           │   ├── Minimap.tsx           # the 3x3 window on the current room and its exits
+│           │   ├── Sidebar.tsx           # players, NPCs, enemies and floor items
 │           │   ├── GroupPanel.tsx        # the player's group, hidden when there is none
 │           │   ├── Inventory.tsx
+│           │   ├── ActionIcon.tsx        # the small verb button: an icon, or text for a verb with none
+│           │   ├── item-groups.ts        # one row per prototype, with a count
 │           │   └── CommandInput.tsx
 │           └── styles/
 │               └── global.css
@@ -287,27 +286,41 @@ mudloom/
 │   │   ├── town-square.ts
 │   │   ├── tavern.ts
 │   │   ├── forest-path.ts
-│   │   └── dark-cave.ts
+│   │   ├── dark-cave.ts
+│   │   ├── still-pool.ts
+│   │   ├── bone-passage.ts
+│   │   └── great-hollow.ts
 │   ├── npcs/
-│   │   └── old-merchant.ts
+│   │   ├── old-merchant.ts       #   prices: the shop's list — see §6.5
+│   │   └── tavern-keeper.ts      #   questLines and an onInteract: the quest giver
 │   ├── enemies/
 │   │   ├── goblin.ts
-│   │   └── cave-rat.ts           #   count: 2 — one definition, two creatures
+│   │   ├── cave-rat.ts           #   count: 2 — one definition, two creatures
+│   │   ├── blind-crawler.ts      #   count: 2
+│   │   ├── ghoul.ts
+│   │   └── ogre.ts               #   the boss: returnPulses, fallLine, returnLine
 │   ├── items/                    # prototypes, not objects — see §6.1
-│   │   ├── rusty-sword.ts
-│   │   ├── healing-draught.ts    #   no spawn: used up or dropped as loot, see §9.5
+│   │   ├── rusty-sword.ts        #   verb: equip; respawnPulses, read by behaviour/item-respawn.ts
+│   │   ├── healing-draught.ts    #   verb: use; no spawn: used up or dropped as loot, see §9.5
+│   │   ├── iron-sword.ts         #   verb: equip; no spawn: made when it is bought
+│   │   ├── thighbone-club.ts     #   verb: equip; no spawn: made when the Ogre falls
 │   │   └── fountain.ts           #   portable: false
 │   ├── behaviour/                # world source the loader never reads
 │   │   ├── movement.ts           #   refusal wording shared by the nine movement commands — see §6.4
 │   │   ├── provoke.ts            #   game rules the world composes — see §6.5
 │   │   ├── combat.ts             #   rounds, defeat and return — the world's rules, see §6.5
 │   │   ├── respawn.ts            #   when a defeated creature is due back
+│   │   ├── item-respawn.ts       #   when a bare floor is restocked with an opted-in item
 │   │   ├── equipment.ts          #   wielding a weapon — see §6.5
 │   │   ├── consumables.ts        #   using something up — see §6.5
 │   │   ├── loot.ts               #   what a defeated creature leaves, and when it lapses — see §6.5
 │   │   ├── party.ts              #   invitations, size limit and following over the group calls — see §8.3
+│   │   ├── progression.ts        #   experience, levels, shared rewards and the one published stat list — see §6.5
+│   │   ├── purse.ts              #   gold as a stored value, read only
+│   │   ├── economy.ts            #   changing gold, and the merchant's trade — see §6.5
+│   │   ├── quests.ts             #   a quest's stages, the kill's credit, the giver's answers — see §6.5
 │   │   ├── rhythm.ts             #   periods the world counts off the pulse — see §8.2
-│   │   └── vitals.ts             #   health as a stored value, published as a stat — see §6.2
+│   │   └── vitals.ts             #   health as a stored value — see §6.2
 │   └── commands/                 # every word about the world itself
 │       ├── say.ts
 │       ├── tell.ts
@@ -324,6 +337,7 @@ mudloom/
 │       ├── southeast.ts          #   aliases: ['se']
 │       ├── southwest.ts          #   aliases: ['sw']
 │       ├── interact.ts
+│       ├── consider.ts           #   aliases: ['x']
 │       ├── take.ts               #   aliases: ['get']
 │       ├── drop.ts
 │       ├── inventory.ts          #   aliases: ['i', 'inv']
@@ -332,6 +346,10 @@ mudloom/
 │       ├── equip.ts              #   aliases: ['wield']
 │       ├── remove.ts             #   aliases: ['unwield']
 │       ├── use.ts
+│       ├── list.ts
+│       ├── buy.ts
+│       ├── sell.ts
+│       ├── quest.ts
 │       ├── flee.ts
 │       ├── invite.ts
 │       ├── accept.ts
@@ -360,12 +378,35 @@ mudloom/
     ├── demo-equipment.test.ts
     ├── demo-consumables.test.ts
     ├── demo-loot.test.ts
+    ├── demo-item-respawn.test.ts
     ├── group-manager.test.ts
     ├── groups.test.ts
-    └── demo-groups.test.ts
+    ├── demo-groups.test.ts
+    ├── demo-progression.test.ts
+    ├── demo-economy.test.ts
+    ├── demo-shop.test.ts
+    ├── demo-zone.test.ts
+    ├── demo-boss.test.ts
+    ├── demo-quest.test.ts
+    └── demo-playthrough.test.ts
 ```
 
-**The client's appearance follows a design reference the creator maintains outside this repository, titled "Interfaz MUD en React".** Every colour token in `global.css`, both typefaces (IBM Plex Sans, IBM Plex Mono), the three-column layout, and the minimap's grid of glyphs come from it rather than from decisions made while writing the components. The layout is three columns — the character, room and minimap panels on the left, the chat log and the command line together in the centre, who else is present on the right — and the minimap renders visited rooms as a grid of cells rather than as a diagram with drawn connections between them. The reference itself is written in Spanish; the interface it describes stays English regardless (§13.2).
+**The client's colour tokens and typefaces come from a design reference the creator maintains outside this repository, titled "Interfaz MUD en React".** The tokens in `global.css` and both typefaces (IBM Plex Sans, IBM Plex Mono) are taken from it. The layout, the refinement of the palette and the markers are the project's own. The reference itself is written in Spanish; the interface stays English regardless (§13.2).
+
+**The client is a full-viewport shell of a header and three columns, and draws no images.** On a desktop-width screen the shell never scrolls: each side column scrolls on its own and the log scrolls inside the centre. The `image` field of §6.1 is still carried by the contract and still reaches the client; the bundled client does not draw it.
+
+| Region | Contents |
+|---|---|
+| Header | The logo, a connection indicator, and Disconnect, which sends `quit`. |
+| Left column | The character: the name with a `LVL nn` badge, then each other stat as a bar when it has a `max` and a label and number when it does not. A bar is tinted by stat id (`stat-tones.ts`: `health`, `experience` and `gold` each have a tone, any other id a neutral one); the engine gives a stat no meaning, so the tint is presentation only. Then the player's group, hidden when there is none, then the inventory, hidden when empty. |
+| Centre column | The room bar: the room's name, its brief `description` and one button per exit, with a direction glyph on a compass exit. Then the log, with a Clear button that empties what is on screen and tells the server nothing. Then the command line. |
+| Right column | A 3×3 minimap of the current room and its exits only, with a connector drawn only along a real exit. Then players, with the player's own entry marked `(you)`; NPCs, each with a talk button sending `interact`; enemies, which show no description, take a `#01`, `#02` ordinal when several share a name, and have an attack button; and the items on the floor, each with a take button that is hidden when `IItemPublic.portable` is `false`. |
+
+**Every name the client lists is a button that sends `consider <name>`.** An inventory row whose item carries a `verb` has one more button sending `<verb> <name>`; the client draws an icon for `equip` and `use` and a text button for any other word. Every button sends the command a player could have typed, so the client resolves nothing itself.
+
+**The log keeps the line breaks and spacing of what it prints.** The engine's line announcing a walked move, a narrative equal to the new room's name that follows `room:update`, is drawn as a `›` waypoint instead of as text.
+
+**The layout is responsive in two steps.** At 1100px wide and below the side columns narrow; at 820px and below the three columns become one scrolling column.
 
 ---
 
@@ -375,7 +416,7 @@ This package is the contract between server and client. It has no npm dependenci
 
 `matchByName` is the only such function: it resolves a typed name against a list of named things — case-folded, then exact match, then prefix, then substring, in that order. The server calls it for characters (`world/characters.ts`) and for items; the client calls it to highlight a target or complete a half-typed name. Both ends resolve a name to the same thing.
 
-Interfaces require only the fields the engine reads. Everything else is optional. All game entities support an optional `image`.
+Interfaces require only the fields the engine reads. Everything else is optional. All game entities support an optional `image`, which the engine passes to the client and the bundled client does not draw.
 
 A world that needs fields the engine does not know about extends the interface:
 
@@ -470,6 +511,7 @@ export interface IEnemyPublic extends IEntityBase {
 export interface IItemDef extends IEntityBase {
   spawn?: string[];                 // roomIds seeded with one instance — see §9.5
   portable?: boolean;               // default true; false refuses takeItem
+  verb?: string;                    // the one command word this item proposes to its holder; checked at load
 }
 
 // One item that exists in the world. `protoId` names the IItemDef it was made
@@ -477,6 +519,8 @@ export interface IItemDef extends IEntityBase {
 // prototype.
 export interface IItemPublic extends IEntityBase {
   protoId: string;
+  portable?: boolean;               // sent only as false, for an item takeItem refuses; a drawing hint
+  verb?: string;                    // sent only when the definition declares one; a drawing hint
 }
 
 // Where an instance is: the floor of a room, by room id, or a player's pack, by
@@ -543,7 +587,9 @@ Failing at load rather than picking a winner is the same rule §6.4 states for t
 
 **An item's placement is engine state, not world content.** Where a thing is changes while the game runs, so it lives in the database (§9) rather than in a `game/` file: `IItemDef` describes what a rusty sword is, `item_instances` records where each one is. `IItemDef.spawn` is the one exception, read at load and only for a prototype with no instances yet (§9.5).
 
-**An item's holder is a room or a player.** Containers, chests and shops do not exist, so the schema names the two holders there are. `ItemPlace` is how world code spells one: the engine API takes it to make, destroy and read the values of an instance (§6.2), and the server's `ItemHolder` is an alias of it, so a row can only record a place the world could name.
+**`portable` and `verb` on `IItemPublic` are hints for drawing, and the server rule is unchanged.** `portable` is sent only as `false`, for an item `takeItem` would refuse, so a client can leave off a take button; the server answers `not-portable` regardless of what a client sent. `verb` is the one command word an item proposes to whoever holds it, such as `equip` or `use`. `WorldManager` refuses a definition whose `verb` is not a single non-empty word, naming the file and the item, and `toPublic()` passes it through only when declared. The engine gives it no meaning and runs nothing from it: a client may offer a button that sends `<verb> <item name>`, and the command decides what happens. An item with no `verb` offers nothing.
+
+**An item's holder is a room or a player.** Containers and chests do not exist, so the schema names the two holders there are. The demo's shop needs no third: it holds no stock, and makes an instance in a pack when it sells and destroys one when it buys (§6.5). `ItemPlace` is how world code spells one: the engine API takes it to make, destroy and read the values of an instance (§6.2), and the server's `ItemHolder` is an alias of it, so a row can only record a place the world could name.
 
 `IRoomState` keeps `enemies` apart from `npcs` even though `Enemy` is an `NPC` on the server, so the client can render a shopkeeper and a threat differently. `INPCPublic` and `IEnemyPublic` are siblings, not a hierarchy: each extends `IEntityBase` directly and carries its own `kind` literal (`'npc'` / `'enemy'`), so the two form a discriminated union the client switches on rather than two structurally identical shapes distinguished only by which array they arrived in. A value typed as one where the other is expected is a compiler error (`TS2375`), not a value quietly filed under the wrong category.
 
@@ -948,6 +994,7 @@ export interface ICommandDef {
   aliases?: string[];               // 'n' for north
   description: string;
   usage: string;
+  category?: string;                // the heading `help` lists it under; orientation only
   execute: (playerId: string, args: string[], engine: IEngineAPI) => void;
 }
 ```
@@ -972,13 +1019,25 @@ A nullable would collapse two outcomes that are owed different answers: `unknown
 | Origin | Commands | Location |
 |---|---|---|
 | Engine | `help`, `who`, `quit` | `packages/server/src/commands/session/` |
-| World | `look`, `say`, `tell`, `shout`, `emote`, `go`, the eight compass directions, `interact`, `take`, `drop`, `inventory`, `score`, `dance`, `attack`, `flee`, `equip`, `remove`, `use`, `invite`, `accept`, `decline`, `leave`, `promote`, `gsay`, `follow`, `assist` | `game/commands/` |
+| World | `look`, `consider`, `say`, `tell`, `shout`, `emote`, `go`, the eight compass directions, `interact`, `take`, `drop`, `inventory`, `score`, `dance`, `attack`, `flee`, `equip`, `remove`, `use`, `list`, `buy`, `sell`, `quest`, `invite`, `accept`, `decline`, `leave`, `promote`, `gsay`, `follow`, `assist` | `game/commands/` |
 
-All thirty-three are written: `say`, `look`, `dance`, `go` and the eight compass commands, alongside `interact`, `take`, `drop`, `inventory`, `score`, `attack`, `flee`, `equip`, `remove` and `use`, the eight party commands of §8.3, and the three speech commands below — the whole of the world row this template ships. `tell <name> <message>` resolves its first word with `matchByName` over `getPlayers()` (exact, then prefix, then substring) and speaks privately as dialogue, `You tell X: …` to the speaker and `X tells you: …` to the recipient. `shout <words>` reaches every player online through `sendTo`. `emote <action>` sends `<Name> <action>` to the whole room, the actor included, through `broadcastToRoom`. All three are world code over the existing engine calls; none needed a new primitive. `score` prints the player's name, health and wielded weapon, read from the player values the world's join hook and `equip` store (§8.1).
+All thirty-eight are written: `say`, `look`, `consider`, `dance`, `go` and the eight compass commands, alongside `interact`, `take`, `drop`, `inventory`, `score`, `attack`, `flee`, `equip`, `remove`, `use`, `list`, `buy`, `sell` and `quest`, the eight party commands of §8.3, and the three speech commands below — the whole of the world row this template ships. `tell <name> <message>` resolves its first word with `matchByName` over `getPlayers()` (exact, then prefix, then substring) and speaks privately as dialogue, `You tell X: …` to the speaker and `X tells you: …` to the recipient. `shout <words>` reaches every player online through `sendTo`. `emote <action>` sends `<Name> <action>` to the whole room, the actor included, through `broadcastToRoom`. All three are world code over the existing engine calls; none needed a new primitive. `score` prints the player's name, health, level, gold and wielded weapon, read from the player values the world's join hook, its rewards and `equip` store (§6.5, §8.1); a value it cannot read is said to have no readable record rather than shown as a made-up number.
 
 None of the three engine commands touches world state or assumes what kind of world this is. `look` presumes rooms read as prose, `go` presumes a compass, `take` presumes items — each is a design decision belonging to whoever designs the game.
 
 `help` is the one whose *correctness* depends on knowing the complete set, so only the engine can promise it lists everything. It lists both origins in one output, under one grammar.
+
+**`help` prints a text table with one section per category.** It uses only spaces and line breaks, so it reads the same in a monospace log and over telnet.
+
+| Order | Section | Holds |
+|---|---|---|
+| 1 | `SESSION` | The engine's own commands, always. |
+| 2 | Each world category | The world commands that declare that `category`, sections in the order each category first appears in the registry, rows in registration order. Categories are grouped as written, so `Combat` and `combat` are two sections. |
+| 3 | `OTHER` | World commands that declare no `category`. |
+
+Each section is its heading in capitals, a rule of box-drawing characters as wide as the widest line, and its rows; a closing line points to `help <command>`. Every row is the command's `usage` and its `description` in two aligned columns, with one usage column shared by every section. No row is wrapped. A section is never printed empty. Provenance decides the first section and a declared category decides the rest, so a world category named `Session` is still a separate world section. `help <command>` prints the command's name and description, its usage and its aliases, resolving an alias as it resolves a command.
+
+**`ICommandDef.category` is orientation only and changes nothing about how a command resolves or runs.** `CommandLoader` refuses a `category` that is present and is not a non-empty, non-blank string, naming the file and the command. Leaving it out is valid. The demo's categories are World & movement, Social, Party, Combat & items and Character & trade.
 
 **Replacement, not reservation.** The engine registers its three first; the loader registers the world's afterwards, and **a world command with the same name replaces the engine's**. Two *world* commands claiming one name throw at load. The two paths are separate methods on the registry — `registerDefaults()` and `register()` — so provenance is registry bookkeeping rather than something `ICommandDef` declares about itself.
 
@@ -1034,6 +1093,7 @@ const rustySword: IItemDef = {
   name: 'Rusty Sword',
   description: 'More rust than sword.',
   spawn: ['dark-cave'],            // one instance, while none exists yet
+  verb: 'equip',                   // the button a client may draw on a carried one
 };
 
 // A fixed feature of a room: nameable, describable, not carryable
@@ -1052,7 +1112,7 @@ const healingDraught: IItemDef = {
 };
 ```
 
-Every field beyond `id` and `name` is read by something: `description` and `image` reach the client, `detail` is printed by the world's `look`, `room` places a character, `exits` is walked by `movePlayer`, `dialogue.greeting` is spoken by `interact`, `spawn` seeds the database at load, `portable` is checked by `takeItem`, `count` is how many characters the loader places, and the four hooks fire at defined moments. `health` and `damage` are validated at load and read by the demo world (below), and by the engine not at all. `IEnemyDef` has no `onDefeat` and no `loot`; the demo's `loot` is a field its world adds to its own enemy definitions and reads itself.
+Every field beyond `id` and `name` is read by something: `description` and `image` reach the client, `detail` is printed by the world's `look`, `room` places a character, `exits` is walked by `movePlayer`, `dialogue.greeting` is spoken by `interact`, `spawn` seeds the database at load, `portable` is checked by `takeItem` and sent to the client as a hint when it is `false`, `verb` is passed to the client and given no meaning, `count` is how many characters the loader places, and the four hooks fire at defined moments. `health` and `damage` are validated at load and read by the demo world (below), and by the engine not at all. `IEnemyDef` has no `onDefeat` and no `loot`; the demo's `loot`, `experience`, `gold`, `returnPulses`, `fallLine` and `returnLine` are fields its world adds to its own enemy definitions and reads itself, as `prices` on a merchant and `questLines` on a quest giver are (§6.5).
 
 **What the world composes on top.** The contract carries no game mechanics. A world that wants one writes it, out of primitives that already exist and with no engine surface added — a goblin in a cave that sometimes answers what a player just did to it:
 
@@ -1119,7 +1179,7 @@ Three things already in the contract make that work:
 | A `*Def` may be extended | `IReactive extends IEnemyDef`, the same move as `Weapon extends IItemDef` |
 | `game/` may hold directories the loader ignores | it walks `rooms/`, `npcs/`, `enemies/`, `items/` and `commands/` by name, so `game/behaviour/` is ordinary source the world imports itself |
 
-The cost is that every command the world wants provocative has to call `provoke` itself; the engine guarantees nothing here, as it does for `movePlayer`. `look`, `dance`, `take`, `interact` and `equip` each do, after their own output — a command that forgets simply never provokes anything, silently. `game/behaviour/provoke.ts` also names the enemies it reacts to by importing them directly, so deleting `game/enemies/goblin.ts` breaks that import and fails the build with an error naming the chain: a coupling the world carries, not the engine, and a world with no `game/enemies/` directory at all is unaffected by it.
+The cost is that every command the world wants provocative has to call `provoke` itself; the engine guarantees nothing here, as it does for `movePlayer`. `look`, `consider`, `dance`, `take`, `interact` and `equip` each do, after their own output (the goblin's table gives `consider` no odds, so it provokes nothing today) — a command that forgets simply never provokes anything, silently. `game/behaviour/provoke.ts` also names the enemies it reacts to by importing them directly, so deleting `game/enemies/goblin.ts` breaks that import and fails the build with an error naming the chain: a coupling the world carries, not the engine, and a world with no `game/enemies/` directory at all is unaffected by it.
 
 **Combat is written the same way: in `game/`, out of primitives, with nothing added to the engine.** `game/behaviour/combat.ts` holds the rules and `game/behaviour/respawn.ts` the timetable of returns; `attack` (alias `kill`) and `flee` are ordinary commands over them, and `game/world.ts` runs the rest from its hooks.
 
@@ -1129,21 +1189,56 @@ The cost is that every command the world wants provocative has to call `provoke`
 | A round | One every 8 pulses, from the world's `onPulse`. Each fighting player strikes first, in the order fights began, for 4 to 8; then each creature still standing hits one of the players fighting it, for half its `damage` rounded up to its `damage`. | `onPulse`, `sendTo` |
 | A creature's health | Starts at its definition's `health` and lives in a character value, published as a `Health` stat, so everyone in the room sees the bar move. | `setCharacterValue`, `setCharacterStats` |
 | A player's defeat | The fight ends, health is set to half the maximum, and the player is moved to the town square. The move lands on the next pulse, and `attack` is refused for that one pulse. If the player quits or the engine stops in that pulse, a stored `recovering` player value makes their next join finish the move. | `movePlayerTo`, `setPlayerValue` |
-| A creature's defeat | It is taken out of the world and queued; 240 pulses later it is placed back in its starting room at full health. A return that fails is retried a whole return period later, at the cost of one log line each time. A queue left from an earlier run is discarded when the pulse count goes backwards. | `removeCharacter`, `placeCharacter`, `getCharacterRoomId` |
+| A creature's defeat | It is taken out of the world and queued; 240 pulses later, or the number its definition gives as `returnPulses`, it is placed back in its starting room at full health. A return that fails is retried a whole return period later, at the cost of one log line each time. A queue left from an earlier run is discarded when the pulse count goes backwards. | `removeCharacter`, `placeCharacter`, `getCharacterRoomId` |
 | A leaving player | Their fight ends when their session does. A held, link-dead player stays in the fight and keeps being hit, since the hold ends only when it expires. | `onPlayerLeave` |
 
 Several creatures from one definition fight independently: the world keys every health, stat and return by instance id and reads the definition through `protoId`. Fight and return state live in the world's own memory per engine and, like the character state they act on, are not stored, apart from the `recovering` value above: a restart puts every creature back at full health.
 
-**Equipment, consumables and loot are written the same way**, in `game/behaviour/equipment.ts`, `consumables.ts` and `loot.ts`, over the item lifecycle calls of §6.2 and the player and item values.
+**Equipment, consumables, loot and restocking are written the same way**, in `game/behaviour/equipment.ts`, `consumables.ts`, `loot.ts` and `item-respawn.ts`, over the item lifecycle calls of §6.2 and the player and item values.
 
 | Rule | How the demo world does it | Primitives it uses |
 |---|---|---|
-| Wielding | `equip <item>` (alias `wield`) takes up a carried weapon, and `remove [item]` (alias `unwield`) puts it away; the weapon stays in the pack. The rusty sword strikes for 6 to 10 where bare hands strike for 4 to 8. `score` shows the weapon, and `drop` lowers a wielded weapon first. | `getInventory`, `setPlayerValue` |
+| Wielding | The three weapons declare `verb: 'equip'` and the Healing Draught `verb: 'use'`, which is what gives an inventory row its button. `equip <item>` (alias `wield`) takes up a carried weapon, and `remove [item]` (alias `unwield`) puts it away; the weapon stays in the pack. The rusty sword strikes for 6 to 10 where bare hands strike for 4 to 8. `score` shows the weapon, and `drop` lowers a wielded weapon first. | `getInventory`, `setPlayerValue` |
 | Using | `use <item>` spends a carried consumable. The Healing Draught heals 25, up to the maximum, and the instance is destroyed; at full health the item is kept. It declares no `spawn`. | `destroyItem`, `setPlayerValue`, `setPlayerStats` |
-| Loot | When a creature is defeated, each entry in its `loot` table is rolled on its own: the goblin leaves a Healing Draught half the time, each Cave Rat one time in six. The drop is created on the floor with an `expiresAt` item value five minutes ahead, in epoch milliseconds. | `createItem`, `setItemValue` |
+| Loot | When a creature is defeated, each entry in its `loot` table is rolled on its own: the goblin leaves a Healing Draught half the time, each Cave Rat one time in six, each Blind Crawler one in four, the Ghoul one in three, and the Ogre always leaves a Thighbone Club. The drop is created on the floor with an `expiresAt` item value five minutes ahead, in epoch milliseconds. | `createItem`, `setItemValue` |
+| Restock | The Rusty Sword declares `respawnPulses: 480`, a field the world adds to its own item definition as `returnPulses` is added to an enemy's. On every pulse, for each prototype in a hand-kept list in `game/behaviour/item-respawn.ts`, each room its `spawn` names is checked: a floor with none of that prototype starts a countdown, a floor that has one again cancels it, and a countdown that ends on a bare floor creates one there and tells the room `The Rusty Sword lies here once more.` Only the floor counts: a sword in a pack or in another room does not keep it away. The restocked item carries no expiry, so the loot sweep leaves it alone. A `respawnPulses` that is not a positive whole number becomes 1200 pulses. A failed create starts the countdown again from that pulse. Countdowns are held in the world's memory per engine and are discarded when the pulse count goes backwards. The engine's `spawn` still seeds at boot only (§9.5). | `getRoom`, `createItem`, `broadcastToRoom`, `onPulse` |
 | Expiry | On the world's slow tick, a sweep destroys every floor item whose `expiresAt` has passed, and gives a loot item found on a floor with no readable expiry a fresh one. A carried item is never swept, and an item set down again keeps the expiry it was dropped with. | `getItemValue`, `destroyItem`, `onPulse` |
 
 **The engine has no combat rules, and these tables are the world's.** Damage ranges, round length, who a creature chooses to hit, where a defeated player wakes, how long a creature stays down, what a draught heals and how long loot lies are all constants and functions in `game/`, and another world would write them differently.
+
+**Progression, gold, the shop, the deep zone and the quest are written the same way**, in `game/behaviour/progression.ts`, `purse.ts`, `economy.ts` and `quests.ts`, with no engine change. The demo is playable from the first login to a boss on the engine's public calls alone.
+
+| Rule | How the demo world does it | Primitives it uses |
+|---|---|---|
+| Experience | A player value `experience`, a whole number from 0, checked on every read. A defeated creature's worth is the `experience` field on its definition, read once at load. | `getPlayerValue`, `setPlayerValue` |
+| Levels | Ten, at cumulative experience 0, 50, 150, 300, 500, 750, 1050, 1400, 1800 and 2250. The level is derived from the experience and never stored. | none: a pure function |
+| Health ceiling | A body's maximum is 100 plus 10 for each level above the first. A level-up adds the same amount to the maximum and to current health, so it does not refill a wounded player. A body made fresh is made at the level the experience says. | `setPlayerValue` |
+| The stat list | One function builds the whole list, in the order Health, Level, Experience, Gold, from the stored values; every change to any of them publishes through it. Experience carries the next level's threshold as `max`, and none at the last level; Gold carries none. A value that cannot be read leaves its stats out. | `setPlayerStats` |
+| Gold | A player value `gold`, a whole number never below zero. Every change goes through one function that refuses a change that would take the purse below zero, so a kill, a purchase and a sale hold the rule in one place. A creature's purse is the `gold` field on its definition. | `getPlayerValue`, `setPlayerValue`, `setPlayerStats` |
+| Sharing a kill | On a kill the recipients are the killer and every member of the killer's group standing in the creature's room. Experience and gold are each divided on their own: every recipient gets the whole-number floor of an equal part, and the remainder goes to the killer. A part of zero is left off. A player outside the group is owed nothing. | `getGroup`, `getPlayerRoomId` |
+| The shop | The Old Merchant's `prices` field lists items, a price and whether he sells each. `list`, `buy` and `sell` work only while he stands in the player's room, asked of the engine on every call. `buy` charges first and then makes the item in the player's pack, refunding the charge if that fails. `sell` destroys the item first and then pays half the price, rounded down, putting a fresh copy back if that fails. The weapon in hand is refused, and an item with no entry is not bought. Stock is unlimited. A Healing Draught costs 12 and an Iron Sword 60; he pays 6 and 30 for them, and 5 for a Rusty Sword, which he does not sell. | `getCharacterRoomId`, `getInventory`, `createItem`, `destroyItem` |
+| The zone | Three rooms past the Dark Cave: the Still Pool, the Bone Passage and the Great Hollow, each defined as any room is. The Still Pool holds two Blind Crawlers from one definition, the Bone Passage a Ghoul, the Great Hollow the Ogre. | `count` on a definition |
+| The boss | The Ogre has 220 health and a `damage` of 24, so it hits for 12 to 24. It is worth 300 experience and 100 gold, always drops a Thighbone Club, and returns 1200 pulses after it falls. Its `fallLine` is sent to the whole room when it falls and its `returnLine` to the Great Hollow when it returns, in place of the plain lines. Nothing makes a group stronger: a creature still strikes once a round at one of its attackers, so a party shares the blows. | `removeCharacter`, `placeCharacter`, `createItem`, `broadcastToRoom` |
+| The quest | "The Thing in the Hollow" is one player value, `quest:hollow`, holding the stage `accepted`, `slain` or `rewarded`; no value means not started. `interact` with the Tavern Keeper takes it up. When the Ogre falls, every recipient of the kill at `accepted` moves to `slain`; one who had not taken it up gets no credit. Speaking to her at `slain` writes `rewarded` first and only then pays 200 experience and 150 gold, so a second claim, in the same session or after a reconnect or restart, finds `rewarded`. `quest` shows the stage from anywhere. A stored value that cannot be read is left as it is and reported, never overwritten. | `setPlayerValue`, `getPlayerValue`, an `onInteract` hook on the character, `sendTo` |
+
+**Experience and gold are settled on join.** A newcomer, and a player saved before the world counted either, reads as 0 with nothing written. A stored value that fails its check is replaced with 0 at the join and nowhere else, and the engine's hook containment logs it, because progress lost does not come back by itself the way a wound does.
+
+**The world extends the contract with fields the engine ignores.** The loader takes the fields `INPCDef`, `IEnemyDef` and `IItemDef` declare and leaves the rest of the object whole, so a definition carries what is true of that creature, merchant or weapon in its own file:
+
+| Field | On | Read by |
+|---|---|---|
+| `experience`, `gold` | an enemy definition | combat, once at load, because a defeated creature is out of every room's list by the time it is paid |
+| `loot` | an enemy definition | loot |
+| `returnPulses`, `fallLine`, `returnLine` | an enemy definition | combat and the return queue |
+| `prices` | the merchant | the trade functions |
+| `questLines`, `onInteract` | the quest giver | the quest functions, which are handed the giver rather than importing it |
+| `minDamage`, `maxDamage` | a weapon prototype | equipment |
+
+Each is checked rather than believed when read: the files run type-stripped, so a malformed field costs that creature its reward or that merchant a line of his list, and never a kill or a sale.
+
+**The import graph runs one way.** `purse.ts` imports nothing of the world's; `progression.ts` reads it and builds the stat list; `economy.ts` changes gold and publishes through `progression.ts`; `quests.ts` sits below `combat.ts`, which calls it when a creature falls. Two files that import each other would not load, so a reader that two layers need goes in the lower file.
+
+**Nothing here is stored beyond player values and item instances.** Experience, gold and the quest stage are player values and follow the autosave rules of §13.4; a bought sword or a dropped club is an item instance. Fights, returns and the party are the world's memory and start empty after a restart.
 
 ### 6.6 Creator Entry Point (`app/main.ts`)
 
@@ -1357,7 +1452,7 @@ exist, read the code.
                                                                health?, damage?
 
     Item
-    id, protoId, name, description?, image?, portable
+    id, protoId, name, description?, image?, portable, verb?
 ```
 
 Server classes are **internal** (not exported to the client). The client only sees the `*Public` and `*State` interfaces from `@mudloom/shared`. All optional properties in the interfaces are reflected as optional in the classes.
@@ -1629,6 +1724,8 @@ The last column is the §9.3 split, and it falls out of where each write is call
 **Seeding.** At load, a prototype that declares `spawn` and has **no instances anywhere** gets one instance in each roomId listed, with an empty value bag. One whose instances exist — on a floor, in an inventory — is left alone. So a sword somebody picked up is not duplicated on the next boot, and an item file added to a live world is seeded on the next start.
 
 **Seeding applies to a prototype whose last instance was destroyed.** The rule is a question about instances, not history: destroying the final instance of a prototype that declares `spawn` puts a fresh one in each of its `spawn` rooms at the next boot. A prototype meant to be consumed, or dropped as loot, must not declare `spawn`.
+
+Seeding happens at boot only. A floor that is emptied while the engine runs stays empty unless the world refills it, as the demo does for the Rusty Sword (§6.5).
 
 Seeding is the engine's: it happens during `loadWorld()`, against whatever store it was given, because whether a prototype has instances is a question about the world rather than about SQLite.
 
@@ -1911,7 +2008,7 @@ The criterion for creating a new agent is that a task repeats with the same inst
 - **Combat stays out of the engine.** The demo's rounds, defeat and return are world code in `game/` (§6.5); the engine ships the primitives they stand on — character values, stats, removal and placement, `movePlayerTo` and the pulse — and no combat rules. A **threat table** — which player an enemy already fighting chooses to attack, where healing draws attention and taking hits draws more — would be a world concern for the same reason: it is a rule about how one game works. Today the demo's creature picks at random among the players fighting it.
 - A wandering NPC — a periodic behaviour the pulse (§8.2) and `placeCharacter` make possible, written in a world rather than carried by the engine.
 - Authentication: a credential on the `players` table, an `accounts` row above it for several characters per person, and a login handshake ahead of `player:join`.
-- Containers and shops — the third and fourth `holder_kind`.
+- Containers — a third `holder_kind`, for a world that wants a place to keep things other than a room or a pack. The demo's shop does not need one (§6.5).
 - **A different database engine.** This is the one future item the code is already shaped for rather than merely waiting on: it is a new `storage/` implementing the thirteen methods of §9.3, passing the contract suite of §9.9, and `app/main.ts` calling a different factory. Nothing in `GameEngine`, `IEngineAPI`, `game/` or the dependency list of `@mudloom/server` changes. Neither queries nor schema carry across — dialects differ on types SQLite lacks natively (boolean, timestamp, uuid) — which is precisely why no ORM was spent trying (§9.1).
 - Scaffolding CLI and npm publication (final phase).
 - Plugin system via EventBus.

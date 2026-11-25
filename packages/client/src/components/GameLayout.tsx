@@ -11,25 +11,23 @@ export interface GameLayoutProps {
   right: ReactNode;
 }
 
-// Three columns, not two, laid out with flex rather than CSS Grid: the
-// design gives the left and right asides a fixed basis and lets the centre
-// absorb every spare pixel through a `flex-grow` of 999, which a grid with
-// fixed tracks would not do without an extra rule. The same `flex-wrap` that
-// makes that work is also the entire responsive story — the columns stack on
-// a narrow screen with no media query at all.
+// A full-viewport shell: the header on top and, under it, three edge-to-edge
+// columns — the player's own panels, the room and the log, and what is
+// around the player. The shell never scrolls on a wide screen; each side
+// column scrolls on its own and the log scrolls inside the centre.
 //
 // The class names below are the only thing this component owns; every rule
-// that makes them look like the design — including the centre column's
-// `overflow: hidden` and `min-height: 0`, both load-bearing for the chat log
-// the centre column holds — belongs to the stylesheet.
+// that makes them behave — the grid tracks, the `min-height: 0` that lets a
+// column shrink below its content, the narrow-screen fallbacks — belongs to
+// the stylesheet.
 export function GameLayout({ header, left, centre, right }: GameLayoutProps) {
   return (
     <div className="game-layout">
       <div className="game-layout-header">{header}</div>
       <main className="game-layout-main">
-        <div className="game-layout-left">{left}</div>
+        <aside className="game-layout-left">{left}</aside>
         <div className="game-layout-centre">{centre}</div>
-        <div className="game-layout-right">{right}</div>
+        <aside className="game-layout-right">{right}</aside>
       </main>
     </div>
   );

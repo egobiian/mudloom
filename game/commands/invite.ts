@@ -9,6 +9,7 @@ const inviteCommand: ICommandDef = {
   name: 'invite',
   description: 'Invite another player to join your party.',
   usage: 'invite <name>',
+  category: 'Party',
   execute(playerId, args, engine) {
     // Joined because a name is whatever the player chose, and the parser has
     // already split the line on whitespace.

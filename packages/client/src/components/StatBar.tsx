@@ -1,5 +1,7 @@
 import type { IStat } from '@mudloom/shared';
 
+import { toneOf } from './stat-tones.js';
+
 export interface StatBarProps {
   stat: IStat;
 }
@@ -23,14 +25,15 @@ function barPercent(value: number, max: number): number {
 // One stat, drawn the same way wherever it appears — the player's panel or a
 // character in the sidebar. The engine gives a stat no meaning beyond its
 // label, value and optional max, so with a max it gets a bar, and without one
-// it is a label and a number.
+// it is a label and a number. Its tone comes from the id (see stat-tones.ts)
+// and reaches the stylesheet as a modifier class.
 export function StatBar({ stat }: StatBarProps) {
   return (
-    <div className="stat-bar">
+    <div className={`stat-bar stat-bar-${toneOf(stat.id)}`}>
       <div className="stat-bar-label">
         <span className="stat-bar-caption">{stat.label}</span>
         <span className="stat-bar-value">
-          {stat.max !== undefined ? `${stat.value}/${stat.max}` : stat.value}
+          {stat.max !== undefined ? `${stat.value} / ${stat.max}` : stat.value}
         </span>
       </div>
       {stat.max !== undefined && (

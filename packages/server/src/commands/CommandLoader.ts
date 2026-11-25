@@ -140,6 +140,7 @@ async function importCommandDef(file: string): Promise<ICommandDef> {
 // inside the engine.
 //
 // It checks the fields whose wrong value would corrupt the vocabulary in
+// silence, plus `category`, whose wrong value would corrupt help's layout in
 // silence, and only those. `description` and `usage` are left alone: a number
 // where prose belongs prints as a number in help, which the creator sees the
 // first time they type the word. Nothing here rejects fields it does not know
@@ -186,6 +187,21 @@ function assertCommandDef(value: unknown, file: string): asserts value is IComma
       `${file}: command '${name}' has no execute function. execute(playerId, args, ` +
         'engine) is what the command does when a player types it.',
     );
+  }
+
+  // help groups the world's commands by this exact value and prints it as a
+  // heading, so a wrong one is never loud: a number would print as a heading
+  // of digits, and an empty or blank string would print a section whose
+  // heading is nothing at all — rows under a bare rule, reading as a fault in
+  // help rather than in the file. Undeclared is fine and means "Other".
+  if ('category' in value && value.category !== undefined) {
+    if (typeof value.category !== 'string' || value.category.trim() === '') {
+      throw new Error(
+        `${file}: command '${name}' has ${describeCategory(value.category)} where its ` +
+          'category should be. category is a non-empty heading help lists the command ' +
+          'under; leave it out to list the command under Other.',
+      );
+    }
   }
 
   if ('aliases' in value && value.aliases !== undefined) {
@@ -237,6 +253,13 @@ function describe(value: unknown): string {
     return 'an array';
   }
   return `a ${typeof value}`;
+}
+
+// A string is a string to describe(), so the blank case gets its own words:
+// "a string where its category should be" would name the right type and leave
+// the creator looking for what is wrong with it.
+function describeCategory(value: unknown): string {
+  return typeof value === 'string' ? 'an empty or blank string' : describe(value);
 }
 
 function messageOf(error: unknown): string {

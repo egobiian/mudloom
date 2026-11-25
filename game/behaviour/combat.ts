@@ -9,13 +9,26 @@ import type {
   TeleportResult,
 } from '@mudloom/shared';
 
+import blindCrawler from '../enemies/blind-crawler.ts';
 import caveRat from '../enemies/cave-rat.ts';
+import ghoul from '../enemies/ghoul.ts';
 import goblin from '../enemies/goblin.ts';
+import ogre from '../enemies/ogre.ts';
+import { changeGold } from './economy.ts';
 import { readWielded } from './equipment.ts';
-import { dropLoot, lootTableOf } from './loot.ts';
+import { dropLoot, goldOf, lootTableOf } from './loot.ts';
 import type { ILootEntry } from './loot.ts';
-import { queueReturn, takeDueReturns } from './respawn.ts';
-import { publishVitals, readVitals, writeVitals } from './vitals.ts';
+import {
+  experienceOf,
+  grantExperience,
+  publishStats,
+  rewardRecipients,
+  splitReward,
+} from './progression.ts';
+import type { IShare } from './progression.ts';
+import { creditKill } from './quests.ts';
+import { queueReturn, returnPulsesOf, takeDueReturns } from './respawn.ts';
+import { readVitals, writeVitals } from './vitals.ts';
 import type { Vitals } from './vitals.ts';
 
 // How a fight goes in this world, written where a rule about one game belongs.
@@ -46,7 +59,30 @@ const HEALTH_KEY = 'health';
 
 // The world's enemies by name, as provoke.ts lists them and for its reason: a
 // second walk of game/enemies/ would be a loader to keep in step with the first.
-const enemies: readonly IEnemyDef[] = [caveRat, goblin];
+const enemies: readonly IEnemyDef[] = [caveRat, goblin, blindCrawler, ghoul, ogre];
+
+// The world extending the contract for itself, as ILootBearer does, for the one
+// kind of creature whose coming and going the whole room should hear about in
+// its own words. The loader takes the fields IEnemyDef declares and leaves these
+// alone, so the engine never learns a creature can be announced.
+//
+// On the creature and not keyed by its id here, for loot's reason: what its fall
+// sounds like and how it comes back are facts about that creature, and a check
+// for one id in this file would be a second place for it to be spelled. Read
+// once at load, with the rest of the definition, into the foe below.
+export interface IHeralded extends IEnemyDef {
+  // To the whole room, after the usual line about who brought it down.
+  fallLine: string;
+  // To its home room, in place of the usual line saying it is back.
+  returnLine: string;
+}
+
+// A line a client can print, or nothing. Checked rather than believed, since a
+// creature's file runs type-stripped: anything but a string with words in it
+// reads as no line, and the creature falls and returns as any other does.
+function lineOf(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim() !== '' ? value : undefined;
+}
 
 // What every creature made from one definition has in common.
 interface IFoe {
@@ -63,6 +99,20 @@ interface IFoe {
   // list by the time it drops anything, and the foe it carries is all that is
   // left to say what it was.
   readonly loot: readonly ILootEntry[];
+  // What felling it is worth, already checked by progression.ts, and read here
+  // for loot's reason: the reward is handed out after the creature has left.
+  // Zero for a creature that is worth nothing.
+  readonly experience: number;
+  // What it carries, already checked by loot.ts, and read here for the same
+  // reason. Zero for a creature with an empty purse.
+  readonly gold: number;
+  // How many pulses it stays gone after falling, already checked by respawn.ts,
+  // and read here because the defeat is what queues it.
+  readonly returnPulses: number;
+  // Its own words for falling and for coming back, or undefined for the
+  // ordinary lines alone.
+  readonly fallLine: string | undefined;
+  readonly returnLine: string | undefined;
 }
 
 // Only what can be fought gets an entry, so a missing one is the whole answer to
@@ -77,11 +127,24 @@ const foes = new Map<string, IFoe>(
     }
 
     const blow = damage !== undefined && Number.isInteger(damage) && damage > 0 ? damage : 0;
+    const { fallLine, returnLine } = enemy as Partial<IHeralded>;
 
     return [
       [
         id,
-        { id, name, home: room, maxHealth: health, damage: blow, loot: lootTableOf(enemy) },
+        {
+          id,
+          name,
+          home: room,
+          maxHealth: health,
+          damage: blow,
+          loot: lootTableOf(enemy),
+          experience: experienceOf(enemy),
+          gold: goldOf(enemy),
+          returnPulses: returnPulsesOf(enemy),
+          fallLine: lineOf(fallLine),
+          returnLine: lineOf(returnLine),
+        },
       ],
     ];
   }),
@@ -167,7 +230,7 @@ function stepAfterPublish(subject: string, result: SetStatsResult): Step {
     case 'invalid-stats':
       return {
         status: 'faulty',
-        message: `Could not publish health for ${subject}: ${result.status}`,
+        message: `Could not publish stats for ${subject}: ${result.status}`,
       };
 
     default: {
@@ -486,7 +549,7 @@ function defeatFoe(
     return removed;
   }
 
-  queueReturn(creature.id, creature.foe.id, pulse, engine);
+  queueReturn(creature.id, creature.foe.id, pulse, creature.foe.returnPulses, engine);
 
   if (roomId === undefined) {
     return removed;
@@ -522,7 +585,7 @@ function defeatPlayer(
   const written = stepAfterWrite(player.id, writeVitals(player.id, restored, engine));
   const published =
     written.status === 'settled'
-      ? stepAfterPublish(player.id, publishVitals(player.id, restored, engine))
+      ? stepAfterPublish(player.id, publishStats(player.id, engine))
       : written;
 
   narrate(
@@ -664,7 +727,37 @@ function playerStrikes(
       `${player.username} brings the ${foe.name} down.`,
       engine,
     );
-    return defeatFoe(target, pulse, fights, engine);
+
+    // Narrative and to everyone, killer included: not one player's blow but
+    // the room changing, which is what the world says rather than the fight.
+    // The killer's room, which is the creature's, since a blow is only struck
+    // by somebody who shares it. Ahead of the defeat, so what it left and what
+    // it was worth are read after the moment it fell.
+    const fellIn = engine.getPlayerRoomId(playerId);
+
+    if (foe.fallLine !== undefined && fellIn !== undefined) {
+      engine.broadcastToRoom(fellIn, { type: 'narrative', content: foe.fallLine });
+    }
+
+    // Decided before the defeat and paid after it. Before, because who shares
+    // in the kill is read off the room the creature fell in, and the defeat
+    // takes it out of the world. After, so the reward is the last word of the
+    // kill: the creature has gone and its loot has fallen by the time the
+    // player reads what it was worth.
+    const rewards = rewardsFor(foe, playerId, engine);
+    const defeated = defeatFoe(target, pulse, fights, engine);
+    const paid = payRewards(rewards, engine);
+    // Behind the reward, so a quest the kill moved on is the last thing said
+    // about it, and with the same recipients, so whoever is paid for a kill is
+    // exactly whoever it counts for.
+    const credited = creditKill(foe.id, rewards.recipients, engine);
+    const faults = [defeated, paid, credited].flatMap((step) =>
+      step.status === 'faulty' ? [step.message] : [],
+    );
+
+    return faults.length > 0
+      ? { status: 'faulty', message: faults.join('; ') }
+      : { status: 'settled' };
   }
 
   narrate(
@@ -674,6 +767,153 @@ function playerStrikes(
     engine,
   );
   return { status: 'settled' };
+}
+
+// What a felled creature was worth, as the shares each kind of reward came to.
+interface IRewards {
+  // Everybody who shares in the kill, whether or not a share of either came to
+  // anything for them, since a quest's credit is not divided.
+  readonly recipients: readonly string[];
+  readonly experience: readonly IShare[];
+  readonly gold: readonly IShare[];
+}
+
+// Who is owed what for one creature falling: the killer and the members of their
+// party beside them, dividing it as splitReward does, so nobody else in the room
+// and no member elsewhere is paid. The killer's room is the creature's, since a
+// blow is only struck by somebody who shares it. A creature worth nothing owes
+// nobody anything, so it costs no write and no line.
+//
+// Experience and gold go to the same recipients and are each divided on their
+// own, from their own total, so the leftover of one never moves the other: a
+// rat's single coin goes to the killer even when its experience reaches the
+// whole party.
+function rewardsFor(foe: IFoe, killerId: string, engine: IEngineAPI): IRewards {
+  const recipients = rewardRecipients(killerId, engine.getPlayerRoomId(killerId), engine);
+
+  return {
+    recipients,
+    experience: splitReward(foe.experience, killerId, recipients),
+    gold: splitReward(foe.gold, killerId, recipients),
+  };
+}
+
+// One share of experience paid and said. To the player alone, since stats are
+// private and what somebody earned is nobody else's to read, and as combat, so a
+// client keeps it with the kill it came from. A jump of several levels is one
+// line naming where they landed: the levels in between were never stood on.
+function payExperience({ playerId, amount }: IShare, engine: IEngineAPI): Step {
+  const result = grantExperience(playerId, amount, engine);
+
+  switch (result.status) {
+    case 'granted':
+      engine.sendTo(playerId, {
+        type: 'combat',
+        content: `You gain ${result.gained} experience.`,
+      });
+
+      if (result.level > result.previousLevel) {
+        engine.sendTo(playerId, {
+          type: 'combat',
+          content: `You reach level ${result.level}.`,
+        });
+      }
+
+      return result.fault === undefined
+        ? { status: 'settled' }
+        : { status: 'faulty', message: result.fault };
+
+    case 'no-player':
+      // Gone between the blow and the reward. Nobody is left to pay.
+      return { status: 'gone' };
+
+    case 'no-experience':
+    case 'no-vitals':
+      // Only a value a world set by hand mid-session reads as either here, since
+      // the join replaces both. Left as they are and reported, so the creator
+      // sees which player went unpaid and why.
+      return {
+        status: 'faulty',
+        message: `Could not reward ${playerId}: ${result.status}`,
+      };
+
+    case 'faulty':
+      return result;
+
+    default: {
+      const unreported: never = result;
+      return {
+        status: 'faulty',
+        message: `Unhandled grant result: ${JSON.stringify(unreported)}`,
+      };
+    }
+  }
+}
+
+// One share of gold paid and said, to the player alone and as combat, for the
+// reasons experience is.
+function payGold({ playerId, amount }: IShare, engine: IEngineAPI): Step {
+  const result = changeGold(playerId, amount, engine);
+
+  switch (result.status) {
+    case 'changed':
+      engine.sendTo(playerId, {
+        type: 'combat',
+        content: `You gain ${amount} gold.`,
+      });
+
+      return result.fault === undefined
+        ? { status: 'settled' }
+        : { status: 'faulty', message: result.fault };
+
+    case 'no-player':
+      // Gone between the blow and the reward. Nobody is left to pay.
+      return { status: 'gone' };
+
+    case 'no-gold':
+      // Only a value a world set by hand mid-session reads as this here, since
+      // the join replaces it. Left as it is and reported, as an unreadable
+      // experience is.
+      return {
+        status: 'faulty',
+        message: `Could not reward ${playerId}: ${result.status}`,
+      };
+
+    case 'insufficient':
+      // A share is always positive, so adding it cannot take a purse below
+      // zero. Reaching this is a mistake in this world's code.
+      return {
+        status: 'faulty',
+        message: `Could not pay ${amount} gold to ${playerId}: ${result.status}`,
+      };
+
+    case 'faulty':
+      return result;
+
+    default: {
+      const unreported: never = result;
+      return {
+        status: 'faulty',
+        message: `Unhandled gold result: ${JSON.stringify(unreported)}`,
+      };
+    }
+  }
+}
+
+// Every share, with a fault held to the end so one player's failing costs no
+// other their reward. All the experience first and the gold after it, so each
+// player reads what they learned and then what they found, with any level it
+// carried them to between the two.
+function payRewards(rewards: IRewards, engine: IEngineAPI): Step {
+  const paid = [
+    ...rewards.experience.map((share) => payExperience(share, engine)),
+    ...rewards.gold.map((share) => payGold(share, engine)),
+  ];
+  const faults = paid.flatMap((step) => (step.status === 'faulty' ? [step.message] : []));
+
+  return faults.length > 0
+    ? { status: 'faulty', message: faults.join('; ') }
+    : { status: 'settled' };
 }
 
 // One creature's blow, on the player already chosen for it.
@@ -707,7 +947,7 @@ function foeStrikes(
     return written;
   }
 
-  const published = stepAfterPublish(playerId, publishVitals(playerId, hurt, engine));
+  const published = stepAfterPublish(playerId, publishStats(playerId, engine));
 
   if (published.status !== 'settled') {
     fights.delete(playerId);
@@ -833,7 +1073,7 @@ function returnFoe(creature: ICreature, engine: IEngineAPI): Step {
   if (placed.status === 'settled') {
     engine.broadcastToRoom(foe.home, {
       type: 'narrative',
-      content: `The ${foe.name} is back.`,
+      content: foe.returnLine ?? `The ${foe.name} is back.`,
     });
   }
 
@@ -842,9 +1082,10 @@ function returnFoe(creature: ICreature, engine: IEngineAPI): Step {
 
 // Every creature due on this pulse, with a fault held to the end as a round holds
 // one, so a return that fails costs no other creature theirs. A failed one goes
-// back in the queue for a whole period, so a creature that cannot return is
-// retried and costs the log one line per period. One whose character no longer
-// exists answers `gone` and is dropped, since no retry could bring it back.
+// back in the queue for a whole period of its own, so a creature that cannot
+// return is retried and costs the log one line per period. One whose character
+// no longer exists answers `gone` and is dropped, since no retry could bring it
+// back.
 export function runDueReturns(pulse: number, engine: IEngineAPI): void {
   const faults: string[] = [];
 
@@ -868,7 +1109,7 @@ export function runDueReturns(pulse: number, engine: IEngineAPI): void {
     }
 
     if (step.status === 'faulty') {
-      queueReturn(characterId, protoId, pulse, engine);
+      queueReturn(characterId, protoId, pulse, foe.returnPulses, engine);
       faults.push(step.message);
     }
   }

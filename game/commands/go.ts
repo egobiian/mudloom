@@ -10,6 +10,7 @@ const go: ICommandDef = {
   name: 'go',
   description: 'Walk in the direction you name.',
   usage: 'go <direction>',
+  category: 'World & movement',
   execute(playerId, args, engine) {
     // Joined rather than taken as the first word: IRoomDef.exits is an open
     // record, so a world is free to name an exit `trap door`, and the parser

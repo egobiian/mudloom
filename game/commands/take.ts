@@ -20,6 +20,7 @@ const take: ICommandDef = {
   aliases: ['get'],
   description: 'Pick up something you can see in the room.',
   usage: 'take <item>',
+  category: 'Combat & items',
   execute(playerId, args, engine) {
     // Joined rather than taken as the first word, for the reason `interact`
     // joins a name: what a player types is prose the creator wrote, and `Rusty

@@ -340,9 +340,12 @@ describe('use: drinking the draught', () => {
       },
     ]);
     expect(storedVitals(running.engine, id)).toEqual({ health: 85, maxHealth: 100 });
-    expect(playerStatLists(client).at(-1)).toEqual([
-      { id: 'health', label: 'Health', value: 85, max: 100 },
-    ]);
+    expect(playerStatLists(client).at(-1)?.find((stat) => stat.id === 'health')).toEqual({
+      id: 'health',
+      label: 'Health',
+      value: 85,
+      max: 100,
+    });
     expect(running.engine.getInventory(id)).toEqual([]);
     expect(running.engine.getInventory(id)?.map((item) => item.id)).not.toContain(draught.id);
     expect(inventoryUpdates(client)).toBeGreaterThan(updates);

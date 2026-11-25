@@ -2,8 +2,12 @@ import type { IRoomDef } from '@mudloom/shared';
 
 import { completesPeriod, TICK_PULSES } from '../behaviour/rhythm.ts';
 
-// The far end of the world as it stands: one exit, back down the slope the
-// way it was entered.
+// The mouth of the deep cave: southwest back down the slope the way it was
+// entered, northeast on into the dark. Northeast and not a new word for "in":
+// the cave is entered heading that way and its floor keeps falling the same
+// way, so the compass already says it. The detail's floor sloping down and
+// away past the light is the same exit told in prose, which is why that text
+// did not have to change for the exit to exist.
 const darkCave: IRoomDef = {
   id: 'dark-cave',
   name: 'Dark Cave',
@@ -14,15 +18,17 @@ const darkCave: IRoomDef = {
     'and smells of wet stone. Further in, water falls one drop at a time, ' +
     'each one counted back by the echo. The floor slopes down and away, past ' +
     'anything the light reaches.',
-  exits: { southwest: 'forest-path' },
+  exits: { southwest: 'forest-path', northeast: 'still-pool' },
   // The arrival hook, and it deliberately says none of what detail says.
   // detail is the cave standing there, as true of it empty as occupied,
   // and any player can ask for it again with `look`. This is the few seconds
-  // of walking in: eyes that have not adjusted, and ground read by foot
-  // before it is read by sight. A description could not hold that — it
-  // belongs to one player, once, at the moment they crossed the entrance —
-  // and a line that repeated the prose would print the room twice to someone
-  // the engine has just handed both its state and its name.
+  // of walking in: ground read by foot before it is read by sight. Written to
+  // hold from either side, because the hook is not told where a player came
+  // from, and somebody climbing back out of the pool below arrives here from
+  // a darker place than this, not a brighter one. A description could not
+  // hold that — it belongs to one player, once, at the moment they crossed
+  // into the cave — and a line that repeated the prose would print the room
+  // twice to someone the engine has just handed both its state and its name.
   //
   // Parameters unannotated: the object is declared IRoomDef, so the contract's
   // own signature types them, and playerId is a string and engine an
@@ -34,9 +40,9 @@ const darkCave: IRoomDef = {
     engine.sendTo(playerId, {
       type: 'narrative',
       content:
-        'Your eyes are still full of the light outside, and for a few steps ' +
-        'the cave is only cold on your face and grit turning under your ' +
-        'boots. Then the shape of it settles around you, closer than you had ' +
+        'For a few steps the cave is only cold on your face and grit turning ' +
+        'under your boots, with the daylight at its mouth a pale smear on the ' +
+        'rock. Then the shape of it settles around you, closer than you had ' +
         'guessed.',
     });
   },

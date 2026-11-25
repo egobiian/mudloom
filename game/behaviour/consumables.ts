@@ -10,7 +10,8 @@ import type {
 
 import healingDraught from '../items/healing-draught.ts';
 import { isRecovering } from './combat.ts';
-import { publishVitals, readVitals, writeVitals } from './vitals.ts';
+import { publishStats } from './progression.ts';
+import { readVitals, writeVitals } from './vitals.ts';
 import type { Vitals } from './vitals.ts';
 
 // What a player can use up, written where a rule about one game belongs. The
@@ -128,7 +129,7 @@ function stepAfterPublish(playerId: string, result: SetStatsResult): Step {
     case 'invalid-stats':
       return {
         status: 'faulty',
-        message: `Could not publish vitals for ${playerId}: ${result.status}`,
+        message: `Could not publish stats for ${playerId}: ${result.status}`,
       };
 
     default: {
@@ -240,7 +241,7 @@ export function consume(playerId: string, target: string, engine: IEngineAPI): U
   // From here the effect is stored, so a fault is carried to the end and the
   // item is spent regardless: the next join publishes the stored health, and
   // leaving the item behind would hand the player the same mending twice.
-  const published = stepAfterPublish(playerId, publishVitals(playerId, mended, engine));
+  const published = stepAfterPublish(playerId, publishStats(playerId, engine));
   const destroyed = stepAfterDestroy(
     item,
     engine.destroyItem({ kind: 'player', id: playerId }, item.id),

@@ -17,6 +17,7 @@ const equip: ICommandDef = {
   aliases: ['wield'],
   description: 'Take up a weapon you are carrying.',
   usage: 'equip <item>',
+  category: 'Combat & items',
   execute(playerId, args, engine) {
     // Joined rather than taken as the first word, for the reason `take` joins
     // one: a name is prose the creator wrote, and the parser has already split
