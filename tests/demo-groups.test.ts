@@ -1,7 +1,7 @@
 import { setImmediate } from 'node:timers';
 import { join } from 'node:path';
 
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { GameOutput } from '@mudloom/shared';
 
@@ -10,6 +10,7 @@ import type { GameOutput } from '@mudloom/shared';
 import { GameEngine } from '../packages/server/src/engine/GameEngine.ts';
 import type { ILogger } from '../packages/server/src/logging/logger.ts';
 import type { ServerMessage } from '../packages/server/src/net/transport.ts';
+import { isFighting, isRecovering } from '../game/behaviour/combat.ts';
 import { INVITE_PULSES, MAX_PARTY_SIZE } from '../game/behaviour/party.ts';
 import { ROUND_PULSES } from '../game/behaviour/rhythm.ts';
 import world from '../game/world.ts';
@@ -48,6 +49,8 @@ const engines: GameEngine[] = [];
 const clients: IMemoryClient[] = [];
 
 afterEach(async () => {
+  vi.restoreAllMocks();
+
   for (const client of clients.splice(0)) {
     client.close();
   }
@@ -664,5 +667,271 @@ describe('leaving the game', () => {
     expect(contents(benAgain.client)).toContain(
       'Ada invites you to join their party. Type accept or decline.',
     );
+  });
+});
+
+describe('follow', () => {
+  it('toggles on and off, naming the leader', async () => {
+    const running = await start();
+    const ada = await running.join('Ada');
+    const ben = await running.join('Ben');
+
+    partyUp(ada, ben, 'ben');
+
+    expect(answerTo(ben, 'follow')).toEqual([
+      { type: 'info', content: "You now follow the party's leader, Ada." },
+    ]);
+    expect(answerTo(ben, 'follow')).toEqual([{ type: 'info', content: 'You stop following.' }]);
+    expect(answerTo(ben, 'follow')).toEqual([
+      { type: 'info', content: "You now follow the party's leader, Ada." },
+    ]);
+  });
+
+  it('refuses somebody in no party, and the leader', async () => {
+    const running = await start();
+    const ada = await running.join('Ada');
+    const ben = await running.join('Ben');
+    const cleo = await running.join('Cleo');
+
+    partyUp(ada, ben, 'ben');
+
+    expect(answerTo(cleo, 'follow')).toEqual([
+      { type: 'error', content: 'You are not in a party.' },
+    ]);
+    expect(answerTo(ada, 'follow')).toEqual([{ type: 'error', content: 'You lead the party.' }]);
+  });
+
+  it('brings a follower standing beside the leader, and leaves the rest', async () => {
+    const running = await start();
+    const ada = await running.join('Ada');
+    const ben = await running.join('Ben');
+    const cleo = await running.join('Cleo');
+
+    partyUp(ada, ben, 'ben');
+    partyUp(ada, cleo, 'cleo');
+    say(ben, 'follow');
+    const benLater = watch(ben);
+    const cleoLater = watch(cleo);
+
+    expect(answerTo(ada, 'north')).toEqual([{ type: 'narrative', content: 'Tavern' }]);
+
+    expect(running.engine.getPlayerRoomId(ben.id)).toBe('tavern');
+    expect(benLater()).toEqual([
+      { type: 'narrative', content: 'Tavern' },
+      { type: 'info', content: 'You follow Ada.' },
+    ]);
+
+    // In the party and in the room, and not following: staying is the default.
+    expect(running.engine.getPlayerRoomId(cleo.id)).toBe('town-square');
+    expect(cleoLater().map((output) => output.content)).not.toContain('You follow Ada.');
+  });
+
+  it('leaves a follower standing in another room where they are', async () => {
+    const running = await start();
+    const ada = await running.join('Ada');
+    const ben = await running.join('Ben');
+
+    partyUp(ada, ben, 'ben');
+    say(ben, 'follow');
+
+    // A follower's own step takes nobody along: they do not lead.
+    say(ben, 'north');
+    expect(running.engine.getPlayerRoomId(ben.id)).toBe('tavern');
+    expect(running.engine.getPlayerRoomId(ada.id)).toBe('town-square');
+
+    const benLater = watch(ben);
+    say(ada, 'east');
+
+    expect(running.engine.getPlayerRoomId(ada.id)).toBe('forest-path');
+    expect(running.engine.getPlayerRoomId(ben.id)).toBe('tavern');
+    expect(benLater()).toEqual([]);
+
+    // Still following, for the next time the two stand together.
+    expect(answerTo(ben, 'follow')).toEqual([{ type: 'info', content: 'You stop following.' }]);
+  });
+
+  it('leaves a follower who is fighting behind, and tells them', async () => {
+    const running = await start();
+    const ada = await running.join('Ada');
+    const ben = await running.join('Ben');
+
+    partyUp(ada, ben, 'ben');
+    say(ben, 'follow');
+    say(ada, 'east');
+    expect(running.engine.getPlayerRoomId(ben.id)).toBe('forest-path');
+
+    say(ben, 'attack cave rat');
+    expect(isFighting(ben.id, running.engine)).toBe(true);
+
+    const benLater = watch(ben);
+    say(ada, 'west');
+
+    expect(running.engine.getPlayerRoomId(ada.id)).toBe('town-square');
+    expect(running.engine.getPlayerRoomId(ben.id)).toBe('forest-path');
+    expect(benLater()).toEqual([{ type: 'combat', content: 'You stay behind to fight.' }]);
+    // Staying behind is not walking away, so the fight goes on.
+    expect(isFighting(ben.id, running.engine)).toBe(true);
+  });
+
+  it('leaves a follower who is down and waiting on the recovery room, silently', async () => {
+    const running = await start();
+    const ada = await running.join('Ada');
+    const ben = await running.join('Ben');
+
+    say(ada, 'north');
+    say(ben, 'north');
+
+    // The window reached the way a restart reaches it, as the consumables suite
+    // does: the stored mark, honoured on the next join. Joining is a hook, so the
+    // move to the recovery room waits for a pulse that never comes here.
+    expect(running.engine.setPlayerValue(ben.id, 'recovering', true)).toEqual({ status: 'set' });
+    say(ben, 'quit');
+    await settle();
+    const benAgain = await running.join('Ben');
+    expect(benAgain.id).toBe(ben.id);
+    expect(isRecovering(benAgain.id, running.engine)).toBe(true);
+    expect(running.engine.getPlayerRoomId(benAgain.id)).toBe('tavern');
+
+    partyUp(ada, benAgain, 'ben');
+    say(benAgain, 'follow');
+    const benLater = watch(benAgain);
+
+    say(ada, 'south');
+
+    expect(running.engine.getPlayerRoomId(ada.id)).toBe('town-square');
+    expect(running.engine.getPlayerRoomId(benAgain.id)).toBe('tavern');
+    expect(benLater()).toEqual([]);
+    // Still following, for when they are back on their feet.
+    expect(answerTo(benAgain, 'follow')).toEqual([
+      { type: 'info', content: 'You stop following.' },
+    ]);
+  });
+
+  it('moves each follower once, in join order, and never through a step', async () => {
+    const running = await start();
+    const ada = await running.join('Ada');
+    const ben = await running.join('Ben');
+    const cleo = await running.join('Cleo');
+
+    partyUp(ada, ben, 'ben');
+    partyUp(ada, cleo, 'cleo');
+    say(cleo, 'follow');
+    say(ben, 'follow');
+    const benLater = watch(ben);
+    const cleoLater = watch(cleo);
+    const moves = vi.spyOn(running.engine, 'movePlayer');
+
+    say(ada, 'east');
+
+    expect(moves.mock.calls).toEqual([
+      [ada.id, 'east', { announce: true }],
+      [ben.id, 'east', { announce: true }],
+      [cleo.id, 'east', { announce: true }],
+    ]);
+    for (const [person, later] of [
+      [ben, benLater],
+      [cleo, cleoLater],
+    ] as const) {
+      expect(running.engine.getPlayerRoomId(person.id)).toBe('forest-path');
+      const arrivals = later().filter(
+        (output) => output.type === 'narrative' && output.content === 'Forest Path',
+      );
+      expect(arrivals).toHaveLength(1);
+      expect(later()).toContainEqual({ type: 'info', content: 'You follow Ada.' });
+    }
+  });
+
+  it('moves nobody when the leader walks into a wall', async () => {
+    const running = await start();
+    const ada = await running.join('Ada');
+    const ben = await running.join('Ben');
+
+    partyUp(ada, ben, 'ben');
+    say(ben, 'follow');
+    const benLater = watch(ben);
+
+    expect(answerTo(ada, 'south')[0]?.type).toBe('error');
+    expect(running.engine.getPlayerRoomId(ben.id)).toBe('town-square');
+    expect(benLater()).toEqual([]);
+  });
+
+  it('brings nobody along when the world moves the leader', async () => {
+    const running = await start();
+    const ada = await running.join('Ada');
+    const ben = await running.join('Ben');
+
+    partyUp(ada, ben, 'ben');
+    say(ben, 'follow');
+
+    expect(running.engine.movePlayerTo(ada.id, 'tavern').status).toBe('moved');
+    expect(running.engine.getPlayerRoomId(ben.id)).toBe('town-square');
+  });
+
+  it('stops once the follower leaves the party, and a later party starts afresh', async () => {
+    const running = await start();
+    const ada = await running.join('Ada');
+    const ben = await running.join('Ben');
+
+    partyUp(ada, ben, 'ben');
+    say(ben, 'follow');
+    say(ben, 'leave');
+    partyUp(ada, ben, 'ben');
+
+    say(ada, 'north');
+    expect(running.engine.getPlayerRoomId(ben.id)).toBe('town-square');
+    expect(answerTo(ben, 'follow')).toEqual([
+      { type: 'info', content: "You now follow the party's leader, Ada." },
+    ]);
+  });
+
+  it('never drags a member promoted while following, and lets the old leader follow', async () => {
+    const running = await start();
+    const ada = await running.join('Ada');
+    const ben = await running.join('Ben');
+
+    partyUp(ada, ben, 'ben');
+    say(ben, 'follow');
+
+    // Handed over and straight back, with no step in between: Ben's follow
+    // from before he led went with the lead, so Ada walks off alone.
+    say(ada, 'promote ben');
+    say(ben, 'promote ada');
+    say(ada, 'north');
+    expect(running.engine.getPlayerRoomId(ada.id)).toBe('tavern');
+    expect(running.engine.getPlayerRoomId(ben.id)).toBe('town-square');
+
+    say(ada, 'south');
+    say(ada, 'promote ben');
+
+    // The old leader may follow the new one, and is brought by his step.
+    expect(answerTo(ada, 'follow')).toEqual([
+      { type: 'info', content: "You now follow the party's leader, Ben." },
+    ]);
+    say(ben, 'north');
+    expect(running.engine.getPlayerRoomId(ben.id)).toBe('tavern');
+    expect(running.engine.getPlayerRoomId(ada.id)).toBe('tavern');
+    expect(contents(ada.client)).toContain('You follow Ben.');
+  });
+
+  it('is forgotten when the follower leaves the game', async () => {
+    const running = await start();
+    const ada = await running.join('Ada');
+    const ben = await running.join('Ben');
+
+    partyUp(ada, ben, 'ben');
+    say(ben, 'follow');
+    say(ben, 'quit');
+    await settle();
+
+    // The same player back in a fresh session, in a fresh party with Ada.
+    const benAgain = await running.join('Ben');
+    expect(benAgain.id).toBe(ben.id);
+    partyUp(ada, benAgain, 'ben');
+
+    say(ada, 'north');
+    expect(running.engine.getPlayerRoomId(benAgain.id)).toBe('town-square');
+    expect(answerTo(benAgain, 'follow')).toEqual([
+      { type: 'info', content: "You now follow the party's leader, Ada." },
+    ]);
   });
 });

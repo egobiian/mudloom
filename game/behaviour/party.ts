@@ -1,6 +1,7 @@
 import { matchByName } from '@mudloom/shared';
 import type { IEngineAPI, IGroupPublic, IPlayerPublic } from '@mudloom/shared';
 
+import { isFighting, isRecovering } from './combat.ts';
 import { completesPeriod, ROUND_PULSES } from './rhythm.ts';
 
 // How people band together in this world, written where a rule about one game
@@ -46,6 +47,11 @@ interface IPartyState {
   // theirs. In memory and never stored, because the groups an invitation leads
   // to do not survive a restart either.
   invitations: IInvitation[];
+  // Who walks behind whoever leads their party. Ids alone, and no leader beside
+  // them: following means the party's lead and not one person, so a handover
+  // needs nothing rewritten here. In memory for the same reason invitations
+  // are: the party it belongs to does not survive a restart.
+  readonly followers: Set<string>;
 }
 
 // Per engine, because one process can run several and an invitation in one is
@@ -60,7 +66,7 @@ function stateOf(engine: IEngineAPI): IPartyState {
     return existing;
   }
 
-  const created: IPartyState = { latestPulse: 0, invitations: [] };
+  const created: IPartyState = { latestPulse: 0, invitations: [], followers: new Set() };
   states.set(engine, created);
   return created;
 }
@@ -391,6 +397,168 @@ export function decline(inviteeId: string, typed: string, engine: IEngineAPI): D
 
   consume(picked.invitation, engine);
   return { status: 'declined', invitation: picked.invitation };
+}
+
+// ── Following ────────────────────────────────────────
+
+export type FollowResult =
+  // The leader is carried so the line can name who they will be walking behind.
+  | { status: 'following'; leader: IPlayerPublic }
+  | { status: 'stopped' }
+  | { status: 'no-player' }
+  | { status: 'not-grouped' }
+  // Told apart from not-grouped because the answer is a different sentence: a
+  // leader is in a party, and is the one person in it there is nobody to follow.
+  | { status: 'leader' };
+
+// One word for both ways, as the command is: a player who has forgotten
+// whether they follow types it again and reads which way it went.
+export function toggleFollow(playerId: string, engine: IEngineAPI): FollowResult {
+  if (engine.getPlayer(playerId) === undefined) {
+    return { status: 'no-player' };
+  }
+
+  const group = engine.getGroup(playerId);
+
+  if (group === undefined) {
+    return { status: 'not-grouped' };
+  }
+
+  const { followers } = stateOf(engine);
+
+  if (group.leaderId === playerId) {
+    // A flag a leader still carries came from before they took the lead, by a
+    // handover this file was not told about. Dropped here so that it cannot
+    // come back to life the day they hand the lead on again.
+    followers.delete(playerId);
+    return { status: 'leader' };
+  }
+
+  if (followers.delete(playerId)) {
+    return { status: 'stopped' };
+  }
+
+  const leader = leaderOf(group);
+
+  // Read off the same group that named the leader, so only a group this world
+  // did not foresee lands here. Answered as no party at all rather than as a
+  // follow behind nobody.
+  if (leader === undefined) {
+    return { status: 'not-grouped' };
+  }
+
+  followers.add(playerId);
+  return { status: 'following', leader };
+}
+
+// For every way out of a party or a lead: leaving, both sides of a handover,
+// and the session ending. An ex-member's flag is harmless while they are
+// in no party, since bringFollowers reads only the leader's current members,
+// but it would come back to life in the next party they joined.
+export function stopFollowing(playerId: string, engine: IEngineAPI): void {
+  states.get(engine)?.followers.delete(playerId);
+}
+
+// Called by a step once the leader has arrived, and only by a step: following
+// is walking behind somebody, so a teleport, a respawn or a creature's return
+// takes nobody along. Fleeing is a step, so a leader who runs brings whoever
+// is following and not fighting, and that is meant: the party runs with them.
+//
+// Each follower is moved with movePlayer and not with a step, so that their
+// arrival can never set off another round of following; only the leader's
+// step brings anybody. The group is read after the leader's move, which is the
+// world as their arrival left it.
+export function bringFollowers(
+  leaderId: string,
+  originRoomId: string,
+  direction: string,
+  engine: IEngineAPI,
+): void {
+  const group = engine.getGroup(leaderId);
+
+  if (group === undefined || group.leaderId !== leaderId) {
+    return;
+  }
+
+  const leader = leaderOf(group);
+  const { followers } = stateOf(engine);
+
+  // They cannot follow themselves, so a flag left from before they led means
+  // nothing, and it is cheaper to drop it here than to explain it later.
+  followers.delete(leaderId);
+
+  if (leader === undefined) {
+    return;
+  }
+
+  // Join order, which is the order getGroup hands members out in, so the
+  // longest-standing member is the first through the door behind the leader.
+  for (const member of group.members) {
+    if (member.id === leaderId || !followers.has(member.id)) {
+      continue;
+    }
+
+    // Only those who were beside the leader when they set off. A follower
+    // elsewhere has no door to walk through behind them, and their flag stays
+    // for the next time the two of them stand together.
+    if (engine.getPlayerRoomId(member.id) !== originRoomId) {
+      continue;
+    }
+
+    // Down and waiting on the move to the recovery room, which is already on
+    // its way: dragging them along would only show them a room they leave a
+    // pulse later. Silent, since the line that knocked them down has said what
+    // is happening to them, and still following once they are back on their feet.
+    if (isRecovering(member.id, engine)) {
+      continue;
+    }
+
+    // Walking off would end their fight, which is a decision of theirs and
+    // not their leader's. Still following, so the next step brings them once
+    // the fight is over.
+    if (isFighting(member.id, engine)) {
+      engine.sendTo(member.id, { type: 'combat', content: 'You stay behind to fight.' });
+      continue;
+    }
+
+    const result = engine.movePlayer(member.id, direction, { announce: true });
+
+    switch (result.status) {
+      case 'moved':
+        // After the move rather than before it, as flee words its own line: a
+        // refused move means they never went. The room's name has gone out
+        // behind its state already, so this is the line that says why.
+        engine.sendTo(member.id, { type: 'info', content: `You follow ${leader.username}.` });
+        break;
+
+      // The leader walked through the same exit from the same room a moment
+      // ago, so either of these means something about the room changed under
+      // the leader's arrival. Still following: the next step may well work.
+      case 'no-exit':
+      case 'broken-world':
+        engine.sendTo(member.id, {
+          type: 'error',
+          content: `You could not follow ${leader.username} ${direction}.`,
+        });
+        break;
+
+      case 'no-player':
+        // Gone between the leader's step and theirs. Nobody left to tell.
+        break;
+
+      case 'scheduled':
+        // A command is never running inside a move, and this runs from one, so
+        // only a hook that called a command's step could be handed this. The
+        // move happens on the next pulse and announces itself then; there is
+        // nothing to say before it does.
+        break;
+
+      default: {
+        const unreported: never = result;
+        throw new Error(`Unhandled move result: ${JSON.stringify(unreported)}`);
+      }
+    }
+  }
 }
 
 // ── Lapsing and leaving ──────────────────────────────

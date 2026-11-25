@@ -1,12 +1,20 @@
 import type { IEngineAPI, MoveResult } from '@mudloom/shared';
 
 import { endFight } from './combat.ts';
+import { bringFollowers } from './party.ts';
 
 // One step on foot, for every command that walks. Walking away is what ends a
 // fight, so it is written once here, and only a step that happened counts: a
 // player who walked into a wall is still standing in front of what they fought.
 // The result goes back for a caller with something to add once they have left.
+//
+// A leader's step is also what brings their followers, for the same reason: it
+// is written once, so `go north`, a bare `north` and `flee` all bring them
+// alike, and nothing that moves a player any other way does.
 export function step(playerId: string, direction: string, engine: IEngineAPI): MoveResult {
+  // Read before the move, because afterwards the mover is somewhere else and
+  // the room their followers have to be standing in is no longer theirs.
+  const originRoomId = engine.getPlayerRoomId(playerId);
   const result = engine.movePlayer(playerId, direction, { announce: true });
 
   if (result.status === 'moved') {
@@ -14,6 +22,14 @@ export function step(playerId: string, direction: string, engine: IEngineAPI): M
   }
 
   reportMove(playerId, direction, result, engine);
+
+  // Behind the leader's own arrival, so each follower's lines land after the
+  // leader has read theirs, and only behind a step that happened: a leader who
+  // walked into a wall has taken nobody anywhere.
+  if (result.status === 'moved' && originRoomId !== undefined) {
+    bringFollowers(playerId, originRoomId, direction, engine);
+  }
+
   return result;
 }
 

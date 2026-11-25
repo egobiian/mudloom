@@ -1,6 +1,8 @@
 import { matchByName } from '@mudloom/shared';
 import type { ICommandDef, IPlayerPublic } from '@mudloom/shared';
 
+import { stopFollowing } from '../behaviour/party.ts';
+
 // Handing the lead of a party to another member. Only the leader may, since
 // the lead is what decides who may invite, and a party whose members could
 // each take it would have no lead to speak of.
@@ -62,6 +64,12 @@ const promote: ICommandDef = {
 
     switch (result.status) {
       case 'set':
+        // Neither side of the handover follows afterwards. The new leader
+        // cannot follow themselves, and the old one starts out walking on their
+        // own: following the person they just handed the lead to is theirs to
+        // ask for, not something a flag from before they led decides.
+        stopFollowing(chosen.id, engine);
+        stopFollowing(playerId, engine);
         engine.broadcastToGroup(result.group.id, {
           type: 'info',
           content: `${chosen.username} now leads the party.`,

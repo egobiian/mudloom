@@ -17,6 +17,7 @@ import {
   announceDeparture,
   forgetInvitations,
   recordPulse,
+  stopFollowing,
   sweepLapsedInvitations,
 } from './behaviour/party.ts';
 import { completesPeriod, ROUND_PULSES, TICK_PULSES } from './behaviour/rhythm.ts';
@@ -243,6 +244,13 @@ const world: IWorldDef = {
 
     if (invitationFailure !== undefined) {
       failures.push(invitationFailure);
+    }
+
+    // Their following goes too, or it would carry into the next party they join.
+    const followFailure = attempt(() => stopFollowing(playerId, engine));
+
+    if (followFailure !== undefined) {
+      failures.push(followFailure);
     }
 
     // Raised once each step has run, so a fight that fails to end costs nobody

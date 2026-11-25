@@ -1,5 +1,7 @@
 import type { ICommandDef } from '@mudloom/shared';
 
+import { stopFollowing } from '../behaviour/party.ts';
+
 // Leaving the party you are in. The engine does the leaving, the lead passing on
 // and the party dissolving when nobody is left; what this file adds is who is
 // told what.
@@ -24,6 +26,9 @@ const leave: ICommandDef = {
 
     switch (result.status) {
       case 'left': {
+        // Whoever they followed was this party's leader, and they are in no
+        // party now, so there is nobody left for them to follow.
+        stopFollowing(playerId, engine);
         engine.sendTo(playerId, { type: 'info', content: 'You leave the party.' });
 
         if (before === undefined) {
@@ -44,6 +49,9 @@ const leave: ICommandDef = {
         const leader = after?.members.find((member) => member.id === after.leaderId);
 
         if (after !== undefined && leader !== undefined && after.leaderId !== before.leaderId) {
+          // The lead fell to somebody who may have been following, and a leader
+          // has nobody to follow.
+          stopFollowing(leader.id, engine);
           engine.broadcastToGroup(after.id, {
             type: 'info',
             content: `${leader.username} now leads the party.`,
