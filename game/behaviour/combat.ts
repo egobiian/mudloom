@@ -9,7 +9,9 @@ import type {
   TeleportResult,
 } from '@mudloom/shared';
 
+import blindCrawler from '../enemies/blind-crawler.ts';
 import caveRat from '../enemies/cave-rat.ts';
+import ghoul from '../enemies/ghoul.ts';
 import goblin from '../enemies/goblin.ts';
 import { changeGold } from './economy.ts';
 import { readWielded } from './equipment.ts';
@@ -55,7 +57,7 @@ const HEALTH_KEY = 'health';
 
 // The world's enemies by name, as provoke.ts lists them and for its reason: a
 // second walk of game/enemies/ would be a loader to keep in step with the first.
-const enemies: readonly IEnemyDef[] = [caveRat, goblin];
+const enemies: readonly IEnemyDef[] = [caveRat, goblin, blindCrawler, ghoul];
 
 // What every creature made from one definition has in common.
 interface IFoe {

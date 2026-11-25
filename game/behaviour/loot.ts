@@ -11,8 +11,11 @@ import type {
 } from '@mudloom/shared';
 
 import healingDraught from '../items/healing-draught.ts';
+import bonePassage from '../rooms/bone-passage.ts';
 import darkCave from '../rooms/dark-cave.ts';
 import forestPath from '../rooms/forest-path.ts';
+import greatHollow from '../rooms/great-hollow.ts';
+import stillPool from '../rooms/still-pool.ts';
 import tavern from '../rooms/tavern.ts';
 import townSquare from '../rooms/town-square.ts';
 
@@ -98,7 +101,15 @@ const droppable = new Set(drops.filter((def) => def.spawn === undefined).map((de
 // it, so taking a drop and setting it back down is not a way to wind its clock
 // back. One that never had an expiry, a bought draught, is given one by the
 // sweep the first time it finds it down here.
-const floors: readonly IRoomDef[] = [darkCave, forestPath, tavern, townSquare];
+const floors: readonly IRoomDef[] = [
+  darkCave,
+  forestPath,
+  tavern,
+  townSquare,
+  stillPool,
+  bonePassage,
+  greatHollow,
+];
 
 // Checked rather than believed, because a creature's file runs type-stripped:
 // an id that names no droppable item would answer no-prototype at every kill,
