@@ -13,6 +13,7 @@ import blindCrawler from '../enemies/blind-crawler.ts';
 import caveRat from '../enemies/cave-rat.ts';
 import ghoul from '../enemies/ghoul.ts';
 import goblin from '../enemies/goblin.ts';
+import ogre from '../enemies/ogre.ts';
 import { changeGold } from './economy.ts';
 import { readWielded } from './equipment.ts';
 import { dropLoot, goldOf, lootTableOf } from './loot.ts';
@@ -25,7 +26,7 @@ import {
   splitReward,
 } from './progression.ts';
 import type { IShare } from './progression.ts';
-import { queueReturn, takeDueReturns } from './respawn.ts';
+import { queueReturn, returnPulsesOf, takeDueReturns } from './respawn.ts';
 import { readVitals, writeVitals } from './vitals.ts';
 import type { Vitals } from './vitals.ts';
 
@@ -57,7 +58,30 @@ const HEALTH_KEY = 'health';
 
 // The world's enemies by name, as provoke.ts lists them and for its reason: a
 // second walk of game/enemies/ would be a loader to keep in step with the first.
-const enemies: readonly IEnemyDef[] = [caveRat, goblin, blindCrawler, ghoul];
+const enemies: readonly IEnemyDef[] = [caveRat, goblin, blindCrawler, ghoul, ogre];
+
+// The world extending the contract for itself, as ILootBearer does, for the one
+// kind of creature whose coming and going the whole room should hear about in
+// its own words. The loader takes the fields IEnemyDef declares and leaves these
+// alone, so the engine never learns a creature can be announced.
+//
+// On the creature and not keyed by its id here, for loot's reason: what its fall
+// sounds like and how it comes back are facts about that creature, and a check
+// for one id in this file would be a second place for it to be spelled. Read
+// once at load, with the rest of the definition, into the foe below.
+export interface IHeralded extends IEnemyDef {
+  // To the whole room, after the usual line about who brought it down.
+  fallLine: string;
+  // To its home room, in place of the usual line saying it is back.
+  returnLine: string;
+}
+
+// A line a client can print, or nothing. Checked rather than believed, since a
+// creature's file runs type-stripped: anything but a string with words in it
+// reads as no line, and the creature falls and returns as any other does.
+function lineOf(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim() !== '' ? value : undefined;
+}
 
 // What every creature made from one definition has in common.
 interface IFoe {
@@ -81,6 +105,13 @@ interface IFoe {
   // What it carries, already checked by loot.ts, and read here for the same
   // reason. Zero for a creature with an empty purse.
   readonly gold: number;
+  // How many pulses it stays gone after falling, already checked by respawn.ts,
+  // and read here because the defeat is what queues it.
+  readonly returnPulses: number;
+  // Its own words for falling and for coming back, or undefined for the
+  // ordinary lines alone.
+  readonly fallLine: string | undefined;
+  readonly returnLine: string | undefined;
 }
 
 // Only what can be fought gets an entry, so a missing one is the whole answer to
@@ -95,6 +126,7 @@ const foes = new Map<string, IFoe>(
     }
 
     const blow = damage !== undefined && Number.isInteger(damage) && damage > 0 ? damage : 0;
+    const { fallLine, returnLine } = enemy as Partial<IHeralded>;
 
     return [
       [
@@ -108,6 +140,9 @@ const foes = new Map<string, IFoe>(
           loot: lootTableOf(enemy),
           experience: experienceOf(enemy),
           gold: goldOf(enemy),
+          returnPulses: returnPulsesOf(enemy),
+          fallLine: lineOf(fallLine),
+          returnLine: lineOf(returnLine),
         },
       ],
     ];
@@ -513,7 +548,7 @@ function defeatFoe(
     return removed;
   }
 
-  queueReturn(creature.id, creature.foe.id, pulse, engine);
+  queueReturn(creature.id, creature.foe.id, pulse, creature.foe.returnPulses, engine);
 
   if (roomId === undefined) {
     return removed;
@@ -691,6 +726,17 @@ function playerStrikes(
       `${player.username} brings the ${foe.name} down.`,
       engine,
     );
+
+    // Narrative and to everyone, killer included: not one player's blow but
+    // the room changing, which is what the world says rather than the fight.
+    // The killer's room, which is the creature's, since a blow is only struck
+    // by somebody who shares it. Ahead of the defeat, so what it left and what
+    // it was worth are read after the moment it fell.
+    const fellIn = engine.getPlayerRoomId(playerId);
+
+    if (foe.fallLine !== undefined && fellIn !== undefined) {
+      engine.broadcastToRoom(fellIn, { type: 'narrative', content: foe.fallLine });
+    }
 
     // Decided before the defeat and paid after it. Before, because who shares
     // in the kill is read off the room the creature fell in, and the defeat
@@ -1018,7 +1064,7 @@ function returnFoe(creature: ICreature, engine: IEngineAPI): Step {
   if (placed.status === 'settled') {
     engine.broadcastToRoom(foe.home, {
       type: 'narrative',
-      content: `The ${foe.name} is back.`,
+      content: foe.returnLine ?? `The ${foe.name} is back.`,
     });
   }
 
@@ -1027,9 +1073,10 @@ function returnFoe(creature: ICreature, engine: IEngineAPI): Step {
 
 // Every creature due on this pulse, with a fault held to the end as a round holds
 // one, so a return that fails costs no other creature theirs. A failed one goes
-// back in the queue for a whole period, so a creature that cannot return is
-// retried and costs the log one line per period. One whose character no longer
-// exists answers `gone` and is dropped, since no retry could bring it back.
+// back in the queue for a whole period of its own, so a creature that cannot
+// return is retried and costs the log one line per period. One whose character
+// no longer exists answers `gone` and is dropped, since no retry could bring it
+// back.
 export function runDueReturns(pulse: number, engine: IEngineAPI): void {
   const faults: string[] = [];
 
@@ -1053,7 +1100,7 @@ export function runDueReturns(pulse: number, engine: IEngineAPI): void {
     }
 
     if (step.status === 'faulty') {
-      queueReturn(characterId, protoId, pulse, engine);
+      queueReturn(characterId, protoId, pulse, foe.returnPulses, engine);
       faults.push(step.message);
     }
   }

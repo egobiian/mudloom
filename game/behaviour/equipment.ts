@@ -3,6 +3,7 @@ import type { IEngineAPI, IItemDef, IItemPublic, SetValueResult } from '@mudloom
 
 import ironSword from '../items/iron-sword.ts';
 import rustySword from '../items/rusty-sword.ts';
+import thighboneClub from '../items/thighbone-club.ts';
 
 // What a player has in hand, written where a rule about one game belongs. The
 // engine knows an item instance by its id, its name and the prototype it came
@@ -38,7 +39,7 @@ const WIELDING_KEY = 'wielding';
 // for their reason: a second walk of game/items/ would be a loader to keep in
 // step with the engine's. A new blade goes here as well as in game/items/, or
 // it is carried and never wielded.
-const arms: readonly IItemDef[] = [ironSword, rustySword];
+const arms: readonly IItemDef[] = [ironSword, rustySword, thighboneClub];
 
 // What every weapon made from one definition has in common.
 export interface IWeapon {

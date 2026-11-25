@@ -304,13 +304,16 @@ describe('who stands in the zone', () => {
     ]);
   });
 
-  it('leaves the great hollow without a creature, a character or an item', async () => {
+  it('holds the ogre in the great hollow and nothing else: no other creature, npc or item', async () => {
     const running = await start();
     const room = roomOf(running, 'great-hollow');
 
-    expect(room.enemies).toEqual([]);
+    expect(room.enemies.map((enemy) => [enemy.id, enemy.protoId, enemy.name])).toEqual([
+      ['ogre', 'ogre', 'Ogre'],
+    ]);
     expect(room.npcs).toEqual([]);
     expect(room.items).toEqual([]);
+    expect(running.engine.getCharacterRoomId('ogre')).toBe('great-hollow');
     expect(running.engine.getCharacterRoomId('great-hollow')).toBeUndefined();
   });
 
@@ -349,7 +352,7 @@ describe('fighting the new creatures', () => {
     expect(startFight(player.id, 'blind-crawler#2', running.engine)).toEqual({ status: 'started' });
   });
 
-  it('refuses an attack in the empty great hollow', async () => {
+  it('refuses an attack on a creature that is not in the great hollow', async () => {
     const running = await start();
     const player = await running.join('Hal');
     walk(running, player, TO_HOLLOW);

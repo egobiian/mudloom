@@ -11,6 +11,7 @@ import type {
 } from '@mudloom/shared';
 
 import healingDraught from '../items/healing-draught.ts';
+import thighboneClub from '../items/thighbone-club.ts';
 import bonePassage from '../rooms/bone-passage.ts';
 import darkCave from '../rooms/dark-cave.ts';
 import forestPath from '../rooms/forest-path.ts';
@@ -78,7 +79,7 @@ const LOOT_LIFETIME_MS = 5 * 60 * 1000;
 // for its reason: a second walk of game/items/ would be a loader to keep in step
 // with the engine's. A new item a creature should be able to leave goes here as
 // well as in its table, or the entry naming it is skipped.
-const drops: readonly IItemDef[] = [healingDraught];
+const drops: readonly IItemDef[] = [healingDraught, thighboneClub];
 
 // Only a prototype that declares no `spawn` can be loot. The engine seeds one
 // that does whenever it has no instance anywhere at boot, so a drop of it that

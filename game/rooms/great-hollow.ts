@@ -1,11 +1,17 @@
 import type { IRoomDef } from '@mudloom/shared';
 
 // The end of the deep cave, and of the world as it stands: one exit, back south
-// the way it was entered. Empty for now, and written so that it does not read
-// empty. Every line of the detail is something its occupant did to the room —
-// the floor it wore, the walls it rubbed, the bones it threw out to the passage
-// — and none of them names what that is, because a player who has walked this
-// far should be asking the question rather than reading the answer.
+// the way it was entered. The ogre's lair, and game/enemies/ogre.ts is the
+// creature. Every line of the detail is something it did to the room — the
+// floor it wore pacing, the walls it rubbed leaning at its own height, the bed
+// it sleeps on, the warmth and the musk of a body that size in a closed space —
+// and none of them names it, because the room's enemy list already does: the
+// prose is the evidence and the list is the answer, read side by side.
+//
+// Written to hold while it is gone as well. For the long minutes after somebody
+// brings it down, the hollow is still the track, the bed and the warmth it left
+// behind, and a player arriving then reads the same lines as a warning about
+// what is coming back.
 const greatHollow: IRoomDef = {
   id: 'great-hollow',
   name: 'Great Hollow',
