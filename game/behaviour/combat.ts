@@ -11,6 +11,7 @@ import type {
 
 import caveRat from '../enemies/cave-rat.ts';
 import goblin from '../enemies/goblin.ts';
+import { readWielded } from './equipment.ts';
 import { queueReturn, takeDueReturns } from './respawn.ts';
 import { publishVitals, readVitals, writeVitals } from './vitals.ts';
 import type { Vitals } from './vitals.ts';
@@ -23,8 +24,9 @@ import type { Vitals } from './vitals.ts';
 // too: the loader expects every file in that one to default-export an
 // ICommandDef.
 
-// What one blow can do. A player's range is this world's, and a creature's is
-// worked out from the damage on its own definition.
+// What one bare-handed blow can do. A player's range is this world's, or the
+// weapon's they are wielding, and a creature's is worked out from the damage on
+// its own definition.
 const PLAYER_MIN_DAMAGE = 4;
 const PLAYER_MAX_DAMAGE = 8;
 
@@ -592,7 +594,14 @@ function playerStrikes(
     return { status: 'settled' };
   }
 
-  const health = Math.max(0, before - rollBetween(PLAYER_MIN_DAMAGE, PLAYER_MAX_DAMAGE));
+  // Read on the beat it lands, like everything else here, so a blade raised or
+  // put away between rounds is the one this blow is struck with.
+  const weapon = readWielded(playerId, engine)?.weapon;
+  const blow =
+    weapon === undefined
+      ? rollBetween(PLAYER_MIN_DAMAGE, PLAYER_MAX_DAMAGE)
+      : rollBetween(weapon.minDamage, weapon.maxDamage);
+  const health = Math.max(0, before - blow);
   const recorded = recordHealth(target, health, engine);
 
   if (recorded.status !== 'settled') {

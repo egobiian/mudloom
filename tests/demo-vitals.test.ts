@@ -180,7 +180,7 @@ describe('score', () => {
 
     expect(client.received).toHaveLength(before + 1);
     expect(outputs(client).slice(-1)).toEqual([
-      { type: 'narrative', content: 'Dara\nHealth: 100/100' },
+      { type: 'narrative', content: 'Dara\nHealth: 100/100\nWielding: nothing' },
     ]);
   });
 
@@ -192,7 +192,7 @@ describe('score', () => {
 
     const listing = outputs(client).at(-1);
     expect(listing?.type).toBe('info');
-    expect(listing?.content).toMatch(/^\s+score\s+Show your name and health\.$/m);
+    expect(listing?.content).toMatch(/^\s+score\s+Show your name, health and weapon\.$/m);
   });
 
   it('says nothing for a player who is gone', async () => {
@@ -254,7 +254,7 @@ describe('a wound', () => {
     second.send({ type: 'player:command', input: 'score' });
     expect(outputs(second).at(-1)).toEqual({
       type: 'narrative',
-      content: 'Hana\nHealth: 42/100',
+      content: 'Hana\nHealth: 42/100\nWielding: nothing',
     });
   });
 

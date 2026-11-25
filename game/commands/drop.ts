@@ -1,4 +1,7 @@
+import { matchByName } from '@mudloom/shared';
 import type { DropResult, ICommandDef, IEngineAPI } from '@mudloom/shared';
+
+import { lower, readWielded } from '../behaviour/equipment.ts';
 
 // Putting something down, and the reverse of `take` in every part: the engine
 // matches the name against what the player is carrying rather than against what
@@ -27,6 +30,24 @@ const drop: ICommandDef = {
       return;
     }
 
+    // A blade let go of is no longer in hand, and the record of it has to say
+    // so before the drop rather than after, so that no stored id is ever left
+    // pointing at something on the floor. The instance is predicted with the
+    // match dropItem makes, over the same list in the same order, so the one
+    // lowered here is the one that lands. Dropping the other of two swords
+    // leaves this one held.
+    //
+    // A drop the engine then refuses as broken-world leaves the blade in the
+    // pack and put away, which is what the player was told: lowering it is
+    // what they did, and the floor they meant to put it on is the world's
+    // fault.
+    const carried = engine.getInventory(playerId);
+    const dropping = carried === undefined ? undefined : matchByName(carried, target);
+
+    if (dropping !== undefined && readWielded(playerId, engine)?.item.id === dropping.id) {
+      lowerFirst(playerId, engine);
+    }
+
     const result = engine.dropItem(playerId, target);
     report(playerId, target, result, engine);
 
@@ -39,6 +60,36 @@ const drop: ICommandDef = {
     // retreat.
   },
 };
+
+// Its own switch rather than remove's report, because only one answer here
+// says anything: an empty hand cannot happen on a blade just read as held, and
+// a disconnect leaves the drop below to answer no-player. A fault is thrown,
+// before anything is dropped, so a record that cannot be cleared is never left
+// behind by a drop that went ahead anyway.
+function lowerFirst(playerId: string, engine: IEngineAPI): void {
+  const result = lower(playerId, engine);
+
+  switch (result.status) {
+    case 'lowered':
+      engine.sendTo(playerId, {
+        type: 'narrative',
+        content: `You lower the ${result.item.name}.`,
+      });
+      return;
+
+    case 'empty-handed':
+    case 'no-player':
+      return;
+
+    case 'faulty':
+      throw new Error(result.message);
+
+    default: {
+      const unreported: never = result;
+      return unreported;
+    }
+  }
+}
 
 // Lifted out of execute for the shape rather than for the ordering take needs —
 // nothing runs after the call here — so that the four answers read as one list
