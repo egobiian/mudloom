@@ -36,6 +36,22 @@ const HEALTH_PATH = '/healthz';
 
 const INDEX_FILE = '/index.html';
 
+// A bound on what one frame can make this server buffer and parse, refused by
+// engine.io before socket.io decodes the packet or JSON.parse sees it, in place
+// of a 1 MB default no client of this game has a use for. It is not the command
+// limit: that stays in the session, so it holds for every transport. The size
+// is set by it, though. A command at the session's 2048 UTF-16 code units, every
+// one JSON-escaped as six-byte \uXXXX, is about 12 KiB plus the event envelope,
+// so every command that length allows still arrives, to be run or refused there;
+// a bigger frame is not a command any client sends.
+//
+// Over websocket, ws closes the connection with 1009 and engine.io closes the
+// socket on that error, so `disconnect` fires as for any drop. Over polling the
+// POST is answered 413 and its payload discarded, and engine.io does not end the
+// session there: the client sees a failed post and drops it, or the ping
+// timeout does.
+const MAX_MESSAGE_BYTES = 16 * 1024;
+
 // Listen events first, emit events second: reversed, the generics still
 // typecheck and then reject every emit this file makes.
 type GameSocket = Socket<ClientToServerEvents, ServerToClientEvents>;
@@ -111,7 +127,9 @@ export class SocketIOTransport implements ITransport {
       });
     });
 
-    this.io = new IOServer<ClientToServerEvents, ServerToClientEvents>(this.httpServer);
+    this.io = new IOServer<ClientToServerEvents, ServerToClientEvents>(this.httpServer, {
+      maxHttpBufferSize: MAX_MESSAGE_BYTES,
+    });
   }
 
   // Resolves once the port is accepting connections, and rejects when binding
