@@ -1,11 +1,13 @@
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { setImmediate } from 'node:timers';
+import { setImmediate, setTimeout } from 'node:timers';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { GameEngine } from '../packages/server/src/engine/GameEngine.ts';
+import type { GameEngineConfig } from '../packages/server/src/engine/GameEngine.ts';
+import type { CommandLimit } from '../packages/server/src/net/ConnectionHandler.ts';
 import type { ILogger } from '../packages/server/src/logging/logger.ts';
 import type { ServerMessage } from '../packages/server/src/net/transport.ts';
 // In-memory stores: isolation with nothing on disk, never the project's data/.
@@ -92,7 +94,11 @@ async function until(condition: () => boolean): Promise<void> {
   throw new Error('Condition never held.');
 }
 
-async function boot(): Promise<MemoryTransport> {
+// The rate-limit options go in as a partial config, spread over the defaults so a
+// test that leaves one out is leaving the option out and not setting it to undefined.
+async function bootEngine(
+  extra: Partial<GameEngineConfig> = {},
+): Promise<{ engine: GameEngine; transport: MemoryTransport }> {
   const dir = await makeWorld();
   const transport = new MemoryTransport();
   const engine = new GameEngine({
@@ -101,11 +107,16 @@ async function boot(): Promise<MemoryTransport> {
     logger: silent,
     stores: makeSqliteStores({ dbPath: ':memory:', logger: silent }),
     transports: [transport],
+    ...extra,
   });
   engines.push(engine);
   await engine.loadWorld();
   await engine.start();
-  return transport;
+  return { engine, transport };
+}
+
+async function boot(): Promise<MemoryTransport> {
+  return (await bootEngine()).transport;
 }
 
 function hasWelcome(client: IMemoryClient): boolean {
@@ -223,5 +234,246 @@ describe('the command length limit', () => {
     await until(() => hasWelcome(stranger));
 
     expect(outputs(stranger).some((o) => o.content === TOO_LONG)).toBe(false);
+  });
+});
+
+const TOO_FAST = 'You are sending commands too fast. What you send is ignored for a moment.';
+
+// Large enough that the window cannot roll during a test that is not about it.
+// The memory transport delivers synchronously, so a burst lands in one pulse.
+const SLOW_PULSE_MS = 60_000;
+
+function pongs(client: IMemoryClient): number {
+  return outputs(client).filter((o) => o.content === 'pong').length;
+}
+
+function tooFastErrors(client: IMemoryClient): number {
+  return outputs(client).filter((o) => o.type === 'error' && o.content === TOO_FAST).length;
+}
+
+function sendPings(client: IMemoryClient, times: number): void {
+  for (let i = 0; i < times; i += 1) {
+    client.send({ type: 'player:command', input: 'ping' });
+  }
+}
+
+async function waitForPulse(engine: GameEngine, pulse: number): Promise<void> {
+  const deadline = Date.now() + 3000;
+  while (engine.getPulseCount() < pulse) {
+    if (Date.now() > deadline) {
+      throw new Error(`Timed out waiting for pulse ${pulse}.`);
+    }
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 1);
+    });
+  }
+}
+
+describe('the command rate limit', () => {
+  it('lets every line through up to the limit, with no error', async () => {
+    const { transport } = await bootEngine({
+      pulseMs: SLOW_PULSE_MS,
+      commandLimit: { commands: 3, perPulses: 10 },
+    });
+    const client = await joinGame(transport, 'ada');
+    const seen = outputs(client).length;
+
+    sendPings(client, 3);
+    await until(() => pongs(client) >= 3);
+
+    expect(outputsAfter(client, seen)).toEqual([
+      { type: 'info', content: 'pong' },
+      { type: 'info', content: 'pong' },
+      { type: 'info', content: 'pong' },
+    ]);
+  });
+
+  it('drops the line that goes over with one error and does not run the command', async () => {
+    const { transport } = await bootEngine({
+      pulseMs: SLOW_PULSE_MS,
+      commandLimit: { commands: 3, perPulses: 10 },
+    });
+    const client = await joinGame(transport, 'ada');
+    const seen = outputs(client).length;
+
+    sendPings(client, 4);
+    await until(() => tooFastErrors(client) >= 1);
+
+    expect(outputsAfter(client, seen)).toEqual([
+      { type: 'info', content: 'pong' },
+      { type: 'info', content: 'pong' },
+      { type: 'info', content: 'pong' },
+      { type: 'error', content: TOO_FAST },
+    ]);
+  });
+
+  it('warns once per window however many lines go over', async () => {
+    const { transport } = await bootEngine({
+      pulseMs: SLOW_PULSE_MS,
+      commandLimit: { commands: 3, perPulses: 10 },
+    });
+    const client = await joinGame(transport, 'ada');
+    const seen = outputs(client).length;
+
+    sendPings(client, 13);
+    // Handled in order and delivered synchronously: everything is already here.
+    await tick();
+
+    const after = outputsAfter(client, seen);
+    expect(after.filter((o) => o.type === 'error')).toEqual([{ type: 'error', content: TOO_FAST }]);
+    expect(after.filter((o) => o.content === 'pong')).toHaveLength(3);
+    expect(after).toHaveLength(4);
+  });
+
+  it('lets lines through again once the window has passed, and warns again on going over in the next one', async () => {
+    const perPulses = 3;
+    const { engine, transport } = await bootEngine({
+      pulseMs: 5,
+      commandLimit: { commands: 2, perPulses },
+    });
+    const client = await joinGame(transport, 'ada');
+    // Starting just after a boundary leaves the burst the rest of a pulse; it is
+    // synchronous in any case, so it cannot straddle one.
+    await waitForPulse(engine, engine.getPulseCount() + 1);
+    const seen = outputs(client).length;
+
+    const opened = engine.getPulseCount();
+    sendPings(client, 3);
+    expect(pongs(client)).toBe(2);
+    expect(tooFastErrors(client)).toBe(1);
+
+    await waitForPulse(engine, opened + perPulses);
+    sendPings(client, 3);
+    await tick();
+
+    const after = outputsAfter(client, seen);
+    expect(after.filter((o) => o.content === 'pong')).toHaveLength(4);
+    expect(after.filter((o) => o.type === 'error')).toEqual([
+      { type: 'error', content: TOO_FAST },
+      { type: 'error', content: TOO_FAST },
+    ]);
+  });
+
+  it('keeps the count across a takeover, so reconnecting is not a way round the limit', async () => {
+    const { transport } = await bootEngine({
+      pulseMs: SLOW_PULSE_MS,
+      reconnectGracePulses: 40,
+      commandLimit: { commands: 2, perPulses: 10 },
+    });
+    const first = await joinGame(transport, 'ada');
+    const welcome = first.received.find((m) => m.type === 'game:welcome');
+    if (welcome === undefined || welcome.type !== 'game:welcome') {
+      throw new Error('Expected a game:welcome.');
+    }
+    sendPings(first, 2);
+    expect(pongs(first)).toBe(2);
+    expect(tooFastErrors(first)).toBe(0);
+
+    first.close();
+    const second = transport.connect();
+    clients.push(second);
+    second.send({ type: 'player:join', username: 'ada', resumeId: welcome.data.playerId });
+    await until(() => hasWelcome(second));
+    const seen = outputs(second).length;
+
+    // The window is the same one, still unwarned: the reclaimed connection gets
+    // the one error and nothing else, however many lines it sends.
+    sendPings(second, 3);
+    await tick();
+
+    expect(outputsAfter(second, seen)).toEqual([{ type: 'error', content: TOO_FAST }]);
+    expect(pongs(second)).toBe(0);
+  });
+
+  it('holds one flooding player to their own allowance and nobody else', async () => {
+    const { transport } = await bootEngine({
+      pulseMs: SLOW_PULSE_MS,
+      commandLimit: { commands: 3, perPulses: 10 },
+    });
+    const flooder = await joinGame(transport, 'ada');
+    const bystander = await joinGame(transport, 'bea');
+    const seen = outputs(bystander).length;
+
+    sendPings(flooder, 20);
+    sendPings(bystander, 3);
+    await tick();
+
+    expect(pongs(flooder)).toBe(3);
+    expect(tooFastErrors(flooder)).toBe(1);
+    expect(outputsAfter(bystander, seen)).toEqual([
+      { type: 'info', content: 'pong' },
+      { type: 'info', content: 'pong' },
+      { type: 'info', content: 'pong' },
+    ]);
+  });
+
+  it('runs every line when no limit is configured', async () => {
+    const { transport } = await bootEngine({ pulseMs: SLOW_PULSE_MS });
+    const client = await joinGame(transport, 'ada');
+
+    sendPings(client, 50);
+    await tick();
+
+    expect(pongs(client)).toBe(50);
+    expect(tooFastErrors(client)).toBe(0);
+  });
+
+  it('counts blank and over-long lines against the allowance', async () => {
+    const { transport } = await bootEngine({
+      pulseMs: SLOW_PULSE_MS,
+      commandLimit: { commands: 2, perPulses: 10 },
+    });
+    const client = await joinGame(transport, 'ada');
+    const seen = outputs(client).length;
+
+    client.send({ type: 'player:command', input: '' });
+    client.send({ type: 'player:command', input: echoLine('a', MAX_COMMAND_LENGTH + 1) });
+    sendPings(client, 1);
+    await tick();
+
+    const after = outputsAfter(client, seen);
+    // The over-long line was admitted, so it got its own length refusal; the
+    // ping is the one that went over.
+    expect(after.filter((o) => o.content === TOO_LONG)).toHaveLength(1);
+    expect(after.filter((o) => o.content === TOO_FAST)).toHaveLength(1);
+    expect(after.some((o) => o.content === 'pong')).toBe(false);
+  });
+});
+
+describe('the commandLimit option', () => {
+  function buildWith(commandLimit: unknown): GameEngine {
+    const config: GameEngineConfig = {
+      name: 'Option Test World',
+      gamePath: join(tmpdir(), 'mudloom-command-limits-never-loaded'),
+      logger: silent,
+      stores: makeSqliteStores({ dbPath: ':memory:', logger: silent }),
+      transports: [],
+    };
+    // Cast through unknown on purpose: the entry point may run as authored with
+    // nothing checking what it passes.
+    return new GameEngine({ ...config, commandLimit: commandLimit as CommandLimit });
+  }
+
+  it.each<[string, unknown]>([
+    ['zero commands', { commands: 0, perPulses: 10 }],
+    ['zero perPulses', { commands: 3, perPulses: 0 }],
+    ['negative commands', { commands: -1, perPulses: 10 }],
+    ['fractional commands', { commands: 1.5, perPulses: 10 }],
+    ['fractional perPulses', { commands: 3, perPulses: 2.5 }],
+    ['NaN commands', { commands: Number.NaN, perPulses: 10 }],
+    ['NaN perPulses', { commands: 3, perPulses: Number.NaN }],
+    ['infinite perPulses', { commands: 3, perPulses: Number.POSITIVE_INFINITY }],
+    ['a missing commands', { perPulses: 10 }],
+    ['a missing perPulses', { commands: 3 }],
+    ['a string for commands', { commands: '3', perPulses: 10 }],
+    ['a number instead of an object', 5],
+    ['null', null],
+    ['a string instead of an object', 'fast'],
+  ])('refuses %s at construction', (_label, value) => {
+    expect(() => buildWith(value)).toThrow(/commandLimit/);
+  });
+
+  it('accepts a valid limit', () => {
+    expect(() => buildWith({ commands: 3, perPulses: 10 })).not.toThrow();
   });
 });
