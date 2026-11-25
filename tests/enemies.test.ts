@@ -14,6 +14,7 @@ import type { IEnemyPublic, INPCPublic, WelcomePayload } from '@mudloom/shared';
 import { Enemy } from '../packages/server/src/entities/Enemy.ts';
 import { Room } from '../packages/server/src/entities/Room.ts';
 import { GameEngine } from '../packages/server/src/engine/GameEngine.ts';
+import { WorldManager } from '../packages/server/src/world/WorldManager.ts';
 import type { ILogger } from '../packages/server/src/logging/logger.ts';
 import type { ServerMessage } from '../packages/server/src/net/transport.ts';
 // Every engine in this file gets its own in-memory database: isolation with
@@ -74,6 +75,7 @@ describe('Enemy', () => {
       id: 'goblin',
       name: 'Goblin',
       kind: 'enemy',
+      protoId: 'goblin',
       description: 'A crouched shape at the edge of the light.',
     });
     expect('health' in projected).toBe(false);
@@ -170,6 +172,7 @@ describe('a throwaway world loading an enemy extended with fields of its own', (
         id: 'goblin',
         name: 'Goblin',
         kind: 'enemy',
+        protoId: 'goblin',
         description: 'A crouched shape at the edge of the light.',
       },
     ]);
@@ -358,6 +361,369 @@ describe("the shipped world's own reaction, wired through provoke()", () => {
   });
 });
 
+// Drives WorldManager directly on real throwaway files: the refusal under test
+// is a throw from loadEnemies, which a whole engine would only wrap. Values are
+// spelled as expressions because the world file is source text, so NaN and
+// Infinity reach the loader exactly as a creator would have written them.
+describe('enemy health and damage validation at load', () => {
+  const dirs: string[] = [];
+
+  afterAll(async () => {
+    await Promise.all(dirs.map((dir) => rm(dir, { recursive: true, force: true })));
+  });
+
+  // A fresh directory per call, because Node caches imports by URL and every
+  // case has to be imported for real.
+  async function makeWorld(
+    characterDir: 'enemies' | 'npcs',
+    fields: readonly string[],
+  ): Promise<{ world: WorldManager; characterPath: string; file: string }> {
+    const dir = await mkdtemp(join(tmpdir(), 'mudloom-enemy-numbers-'));
+    dirs.push(dir);
+
+    const roomsPath = join(dir, 'rooms');
+    const characterPath = join(dir, characterDir);
+    await mkdir(roomsPath);
+    await mkdir(characterPath);
+    await writeFile(
+      join(roomsPath, 'cave.ts'),
+      "export default { id: 'cave', name: 'Cave', start: true, exits: {} };\n",
+      'utf8',
+    );
+
+    const file = join(characterPath, 'goblin.ts');
+    await writeFile(
+      file,
+      [
+        'export default {',
+        "  id: 'goblin',",
+        "  name: 'Goblin',",
+        "  room: 'cave',",
+        ...fields.map((field) => `  ${field},`),
+        '};',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const world = new WorldManager();
+    await world.loadRooms(roomsPath);
+    return { world, characterPath, file };
+  }
+
+  async function loadError(promise: Promise<unknown>): Promise<Error> {
+    try {
+      await promise;
+    } catch (error) {
+      if (error instanceof Error) {
+        return error;
+      }
+      throw error;
+    }
+    throw new Error('Expected loadEnemies to throw, but it resolved.');
+  }
+
+  function enemiesIn(world: WorldManager): readonly unknown[] {
+    const room = world.getRoom('cave');
+    if (room === undefined) {
+      throw new Error('Expected the cave to have loaded.');
+    }
+    return room.getEnemies();
+  }
+
+  const badHealth: ReadonlyArray<readonly [string, string]> = [
+    ['0', '0'],
+    ['a negative number', '-5'],
+    ['NaN', 'NaN'],
+    ['Infinity', 'Infinity'],
+    ['-Infinity', '-Infinity'],
+    ['a string', "'20'"],
+    ['null', 'null'],
+  ];
+
+  const badDamage: ReadonlyArray<readonly [string, string]> = [
+    ['a negative number', '-1'],
+    ['NaN', 'NaN'],
+    ['Infinity', 'Infinity'],
+    ['a string', "'4'"],
+    ['null', 'null'],
+  ];
+
+  const refusals: ReadonlyArray<readonly [string, string, string]> = [
+    ...badHealth.map(([label, expr]) => ['health', label, expr] as const),
+    ...badDamage.map(([label, expr]) => ['damage', label, expr] as const),
+  ];
+
+  it.each(refusals)(
+    'refuses an enemy whose %s is %s, naming the file, the id and the field',
+    async (field, _label, expression) => {
+      const { world, characterPath, file } = await makeWorld('enemies', [`${field}: ${expression}`]);
+
+      const error = await loadError(world.loadEnemies(characterPath));
+
+      expect(error.message).toContain(file);
+      expect(error.message).toContain('goblin');
+      expect(error.message).toContain(field);
+    },
+  );
+
+  it.each(refusals)(
+    'does not place an enemy whose %s is %s',
+    async (field, _label, expression) => {
+      const { world, characterPath } = await makeWorld('enemies', [`${field}: ${expression}`]);
+
+      await loadError(world.loadEnemies(characterPath));
+
+      expect(enemiesIn(world)).toEqual([]);
+    },
+  );
+
+  it('accepts an enemy with neither health nor damage', async () => {
+    const { world, characterPath } = await makeWorld('enemies', []);
+
+    await world.loadEnemies(characterPath);
+
+    expect(enemiesIn(world)).toHaveLength(1);
+  });
+
+  it('accepts a damage of 0', async () => {
+    const { world, characterPath } = await makeWorld('enemies', ['health: 20', 'damage: 0']);
+
+    await world.loadEnemies(characterPath);
+
+    expect(enemiesIn(world)).toHaveLength(1);
+  });
+
+  it('accepts a fractional health', async () => {
+    const { world, characterPath } = await makeWorld('enemies', ['health: 0.5', 'damage: 1.5']);
+
+    await world.loadEnemies(characterPath);
+
+    expect(enemiesIn(world)).toHaveLength(1);
+  });
+
+  it('treats health: undefined as absent', async () => {
+    const { world, characterPath } = await makeWorld('enemies', [
+      'health: undefined',
+      'damage: undefined',
+    ]);
+
+    await world.loadEnemies(characterPath);
+
+    expect(enemiesIn(world)).toHaveLength(1);
+  });
+
+  it('still loads an NPC carrying a bad health, since only enemies are checked', async () => {
+    const { world, characterPath } = await makeWorld('npcs', ['health: -1']);
+
+    await world.loadNPCs(characterPath);
+
+    const room = world.getRoom('cave');
+    expect(room?.getNPCs()).toHaveLength(1);
+    expect(room?.getEnemies()).toEqual([]);
+  });
+});
+
 function describeMessage(message: ServerMessage | undefined): string {
   return message === undefined ? 'nothing' : `'${message.type}'`;
 }
+
+// A definition whose numbers are getters answers differently each time it is
+// asked, which is the one way to see how many times, and when, the loader reads
+// them. Each case counts its reads on globalThis under a key of its own, since
+// the world file is imported for real and shares nothing else with the test.
+describe('enemy numbers read once from a definition', () => {
+  const dirs: string[] = [];
+  const keys: string[] = [];
+  let serial = 0;
+
+  afterAll(async () => {
+    for (const key of keys) {
+      Reflect.deleteProperty(globalThis, key);
+    }
+    await Promise.all(dirs.map((dir) => rm(dir, { recursive: true, force: true })));
+  });
+
+  function readsOf(key: string): number {
+    const reads: unknown = Reflect.get(globalThis, key);
+    return typeof reads === 'number' ? reads : 0;
+  }
+
+  // A getter body that counts its own reads and answers `first` the first time
+  // and something else on every read after it.
+  function getter(field: string, key: string, first: string, later: string): string {
+    return (
+      `get ${field}() { const reads = (globalThis.${key} ?? 0) + 1; ` +
+      `globalThis.${key} = reads; return reads === 1 ? ${first} : ${later}; }`
+    );
+  }
+
+  function freshKey(label: string): string {
+    serial += 1;
+    const key = `__mudloomEnemyReads_${label}_${serial}`;
+    keys.push(key);
+    return key;
+  }
+
+  async function makeWorld(
+    fields: readonly string[],
+  ): Promise<{ world: WorldManager; enemiesPath: string; file: string }> {
+    const dir = await mkdtemp(join(tmpdir(), 'mudloom-enemy-reads-'));
+    dirs.push(dir);
+    const roomsPath = join(dir, 'rooms');
+    const enemiesPath = join(dir, 'enemies');
+    await mkdir(roomsPath);
+    await mkdir(enemiesPath);
+    await writeFile(
+      join(roomsPath, 'cave.ts'),
+      "export default { id: 'cave', name: 'Cave', start: true, exits: {} };\n",
+      'utf8',
+    );
+    const file = join(enemiesPath, 'goblin.ts');
+    await writeFile(
+      file,
+      [
+        'export default {',
+        "  id: 'goblin',",
+        "  name: 'Goblin',",
+        "  room: 'cave',",
+        ...fields.map((field) => `  ${field},`),
+        '};',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    const world = new WorldManager();
+    await world.loadRooms(roomsPath);
+    return { world, enemiesPath, file };
+  }
+
+  function liveEnemies(world: WorldManager): Enemy[] {
+    const room = world.getRoom('cave');
+    if (room === undefined) {
+      throw new Error('Expected the cave to have loaded.');
+    }
+    return room.getEnemies().filter((enemy) => enemy instanceof Enemy);
+  }
+
+  it('holds the health the definition passed validation with, not what a second read answers', async () => {
+    const key = freshKey('health');
+    const { world, enemiesPath } = await makeWorld([getter('health', key, '20', '-1')]);
+
+    await world.loadEnemies(enemiesPath);
+
+    expect(liveEnemies(world).map((enemy) => enemy.health)).toEqual([20]);
+  });
+
+  it('holds the damage the definition passed validation with, not what a second read answers', async () => {
+    const key = freshKey('damage');
+    const { world, enemiesPath } = await makeWorld([getter('damage', key, '4', '-1')]);
+
+    await world.loadEnemies(enemiesPath);
+
+    expect(liveEnemies(world).map((enemy) => enemy.damage)).toEqual([4]);
+  });
+
+  it('still refuses a getter whose first answer is invalid, with the error a plain value gets', async () => {
+    const key = freshKey('refused');
+    const { world, enemiesPath, file } = await makeWorld([getter('health', key, '-1', '20')]);
+
+    const error = await world.loadEnemies(enemiesPath).then(
+      () => undefined,
+      (caught: unknown) => (caught instanceof Error ? caught : undefined),
+    );
+
+    expect(error?.message).toContain(file);
+    expect(error?.message).toContain('goblin');
+    expect(error?.message).toContain('health');
+    expect(liveEnemies(world)).toEqual([]);
+  });
+
+  it('reads each getter once for a whole definition of three, and all three hold the same numbers', async () => {
+    const healthKey = freshKey('countHealth');
+    const damageKey = freshKey('countDamage');
+    const { world, enemiesPath } = await makeWorld([
+      'count: 3',
+      getter('health', healthKey, '20', '99'),
+      getter('damage', damageKey, '4', '99'),
+    ]);
+
+    await world.loadEnemies(enemiesPath);
+
+    expect(readsOf(healthKey)).toBe(1);
+    expect(readsOf(damageKey)).toBe(1);
+    const enemies = liveEnemies(world);
+    expect(enemies.map((enemy) => enemy.id)).toEqual(['goblin', 'goblin#2', 'goblin#3']);
+    expect(enemies.map((enemy) => enemy.health)).toEqual([20, 20, 20]);
+    expect(enemies.map((enemy) => enemy.damage)).toEqual([4, 4, 4]);
+  });
+
+  it('keeps a definition that is a class instance whole: private fields, getters and this all still work', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'mudloom-enemy-class-'));
+    dirs.push(dir);
+    await writeCaveWorld(
+      dir,
+      [
+        'class Goblin {',
+        "  id = 'goblin';",
+        "  room = 'cave';",
+        '  health = 20;',
+        '  damage = 4;',
+        "  #title = 'Goblin';",
+        '  get name() { return this.#title; }',
+        '  react(playerId, engine) {',
+        "    engine.sendTo(playerId, { type: 'info', content: `The ${this.#title} bares its teeth.` });",
+        '  }',
+        // An arrow in a field, because the engine calls the hook detached from
+        // the definition; the field is what keeps `this` the definition.
+        '  onInteract = (playerId, engine) => { this.react(playerId, engine); };',
+        '}',
+        'export default new Goblin();',
+        '',
+      ].join('\n'),
+    );
+    const transport = new MemoryTransport();
+    const engine = new GameEngine({
+      name: 'Class Enemy Test World',
+      gamePath: dir,
+      logger: silentLogger,
+      stores: makeSqliteStores({ dbPath: ':memory:', logger: silentLogger }),
+      transports: [transport],
+    });
+    let client: IMemoryClient | undefined;
+    try {
+      await engine.loadWorld();
+      await engine.start();
+      client = transport.connect();
+      client.send({ type: 'player:join', username: 'Tamsin' });
+      await new Promise<void>((resolve) => {
+        setImmediate(resolve);
+      });
+      const welcome = client.received[0];
+      if (welcome === undefined || welcome.type !== 'game:welcome') {
+        throw new Error('Expected a game:welcome first.');
+      }
+
+      expect(engine.getRoom('cave')?.enemies.map((enemy) => enemy.name)).toEqual(['Goblin']);
+      expect(engine.interactWith(welcome.data.playerId, 'goblin').status).toBe('interacted');
+
+      const lines = client.received.flatMap((message) =>
+        message.type === 'game:output' ? [message.data.content] : [],
+      );
+      expect(lines).toContain('The Goblin bares its teeth.');
+    } finally {
+      client?.close();
+      await engine.stop();
+    }
+  });
+
+  it('takes the numbers of new Enemy(def) and new Enemy(def, id) from the definition', () => {
+    const def = { id: 'goblin', name: 'Goblin', room: 'cave', health: 20, damage: 4 };
+
+    const plain = new Enemy(def);
+    const named = new Enemy(def, 'goblin#2');
+
+    expect([plain.id, plain.health, plain.damage]).toEqual(['goblin', 20, 4]);
+    expect([named.id, named.health, named.damage]).toEqual(['goblin#2', 20, 4]);
+  });
+});

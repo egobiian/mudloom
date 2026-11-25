@@ -1,4 +1,4 @@
-import type { IPlayerPublic, IRoomState, JoinRejection } from '@mudloom/shared';
+import type { IGroupPublic, IPlayerPublic, IRoomState, JoinRejection } from '@mudloom/shared';
 import { PROTOCOL_VERSION } from '@mudloom/shared';
 
 import { Player } from '../entities/Player.js';
@@ -14,9 +14,27 @@ import type { ClientMessage, IPlayerConnection, ServerMessage } from './transpor
 // without being told why.
 const MAX_USERNAME_LENGTH = 20;
 
+// Counted in UTF-16 code units for the same reason. A bound on what the parser
+// and every command the world authored are ever handed, so that no line of text
+// reaching them is longer than this whatever carried it. Generous enough that no
+// command a player really types comes near it: what does is a paste gone wrong
+// or a client that is not one.
+const MAX_COMMAND_LENGTH = 2048;
+
 // Unicode's own definition of a control character — C0, C1 and DEL. Spelling the
 // ranges out by hand is how one of them gets missed.
 const CONTROL_CHARACTERS = /\p{Cc}/u;
+
+// How many command lines one session may send in how many pulses. Server-owned,
+// so it stays out of @mudloom/shared: a client is told it is going too fast, not
+// what the numbers are. Declared here, where it is enforced, rather than beside
+// GameEngineConfig, which carries it: the engine already imports this module,
+// and a type declared on the other side would be the first thing in net/ to
+// reach back into engine/.
+export interface CommandLimit {
+  readonly commands: number;
+  readonly perPulses: number;
+}
 
 // Server-owned, so it stays out of @mudloom/shared.
 export interface ConnectionHandlerOptions {
@@ -27,14 +45,16 @@ export interface ConnectionHandlerOptions {
   // The record behind a name, which is the session's own business: this class
   // is what decides whether somebody may come in, and with persistence that
   // question is answered by a row rather than by an index in memory. The store
-  // and not the engine that holds it — three of the five methods are called
-  // from here, and the other two belong to the moments the engine owns, a move
-  // and a load.
+  // and not the engine that holds it — four of the seven methods are called
+  // from here: findByUsername, create, touch, and setRoom for a stored room the
+  // world has lost. The other three belong to the moments the engine owns, a
+  // load and a value being written, as a move is when it calls setRoom too.
   players: IPlayerStore;
   // Where a write goes when there is no promise for the caller to await. The
-  // teardown below is one of those: a transport calls disconnected() and reads
-  // nothing back, so the last_seen_at it produces is handed over rather than
-  // waited on. The join has the opposite shape and awaits its writes directly.
+  // teardown below is one of those: whether a transport's disconnected() or the
+  // pulse expiring a hold brought it here, nobody reads anything back, so the
+  // last_seen_at it produces is handed over rather than waited on. The join has
+  // the opposite shape and awaits its writes directly.
   writes: WriteQueue;
   // One call, and deliberately nothing larger. This class needs a command run;
   // it does not need the parser that resolves one, and it certainly does not
@@ -59,6 +79,13 @@ export interface ConnectionHandlerOptions {
   // into it, and each of these runs one hook and nothing else.
   runEnterHook: (room: Room, playerId: string) => void;
   runLeaveHook: (room: Room, playerId: string) => void;
+  // The world's own onPlayerJoin, withheld for the reason the two above are: it
+  // runs against the engine. No room in the signature, because the hook is about
+  // the world and the player entering it rather than about where they stand.
+  runJoinHook: (playerId: string) => void;
+  // The world's own onPlayerLeave, withheld and shaped like the one above. Named
+  // apart from runLeaveHook, which is the room's.
+  runPlayerLeaveHook: (playerId: string) => void;
   // The inventory mirror changing hands, in both directions. A Player object
   // lives exactly as long as its session, while the item instances a player
   // holds outlive every session — so the engine keeps the inventories of
@@ -69,6 +96,35 @@ export interface ConnectionHandlerOptions {
   // able to reach it on its own would be a handler holding the engine.
   attachInventory: (player: Player) => void;
   detachInventory: (player: Player) => void;
+  // Hands this player's unsaved values to the write queue. A departure is a real
+  // event, so what they changed since the last autosave is written now rather
+  // than left waiting on a timer. A callback for the reason the two above are:
+  // the values are a field on the engine.
+  flushPlayerValues: (playerId: string) => void;
+  // The group this player is in as a client sees it, or null for none, which
+  // is what follows every welcome. A callback for the reason the ones above
+  // are: the groups are a field on the engine, and so are the names that turn
+  // a group's ids into something a client can show.
+  groupOf: (playerId: string) => IGroupPublic | null;
+  // Takes a player whose session has ended out of their group, and tells the
+  // members still in it. The engine's for the same reason; this class decides
+  // only when a session is over, which is the moment it is called.
+  removeFromGroup: (playerId: string) => void;
+  // How many pulses a session outlives the connection it lost, already validated
+  // by the engine that owns the option. Zero is no hold at all: a dropped
+  // connection ends its session on the spot.
+  reconnectGracePulses: number;
+  // The pulse this run is on, as a closure because the count lives on the engine
+  // and moves. Counted in pulses rather than milliseconds so a hold needs no
+  // timer of its own, and a server that stalls does not expire a player for time
+  // the world itself never lived through.
+  currentPulse: () => number;
+  // The most command lines a session may send in a window of pulses, already
+  // validated and copied by the engine that owns the option. Required, with the
+  // undefined in the type rather than in a question mark, so that the engine has
+  // to say "no limit" rather than forget to pass one: undefined is no limit at
+  // all, and every line goes through.
+  commandLimit: CommandLimit | undefined;
 }
 
 // The session lifecycle: who is connected, who they are, and where they stand.
@@ -84,13 +140,24 @@ export class ConnectionHandler {
   private readonly onCommand: (playerId: string, input: string) => void;
   private readonly runEnterHook: (room: Room, playerId: string) => void;
   private readonly runLeaveHook: (room: Room, playerId: string) => void;
+  private readonly runJoinHook: (playerId: string) => void;
+  private readonly runPlayerLeaveHook: (playerId: string) => void;
   private readonly attachInventory: (player: Player) => void;
   private readonly detachInventory: (player: Player) => void;
-  // Three views of the same players, each answering a question the others
-  // cannot. The connection is the teardown key, player.id is what the engine
-  // sends to, and the folded name is what answers `name-taken` and what a
-  // resumeId is matched against. All three are emptied together: a name index
-  // that does not clear leaves the world uninhabitable by accumulated ghosts.
+  private readonly flushPlayerValues: (playerId: string) => void;
+  private readonly groupOf: (playerId: string) => IGroupPublic | null;
+  private readonly removeFromGroup: (playerId: string) => void;
+  private readonly reconnectGracePulses: number;
+  private readonly currentPulse: () => number;
+  private readonly commandLimit: CommandLimit | undefined;
+  // Three views of the players in the world, each answering a question the
+  // others cannot. The connection is the teardown key, player.id is what the
+  // engine sends to, and the folded name is what answers `name-taken` and what
+  // finds the session a returning player takes over. A session with a live
+  // connection is in all three; a held one has lost its connection and is in the
+  // last two, which is what keeps it in the world while nothing on the wire can
+  // speak for it. All three are emptied together: a name index that does not
+  // clear leaves the world uninhabitable by accumulated ghosts.
   //
   // Keyed by the connection object and never by its id, which is the whole of
   // why a transport is free to number its connections however reads best in its
@@ -122,6 +189,40 @@ export class ConnectionHandler {
   // neither can outlive the attempt it belongs to.
   private readonly joiningConnections = new Set<IPlayerConnection>();
   private readonly diedJoining = new Set<IPlayerConnection>();
+  // The sessions waiting for their player to come back, by player id, with the
+  // pulse at which the wait is over. A number rather than a countdown, so that a
+  // pulse costs one comparison per entry and writes nothing. A player is in here
+  // or in byConnection and never in both: the hold starts by leaving that index
+  // and a takeover ends it by coming back to it.
+  private readonly held = new Map<string, number>();
+  // The players whose next disconnect is a real departure rather than a network
+  // failing: they quit, or their welcome could not be delivered. A mark has to
+  // survive from the moment it is made until a transport reports the close,
+  // which may be a later turn. Weak, so that a mark cannot outlive the Player it
+  // is on and nothing has to remember to remove it when a session ends.
+  private readonly ending = new WeakSet<Player>();
+  // The sessions whose onPlayerJoin has run, which are the only ones owed an
+  // onPlayerLeave: a world never cleans up after a player it did not set up. On
+  // the Player, which a takeover keeps and a new session does not share, and weak
+  // for the reason `ending` is.
+  private readonly joinHookRan = new WeakSet<Player>();
+  // Each session's place in the command limit: the pulse its current window
+  // opened on, how many lines it has sent in that window, and whether it has
+  // already been told it went over. On the Player and not the connection, so a
+  // takeover — which keeps the Player and brings a new connection — cannot be
+  // used to start counting again from zero: reconnecting is not a way round the
+  // limit. Weak for the reason `ending` is: the state lasts exactly as long as
+  // the session, and nothing has to remember to delete it when one ends. Per
+  // player because the allowance is one session's, so a client flooding the
+  // server spends its own and nobody else's.
+  private readonly commandWindows = new WeakMap<
+    Player,
+    { windowStart: number; count: number; warned: boolean }
+  >();
+  // Set once and never unset, because a handler lasts one run: the next start()
+  // builds another. From here on no disconnect is held, since there would be no
+  // pulse left to expire it and no write queue left to record it.
+  private shuttingDown = false;
 
   constructor(options: ConnectionHandlerOptions) {
     this.world = options.world;
@@ -132,8 +233,16 @@ export class ConnectionHandler {
     this.onCommand = options.onCommand;
     this.runEnterHook = options.runEnterHook;
     this.runLeaveHook = options.runLeaveHook;
+    this.runJoinHook = options.runJoinHook;
+    this.runPlayerLeaveHook = options.runPlayerLeaveHook;
     this.attachInventory = options.attachInventory;
     this.detachInventory = options.detachInventory;
+    this.flushPlayerValues = options.flushPlayerValues;
+    this.groupOf = options.groupOf;
+    this.removeFromGroup = options.removeFromGroup;
+    this.reconnectGracePulses = options.reconnectGracePulses;
+    this.currentPulse = options.currentPulse;
+    this.commandLimit = options.commandLimit;
   }
 
   // One of the two doors a transport knocks on, and everything a client can say
@@ -159,11 +268,43 @@ export class ConnectionHandler {
             connection: connection.id,
             error: messageOf(error),
           });
-          // Closed rather than left waiting: this connection is owed an answer
-          // that is no longer coming. If the failure came late enough that a
-          // session was already indexed, the close reaches disconnected() and
-          // that session is torn down through the one path that does it.
-          connection.close();
+          // Ended rather than left waiting: this connection is owed an answer
+          // that is no longer coming. A session already seated behind it goes
+          // through endSession, so that it is torn down rather than held. Its
+          // welcome may never have arrived: held, it could later resume without
+          // onPlayerJoin ever having run, or expire and run onLeave for a join
+          // that never completed.
+          //
+          // One or the other and never both. endSession closes this connection
+          // if it is still live, and a connection that has already reported its
+          // death must not be closed again: whatever carried it may be carrying
+          // another session by now.
+          const seated = this.sessionBehind(connection);
+          try {
+            if (seated === undefined) {
+              connection.close();
+            } else {
+              this.endSession(seated);
+            }
+          } catch (closeError) {
+            // Contained because this runs inside a promise's .catch, where a
+            // throw is an unhandled rejection that ends the process for everyone.
+            //
+            // A connection whose close threw cannot be relied on to report
+            // disconnected(), so a session still seated is ended here, or it
+            // would hold its name forever. The identity check is for a transport
+            // that reported the death and then threw: that session is already
+            // gone and must not be torn down twice. finishHeld because it is the
+            // contained route into finishSession; clearing a hold that does not
+            // exist costs nothing.
+            this.logger.error('A connection could not be closed after a failed join', {
+              connection: connection.id,
+              error: messageOf(closeError),
+            });
+            if (seated !== undefined && this.byPlayerId.get(seated.id) === seated) {
+              this.finishHeld(seated.id);
+            }
+          }
         });
         return;
 
@@ -199,11 +340,14 @@ export class ConnectionHandler {
     }
   }
 
-  // The other door, and the one teardown: it lives on the path that cannot be
-  // designed away, a connection dying. Every other way out of the world — a
-  // quit command, the client's Exit button — closes the connection and arrives
-  // here, because teardown in two places runs onLeave twice and broadcasts the
-  // departure twice (§8.1). Contained for the same reason received() is.
+  // The other door: it lives on the path that cannot be designed away, a
+  // connection dying. What that death means for the session is decided in
+  // leave(), which either holds it for a reconnection or ends it. A quit command
+  // and the client's Exit button close the connection and arrive here too,
+  // marked so that they are never held. Whatever the route, the ending itself is
+  // the one finishSession, because teardown in two places runs onLeave twice and
+  // broadcasts the departure twice (§8.1). Contained for the same reason
+  // received() is.
   //
   // It also arrives exactly once per connection (obligation 1 in transport.ts),
   // which is why a death this cannot resolve through byConnection — a join
@@ -222,15 +366,21 @@ export class ConnectionHandler {
     return this.byPlayerId.get(playerId);
   }
 
-  // What /healthz counts.
+  // What /healthz counts, held sessions included: each is still in a room and
+  // still holds its name.
   getPlayerCount(): number {
     return this.byPlayerId.size;
   }
 
-  // What the session `who` reads. Public projections and not the Player
-  // objects: a command reaching a connection through the list it was handed
-  // would be a way around every rule about who may write to whom, and the whole
-  // of what `who` has to say is already in IPlayerPublic.
+  // What the session `who` reads and what the engine's getPlayers answers with.
+  // Public projections and not the Player objects: a command reaching a
+  // connection through the list it was handed would be a way around every rule
+  // about who may write to whom, and the whole of what either caller needs is
+  // already in IPlayerPublic.
+  //
+  // Held players are listed. They are still standing in a room and the world
+  // still acts on them, so a list leaving them out would disagree with the
+  // room's own occupants for as long as the hold lasts.
   listPlayers(): IPlayerPublic[] {
     const players: IPlayerPublic[] = [];
 
@@ -262,8 +412,10 @@ export class ConnectionHandler {
         continue;
       }
 
-      // An id with nobody connected behind it is skipped, the same case
-      // occupantsOf() leaves out of a room's state.
+      // An id with no session behind it is skipped, the same case occupantsOf()
+      // leaves out of a room's state. A held player does have one and is handed
+      // to deliver() like anybody else, which is what declines to send: the
+      // rule about dead connections lives there, once, for every caller.
       const player = this.byPlayerId.get(playerId);
       if (player !== undefined) {
         this.deliver(player, message);
@@ -271,14 +423,27 @@ export class ConnectionHandler {
     }
   }
 
-  // The one place the server hands a message to a connection, and the reason
-  // it is one place: a transport promises that send() never throws (obligation
-  // 4 in transport.ts), and this is what the server does about the transport
-  // that breaks the promise. Uncontained, one throwing connection would cut a
-  // room's broadcast off at whoever came before it in the list, skip the
-  // close() a quit issues after its last message, and — from a move the pulse
-  // carries out — reach the timer with nothing above it to catch, ending the
-  // process for every player on every other transport. The containment costs
+  // The one place the server hands a message to a connection, which makes it
+  // the one place to hold two rules about doing so.
+  //
+  // It sends only to a connection the index still names as this player's. A
+  // held player's connection has reported its death, and that report does not
+  // mean nothing is left under it: a transport can lose a session while the
+  // wire beneath stays open and goes on to carry a different one, so a message
+  // written there would reach whoever is on it now. The engine decides this
+  // rather than trusting each transport to. The index and not the hold is what
+  // is asked, because a hold is removed before its teardown runs, and an onLeave
+  // writing to the player at expiry has to be refused as well. A session being
+  // torn down from a live disconnect keeps its entry until finishSession
+  // deletes it, so its onLeave writes exactly as it always has.
+  //
+  // It also contains the send. A transport promises that send() never throws
+  // (obligation 4 in transport.ts), and this is what the server does about the
+  // transport that breaks the promise. Uncontained, one throwing connection
+  // would cut a room's broadcast off at whoever came before it in the list, skip
+  // the close() a quit issues after its last message, and — from a move the
+  // pulse carries out — reach the timer with nothing above it to catch, ending
+  // the process for every player on every other transport. The containment costs
   // the failure exactly one connection, which is what it should have cost, and
   // it is the lesson of entity-hooks.ts applied to the wire: code this class
   // does not own never runs bare, whichever side of the seam it is on.
@@ -301,6 +466,10 @@ export class ConnectionHandler {
   // contents of one panel until their first take or drop, which is a message's
   // worth of damage and not a session's.
   deliver(player: Player, message: ServerMessage): void {
+    if (this.byConnection.get(player.connection) !== player) {
+      return;
+    }
+
     try {
       player.connection.send(message);
     } catch (error) {
@@ -313,13 +482,72 @@ export class ConnectionHandler {
     }
   }
 
+  // Ends every hold whose time has come. The pulse calls this, so nothing above
+  // it would catch a throw; finishHeld contains each player's teardown, and one
+  // that fails costs nobody else theirs.
+  //
+  // Over a snapshot, because a leave hook runs inside each teardown and can end
+  // another held session, or a reconnection can land from inside one. So each
+  // entry is read again before it is acted on: gone means somebody else already
+  // dealt with it, and a different expiry means it is a newer hold than the one
+  // this walk set out to end.
+  expireHeld(pulse: number): void {
+    for (const [playerId, expiresAtPulse] of [...this.held]) {
+      if (expiresAtPulse <= pulse && this.held.get(playerId) === expiresAtPulse) {
+        this.finishHeld(playerId);
+      }
+    }
+  }
+
+  // Ends this player's session on purpose, by whichever route the state of their
+  // connection leaves open. The mark comes first, so that the disconnect a close
+  // produces, now or on a later turn, is a departure and never a hold.
+  //
+  // A held player's connection has already reported its death, so no close of
+  // it would produce a disconnected() to act on, and closing it could cut a wire
+  // that now carries somebody else. Their session is finished here instead.
+  //
+  // The check before the close covers the remaining case: a leave hook calling
+  // quit while its own hold is being expired. The hold is gone by then, the
+  // teardown is already running, and the connection is just as dead, so there
+  // is nothing left to do. A live connection is still indexed, including one
+  // whose teardown is running on a disconnect, and is closed as it always was.
+  endSession(player: Player): void {
+    this.ending.add(player);
+
+    if (this.held.has(player.id) && this.byPlayerId.get(player.id) === player) {
+      this.finishHeld(player.id);
+      return;
+    }
+
+    if (this.byConnection.get(player.connection) === player) {
+      player.connection.close();
+    }
+  }
+
+  // The first thing a stopping engine does to its sessions, ahead of closing the
+  // transports. Held sessions have no connection for a transport to close, so
+  // nothing else would run their leave hooks or write their last_seen_at and
+  // values while the queue can still take them. The flag goes first, so a leave
+  // hook that drops somebody during this walk cannot start a new hold behind it.
+  beginShutdown(): void {
+    this.shuttingDown = true;
+
+    for (const playerId of [...this.held.keys()]) {
+      if (this.held.has(playerId)) {
+        this.finishHeld(playerId);
+      }
+    }
+  }
+
   // Called when the engine stops, so it can be started again against the same
   // world: the rooms outlive the transport, and a room still holding yesterday's
   // occupants would greet the next session with a crowd of ghosts.
   //
-  // No onLeave, unlike the teardown below. Closing the transport ends every
-  // connection, so a player who was connected has already left through that
-  // path with their room told and their hook run; whatever this still finds is
+  // No leave hook, unlike the teardown below. beginShutdown() has already
+  // finished every held session and closing the transport ends every connection,
+  // so a player who was in the world has already left through one of those two
+  // paths with their room told and their hooks run; whatever this still finds is
   // the residue of a server stopping, and a server stopping is not somebody
   // walking out of a room (§8.1).
   clear(): void {
@@ -330,11 +558,20 @@ export class ConnectionHandler {
       // the stop the way the rooms' floors do — in the engine's keeping,
       // waiting for the next session that claims it.
       this.detachInventory(player);
+      // Anyone still here is someone a transport failed to report, so this is
+      // the last chance to record when they were seen. Queued because stop()
+      // drains the queue after this call and before the stores close.
+      this.writes.enqueue('players.touch', { player: player.id }, async () => {
+        await this.players.touch(player.id);
+      });
     }
 
     this.byConnection.clear();
     this.byPlayerId.clear();
     this.byFoldedName.clear();
+    // Emptied with the indexes it refers to, so no entry can name a player the
+    // handler no longer has.
+    this.held.clear();
     // With them, so a name a join was still waiting on the store for is not
     // left claimed by an attempt that has nothing left to finish against — nor
     // a connection left marked, nor a death left recorded, by one.
@@ -386,17 +623,22 @@ export class ConnectionHandler {
     const folded = username.toLowerCase();
     const holder = this.byFoldedName.get(folded);
     if (holder !== undefined) {
-      // A resumeId is only ever an answer about the player already holding this
-      // name, so it grants nothing a plain join would not.
-      if (resumeId === holder.id) {
+      // Two ways back into a session. A matching resumeId reclaims one whose old
+      // connection may not have died yet. A hold needs no id at all, because a
+      // page reload loses it and telnet never sends one. That grants nothing
+      // new: identity is the username alone, and typing a name already claims
+      // that player whenever they are offline, which is what a held player is
+      // about to be.
+      if (resumeId === holder.id || this.held.has(holder.id)) {
         this.takeOver(holder, connection);
         return;
       }
 
       // name-taken, and what it now means is that this player is already
-      // playing — not that somebody else is using the name. One session per
-      // player: the second one would be the same character in two places, each
-      // walking out from under the other.
+      // playing on a live connection and this join did not present their id —
+      // not that somebody else is using the name. One session per player: the
+      // second one would be the same character in two places, each walking out
+      // from under the other.
       this.reject(connection, { reason: 'name-taken' });
       return;
     }
@@ -442,6 +684,18 @@ export class ConnectionHandler {
     const startRoom = this.world.getStartRoom();
 
     const found = await this.players.findByUsername(username);
+
+    // Before the first write: the stores may already belong to the next run, and
+    // a row created there by this attempt could refuse that run's own join for
+    // the same name at the unique index.
+    if (this.shuttingDown) {
+      this.logger.info('Abandoned a join: the engine stopped while the store answered', {
+        connection: connection.id,
+        player: username,
+      });
+      return;
+    }
+
     // A name nobody has claimed becomes a player, in the start room. A name
     // somebody has is that player, wherever they left off.
     const stored = found ?? (await this.players.create({ username, roomId: startRoom.id }));
@@ -490,12 +744,25 @@ export class ConnectionHandler {
       return;
     }
 
+    // Once the engine is stopping, clear() may already have emptied the records
+    // the check above reads, and the rooms outlive this handler, so a player
+    // seated now would stand in the next run's occupant list with nothing able
+    // to remove them. The flag and not the records, because it is set once and
+    // survives clear(), and this handler is never reused for another run.
+    if (this.shuttingDown) {
+      this.logger.info('Abandoned a join: the engine stopped while the store answered', {
+        connection: connection.id,
+        player: stored.username,
+      });
+      return;
+    }
+
     const player = new Player(stored, connection);
     player.currentRoomId = room.id;
 
     // Before the player is indexed or placed, so from the first moment
     // anything can reach them they are carrying what the record says they
-    // carry: the enter hook at the bottom of this method reads a whole player.
+    // carry: the two hooks at the bottom of this method read a whole player.
     this.attachInventory(player);
 
     // Indexed and placed before the welcome is sent, so the state the newcomer
@@ -546,6 +813,23 @@ export class ConnectionHandler {
       data: player.getItems().map((item) => item.toPublic()),
     });
 
+    // Behind the inventory, through deliver() for the same reason. The list is
+    // always empty at this point, since this Player was built a few lines up and
+    // stats are never stored, and it is sent anyway: a client that stayed open
+    // across a departure still holds the last session's numbers, and this message
+    // is what replaces them. Ahead of the hooks below, so a list the world
+    // publishes from onPlayerJoin lands after this one rather than being wiped.
+    this.deliver(player, { type: 'player:stats', data: player.getStats() });
+
+    // Behind the stats, through deliver() for the same reason, and sent even
+    // when the answer is null, which is what it normally is here: a session that
+    // ended took its player out of their group, and a group never outlives a
+    // stop. The message replaces what the client holds, so a client that stayed
+    // open across a departure is told it is in no group rather than left
+    // showing the last session's. Ahead of the hooks for the reason the stats
+    // are, so a group the world forms from onPlayerJoin lands after this.
+    this.deliver(player, { type: 'group:update', data: this.groupOf(player.id) });
+
     // The newcomer left out, whose own view of this arrived above. No `origin`:
     // it is absent exactly when a player spawns into the world rather than
     // walking in from somewhere (§6.3) — which is what returning to the room
@@ -558,14 +842,38 @@ export class ConnectionHandler {
 
     this.logger.info('Player joined', { player: player.username, room: room.id });
 
-    // Last of everything above, and the welcome is the part that matters: a
-    // hook speaks to the player through game:output, and a client that has not
-    // been welcomed is still on the login screen with nowhere to print it
-    // (§8.1). By this line the newcomer is placed and indexed, so a hook that
-    // asks the engine about them is answered about a player who is already
-    // wholly in the world. Behind the log line too, so a hook that fails is
-    // reported after the join it belongs to.
+    // A transport may report a death synchronously inside the welcome's send.
+    // With no grace that teardown has already run, so onPlayerJoin would
+    // initialize somebody who is gone, with no onPlayerLeave ever to follow it.
+    if (this.byPlayerId.get(player.id) !== player) {
+      return;
+    }
+
+    // The two hooks come last of everything above, and the welcome is the part
+    // that matters: a hook speaks to the player through game:output, and a
+    // client that has not been welcomed is still on the login screen with
+    // nowhere to print it (§8.1). By this line the newcomer is placed and
+    // indexed, so a hook that asks the engine about them is answered about a
+    // player who is already wholly in the world. Behind the log line too, so a
+    // hook that fails is reported after the join it belongs to.
     //
+    // The world's before the room's, so that an onEnter reads whatever state
+    // onPlayerJoin initialized. Here and not in takeOver(), because a player
+    // reclaiming their own session never left.
+    //
+    // Marked first, so a hook that throws or ends its own session from inside
+    // still counts as having run: it may have set up state before it stopped.
+    this.joinHookRan.add(player);
+    this.runJoinHook(player.id);
+
+    // The join hook can end this session: it can reach the quit command through
+    // getCommands(), and a transport may deliver disconnected() synchronously
+    // inside close(). That teardown has already run onLeave and taken them out
+    // of the room, so an onEnter now would greet somebody who is not there.
+    if (this.byPlayerId.get(player.id) !== player) {
+      return;
+    }
+
     // The room they actually entered, which for a returning player is the one
     // they left: a room's onEnter is what that room does about somebody
     // standing in it, and firing the start room's for a player who arrived
@@ -607,11 +915,20 @@ export class ConnectionHandler {
     return username;
   }
 
-  // A reconnecting player reclaiming their own session. For the room nothing
-  // happened, so it is told nothing: no room:playerLeft, no room:playerJoined
-  // and no onLeave either — a player who never left is not one the room says
-  // goodbye to.
+  // A reconnecting player reclaiming their own session, whether its old
+  // connection is still open or it was being held after losing one. For the room
+  // nothing happened, so it is told nothing: no room:playerLeft, no
+  // room:playerJoined and no onLeave either — a player who never left is not one
+  // the room says goodbye to.
   private takeOver(player: Player, connection: IPlayerConnection): void {
+    // Both before anything can fail or re-enter. The hold is over because the
+    // player is back. The mark goes too because a transport may report a close
+    // on a later turn: a reconnection landing after `quit` has rescued this
+    // session, and a mark left on it would end it at its next network failure
+    // instead of holding it.
+    const wasHeld = this.held.delete(player.id);
+    this.ending.delete(player);
+
     const previous = player.connection;
 
     // Dropped from the connection index before the old one is closed, and that
@@ -619,7 +936,25 @@ export class ConnectionHandler {
     // entry is gone the teardown it would otherwise run finds nothing.
     // Reversed, the reconnection tears down the session it came to rescue.
     this.byConnection.delete(previous);
-    previous.close();
+
+    // Not for a held player, whose old connection has already reported its death
+    // and has nothing left to close. The reconnection may have arrived over the
+    // very wire that connection used, and closing it could cut the session this
+    // call is in the middle of rescuing.
+    if (!wasHeld) {
+      // Contained, because the player has already left the connection index: a
+      // throw here would strand them with no connection and no hold, so nothing
+      // could ever end the session and the name would stay taken.
+      try {
+        previous.close();
+      } catch (error) {
+        this.logger.error('The previous connection could not be closed on a takeover', {
+          player: player.username,
+          connection: previous.id,
+          error: messageOf(error),
+        });
+      }
+    }
 
     player.attach(connection);
     this.byConnection.set(connection, player);
@@ -655,11 +990,24 @@ export class ConnectionHandler {
       data: player.getItems().map((item) => item.toPublic()),
     });
 
+    // The one place the list is not empty on arrival. No hook runs on a takeover,
+    // so the world has no moment to publish it again: the Player kept it through
+    // the reconnection, and only this puts it back on the new client's screen.
+    this.deliver(player, { type: 'player:stats', data: player.getStats() });
+
+    // Here the answer may well be a group: a held player is still a member,
+    // since they never left. No hook runs on a takeover to say so again and the
+    // client that arrived holds nothing, so only this puts the group back on
+    // its screen. Sent whatever the answer, for the rule the join's follows.
+    this.deliver(player, { type: 'group:update', data: this.groupOf(player.id) });
+
     this.logger.info('Player resumed a session', { player: player.username, room: room.id });
   }
 
   // Everything a command has to survive before there is a line to parse, which
-  // is now one question: whose command is it?
+  // is three questions: whose command is it, is that session within its limit,
+  // and is the line short enough to hand on? All three asked here rather than in
+  // a transport, so they hold for every one.
   private command(connection: IPlayerConnection, input: string): void {
     const player = this.byConnection.get(connection);
 
@@ -674,12 +1022,98 @@ export class ConnectionHandler {
       return;
     }
 
+    // Counted before the length is looked at, so every line a session sends
+    // spends its allowance — a blank one and an over-long one included. The
+    // limit protects the loop every player shares, not the parser: a flood of
+    // lines the parser would refuse costs the server a turn each all the same,
+    // and answering each with its own refusal is exactly the work a flood must
+    // not be able to buy.
+    if (!this.admitCommand(player)) {
+      return;
+    }
+
+    // Refused and not truncated: a command cut short is a different command,
+    // and running it would act on something the player never typed. Answered,
+    // because this player is in the world with somewhere to print it, and the
+    // line names the limit so they know what to change. Logged at debug like a
+    // rejected join, the other refusal a player can fix — the length and never
+    // the content, which is theirs and could be anything.
+    if (input.length > MAX_COMMAND_LENGTH) {
+      this.deliver(player, {
+        type: 'game:output',
+        data: {
+          type: 'error',
+          content: `That command is too long. A command is at most ${MAX_COMMAND_LENGTH} characters.`,
+        },
+      });
+      this.logger.debug('Command refused: too long', {
+        player: player.username,
+        length: input.length,
+      });
+      return;
+    }
+
     // Handed over as typed, whitespace and all. The parser already reads a blank
     // line as a player pressing Enter and answers nothing; a second rule about
     // it here is the one that goes stale when that one changes.
     this.onCommand(player.id, input);
   }
 
+  // Whether this line falls inside the session's allowance, counting it if it
+  // does. A fixed window counted in pulses: one opens on the first line after the
+  // last has run out, lasts perPulses pulses, and lets the first `commands` lines
+  // in it through. Pulses and not a clock of its own, because the pulse is the
+  // unit every other rhythm here is counted in, and a second clock would be one
+  // more thing a test had to wait on in real seconds. A server that stalls does
+  // not refill anybody's allowance for time the world never lived through.
+  //
+  // The line that goes over is answered, once, and every further one in the same
+  // window is dropped in silence: the player has to be told why their commands
+  // stopped working, but one error per dropped line would hand a flooding client
+  // a message back for every message it sends, which is the amplification the
+  // limit exists to refuse. Logged once per window that went over for the same
+  // reason, at warn because a client that floods is something an operator wants
+  // to know about — the limit and the player, never the lines, which are theirs.
+  private admitCommand(player: Player): boolean {
+    const limit = this.commandLimit;
+    if (limit === undefined) {
+      return true;
+    }
+
+    const pulse = this.currentPulse();
+    let current = this.commandWindows.get(player);
+    if (current === undefined || pulse - current.windowStart >= limit.perPulses) {
+      current = { windowStart: pulse, count: 0, warned: false };
+      this.commandWindows.set(player, current);
+    }
+
+    // Counted only while it is under the limit, so a window that goes over holds
+    // a count that stops there rather than one growing with every dropped line.
+    if (current.count < limit.commands) {
+      current.count += 1;
+      return true;
+    }
+
+    if (!current.warned) {
+      current.warned = true;
+      this.deliver(player, {
+        type: 'game:output',
+        data: {
+          type: 'error',
+          content: 'You are sending commands too fast. What you send is ignored for a moment.',
+        },
+      });
+      this.logger.warn('Commands refused: over the limit', {
+        player: player.username,
+        commands: limit.commands,
+        perPulses: limit.perPulses,
+      });
+    }
+
+    return false;
+  }
+
+  // Decides what a dead connection means for the session behind it.
   private leave(connection: IPlayerConnection): void {
     const player = this.byConnection.get(connection);
 
@@ -699,15 +1133,103 @@ export class ConnectionHandler {
       return;
     }
 
-    const room = this.roomOf(player);
-    if (room !== undefined) {
-      // Before any part of the departure, and the three indexes below are
-      // cleared after this whole block for the same reason: the player is still
-      // in the occupant list and still reachable by id, so a hook that asks the
-      // engine where they are is answered with this room rather than with
-      // nothing (§8.1).
-      this.runLeaveHook(room, player.id);
+    // Held, and for the world nothing has happened: no hook, no broadcast, the
+    // inventory still on the Player and the store untouched, because a player
+    // who comes back in time never left. Only the connection index lets go,
+    // since that connection is dead and nothing may resolve through it again.
+    if (this.reconnectGracePulses > 0 && !this.shuttingDown && !this.ending.has(player)) {
+      const expiresAtPulse = this.currentPulse() + this.reconnectGracePulses;
 
+      this.byConnection.delete(connection);
+      this.held.set(player.id, expiresAtPulse);
+      this.logger.info('Holding a session for reconnection', {
+        player: player.username,
+        expiresAtPulse,
+      });
+      return;
+    }
+
+    this.finishSession(player);
+  }
+
+  // The session seated behind a connection, live or held. The held walk is for a
+  // connection that died before the failure being answered: it has already left
+  // byConnection, and missing it there would leave a session held whose join
+  // never completed.
+  private sessionBehind(connection: IPlayerConnection): Player | undefined {
+    const indexed = this.byConnection.get(connection);
+    if (indexed !== undefined) {
+      return indexed;
+    }
+
+    for (const playerId of this.held.keys()) {
+      const player = this.byPlayerId.get(playerId);
+      if (player?.connection === connection) {
+        return player;
+      }
+    }
+
+    return undefined;
+  }
+
+  // Ends one hold, with the entry removed first: the leave hook inside the
+  // teardown can reach this same player again, through quit for one, and must
+  // find them no longer held rather than finish them twice.
+  //
+  // Contained because the callers have nothing above them that would catch: the
+  // pulse timer, and walks over several players where one failure must not stop
+  // the rest.
+  private finishHeld(playerId: string): void {
+    this.held.delete(playerId);
+
+    const player = this.byPlayerId.get(playerId);
+    if (player === undefined) {
+      return;
+    }
+
+    try {
+      this.finishSession(player);
+    } catch (error) {
+      this.logger.error('Teardown of a held session failed', {
+        player: player.username,
+        error: messageOf(error),
+      });
+    }
+  }
+
+  // Apart from noticing a dead connection, because this is the one path that
+  // ends a session, whatever triggered it.
+  private finishSession(player: Player): void {
+    // Read before the leave hooks run, so a hook cannot change which entry is
+    // deleted below.
+    const connection = player.connection;
+
+    const room = this.roomOf(player);
+
+    // Before any part of the departure, and the three indexes below are cleared
+    // after it for the same reason: the player is still in the occupant list and
+    // still reachable by id, so a hook that asks the engine where they are is
+    // answered with this room rather than with nothing (§8.1).
+    if (room !== undefined) {
+      this.runLeaveHook(room, player.id);
+    }
+
+    // Outside that check, because a player standing in a room the world no longer
+    // declares is leaving too. The mark is consumed before the call, so nothing
+    // the hook reaches, quit included, can run it a second time.
+    if (this.joinHookRan.delete(player)) {
+      this.runPlayerLeaveHook(player.id);
+    }
+
+    // After onPlayerLeave, so that hook still finds the player in their group
+    // and can read it or speak to it on the way out, and outside both checks
+    // above, because a member leaves their group whether or not the join hook
+    // ran and whether or not they stand in a room. The members still in it are
+    // told and the leaver is not: their session is over. A hook that already
+    // called leaveGroup leaves nothing to do here.
+    this.removeFromGroup(player.id);
+
+    if (room !== undefined) {
       room.removePlayer(player.id);
       // Nobody left out: the line above took the leaver out of the occupant
       // list, so the fan-out already reaches exactly the people staying. No
@@ -723,18 +1245,26 @@ export class ConnectionHandler {
     this.byPlayerId.delete(player.id);
     this.byFoldedName.delete(player.username.toLowerCase());
 
-    // After the leave hook above, which still read a carried inventory, and
+    // After the leave hooks above, which still read a carried inventory, and
     // before the Player object goes out of reach with the indexes: the items
     // it holds mirror rows that still name this player, so they go back to the
     // engine's keeping rather than out with the session.
     this.detachInventory(player);
 
+    // Whether or not they stand in a room the world still declares, and after
+    // both leave hooks, so whatever either one set goes out with the rest. A
+    // player who reconnected never reaches here: a takeover removed the old
+    // connection from the index and cleared any hold first, because they have
+    // not left.
+    this.flushPlayerValues(player.id);
+
     // The last thing the record hears about this session, and the reason it is
     // a write rather than nothing: the name is no longer held in memory, so
     // when they come back the row is the whole of what says they were ever
-    // here. Handed to the queue and not awaited, because a transport calls
-    // disconnected() and reads nothing back — the queue drains before the
-    // stores close, so an orderly shutdown still records everybody it dropped.
+    // here. Handed to the queue and not awaited, because neither a transport
+    // calling disconnected() nor a pulse expiring a hold reads anything back —
+    // the queue drains before the stores close, so an orderly shutdown still
+    // records everybody it dropped.
     this.writes.enqueue('players.touch', { player: player.id }, async () => {
       await this.players.touch(player.id);
     });
@@ -764,8 +1294,8 @@ export class ConnectionHandler {
 
     for (const playerId of room.getPlayers()) {
       const player = this.byPlayerId.get(playerId);
-      // An id with nobody connected behind it is not projected. Today that
-      // cannot happen; once players outlive a connection it is one who is offline.
+      // An id with no session behind it is not projected. A held player has one
+      // and is projected: they are still standing here, connection or not.
       if (player !== undefined) {
         occupants.push(player.toPublic());
       }

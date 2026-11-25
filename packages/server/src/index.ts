@@ -3,6 +3,10 @@
 // point is app/main.ts, which is the creator's and lives outside this package.
 export { GameEngine } from './engine/GameEngine.js';
 export type { GameEngineConfig } from './engine/GameEngine.js';
+// Named so a caller can build one apart from the config that carries it. Declared
+// beside the session rules that enforce it, which is why it is exported from
+// there and not from the engine.
+export type { CommandLimit } from './net/ConnectionHandler.js';
 // A caller who wants their own logger has to be able to declare it, and the
 // default is exported beside the type because a process has more than one thing
 // to write for: a store implementation living outside this package must not pick
@@ -32,6 +36,7 @@ export type {
   IPlayerStore,
   IStoredItem,
   IStoredPlayer,
+  IStoredPlayerValue,
   IStores,
   ItemHolder,
 } from './persistence/stores.js';

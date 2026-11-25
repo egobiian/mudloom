@@ -1,3 +1,4 @@
+import type { ILootBearer } from '../behaviour/loot.ts';
 import type { IReactive } from '../behaviour/provoke.ts';
 
 // What each verb costs the goblin, as the odds it answers at all. On the
@@ -29,19 +30,19 @@ const PROVOCATION: Record<string, number> = {
 };
 
 // The world's first enemy, and the reason the cave's floor sloping down and
-// away is worth noticing. Nothing can fight it: an enemy is a character a
-// client draws as a threat instead of as a shopkeeper, which is the whole of
-// what the engine claims about the kind, and it is enough to tell a player
-// walking in that the drip is not the only thing down here.
+// away is worth noticing. To the engine an enemy is a character a client draws
+// as a threat instead of as a shopkeeper, and that is the whole of what it
+// claims about the kind. Fighting it is this world's own rule, written in
+// game/behaviour/combat.ts.
 //
-// Nothing can fight it and it answers anyway, which is what react below is. The
-// field is this world's own, declared in game/behaviour/provoke.ts and called
-// from there; the engine loads this file as an IEnemyDef and never learns the
-// field is here. It reads an id, a name, a room and a description, hands a
-// client a name and a kind, and leaves the rest of the object alone. Extending
-// the contract is the world's to do and the world's to carry, and nothing was
-// asked of the engine for any of this.
-const goblin: IReactive = {
+// It also answers what a player does near it, fight or no fight, which is what
+// react below is. The field is this world's own, declared in
+// game/behaviour/provoke.ts and called from there; the engine loads this file
+// as an IEnemyDef and never learns the field is here. It reads an id, a name, a
+// room and a description, hands a client a name and a kind, and leaves the rest
+// of the object alone. Extending the contract is the world's to do and the
+// world's to carry, and nothing was asked of the engine for any of this.
+const goblin: IReactive & ILootBearer = {
   id: 'goblin',
   name: 'Goblin',
   room: 'dark-cave',
@@ -51,17 +52,17 @@ const goblin: IReactive = {
   // the dark is keeping.
   description:
     'A crouched shape at the edge of the light, wet to the shoulder from the wall.',
-  // Nothing reads this yet, so it is a statement about the goblin rather than
-  // an input: a small body with a small limit, set now so that the day combat
-  // arrives it finds a world already declaring what its creatures can take.
-  //
-  // No damage beside it, and no loot, for the reason the reaction below is
-  // neither: what a goblin takes off somebody is a number, and a number guessed
-  // at before there are fights is one nobody could check, sitting in this file
-  // looking exactly as settled as the one above it. A reaction costs no such
-  // number. It is a sentence and a probability, and anybody opening this file
-  // can read both and disagree with them.
+  // A small body with a small limit: a few rounds for one player, and fewer for
+  // two. Where it starts each run, since what it has left is never stored.
   health: 20,
+  // The most one blow can take. combat.ts rolls from half of this, rounded up,
+  // so a goblin hits for 3 to 6.
+  damage: 6,
+  // What falls when it does, rolled by game/behaviour/loot.ts on each defeat
+  // and gone from the floor again a few minutes later. Even odds on a draught,
+  // so a player who came out of the fight hurt has a fair chance of something
+  // to mend it with, and no promise of one.
+  loot: [{ item: 'healing-draught', chance: 1 / 2 }],
 
   // Parameters unannotated: the object is declared IReactive, so that
   // interface's own signature types them, and playerId is a string, engine an
@@ -91,9 +92,9 @@ const goblin: IReactive = {
     // the edge of the light — and only the person it came at knows how close it
     // got.
     //
-    // Nothing lands, and the sentence is careful about that: there is no combat
-    // in this engine, so a line claiming a wound would be the one thing in this
-    // file the world cannot back up.
+    // Nothing lands, and the sentence is careful about that: a reaction writes
+    // no health, so a line claiming a wound would be the one thing in this file
+    // the world cannot back up.
     engine.sendTo(playerId, {
       type: 'combat',
       content:

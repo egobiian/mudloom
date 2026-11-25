@@ -1,8 +1,10 @@
 import type { ReactNode } from 'react';
 
-import type { IEnemyPublic, IItemPublic, INPCPublic, IPlayerPublic, IRoomState } from '@mudloom/shared';
+import type { IEnemyPublic, IGroupPublic, IItemPublic, INPCPublic, IPlayerPublic, IRoomState, IStat } from '@mudloom/shared';
 
+import { GroupPanel } from './GroupPanel.js';
 import { Inventory } from './Inventory.js';
+import { StatBar } from './StatBar.js';
 
 export interface SidebarProps {
   room: IRoomState;
@@ -10,19 +12,27 @@ export interface SidebarProps {
   // what a room holds, and inventory:update carries what the player holds,
   // two lists the server never merges into one.
   inventory: IItemPublic[];
+  // The player's group as group:update last sent it, null when ungrouped. It
+  // is its own prop for the same reason: a group follows the player from room
+  // to room, so it is no part of what a room holds.
+  group: IGroupPublic | null;
+  // Lets the group mark the player's own entry.
+  playerId: string;
   onCommand: (input: string) => void;
 }
 
-// Who else is in the room, plus what the player is carrying, as the right
-// column shows it: Inventory, then three sibling presence panels, each with
-// its count and its own accent.
+// Who else is in the room, plus what the player is carrying and who they are
+// grouped with, as the right column shows it: the group first, since it is the
+// one panel that is about people rather than the room, then Inventory, then
+// three sibling presence panels, each with its count and its own accent.
 //
 // Not collapsible. The design has them always open, and a section that already
 // disappears when it is empty gains nothing from also being foldable — the fold
 // would only ever hide something the player asked to see.
-export function Sidebar({ room, inventory, onCommand }: SidebarProps) {
+export function Sidebar({ room, inventory, group, playerId, onCommand }: SidebarProps) {
   return (
     <>
+      <GroupPanel group={group} playerId={playerId} />
       <Inventory items={inventory} onCommand={onCommand} />
 
       {/* Players are listed and not clickable. `interact` searches characters —
@@ -45,16 +55,13 @@ export function Sidebar({ room, inventory, onCommand }: SidebarProps) {
           not a permanent one. */}
       <Presence title="NPCs" accent="npcs" count={room.npcs.length}>
         {room.npcs.map((npc: INPCPublic) => (
-          <InteractRow key={npc.id} name={npc.name} onCommand={onCommand} />
+          <InteractRow key={npc.id} name={npc.name} {...statsProp(npc.stats)} onCommand={onCommand} />
         ))}
       </Presence>
 
       <Presence title="Enemies" accent="enemies" count={room.enemies.length}>
-        {/* No health bar. The design draws one, but IEnemyPublic carries no
-            health and nothing yet fights — a bar over an invented
-            number would be the interface lying about the world. */}
         {room.enemies.map((enemy: IEnemyPublic) => (
-          <InteractRow key={enemy.id} name={enemy.name} onCommand={onCommand} />
+          <InteractRow key={enemy.id} name={enemy.name} {...statsProp(enemy.stats)} onCommand={onCommand} />
         ))}
       </Presence>
     </>
@@ -84,12 +91,20 @@ function Presence({ title, accent, count, children }: PresenceProps) {
   );
 }
 
+// Stats are optional on a character and exactOptionalPropertyTypes forbids
+// passing undefined to an optional prop, so the prop is spread in only when
+// there is something to show.
+function statsProp(stats: IStat[] | undefined): { stats?: readonly IStat[] } {
+  return stats !== undefined ? { stats } : {};
+}
+
 interface InteractRowProps {
   name: string;
+  stats?: readonly IStat[];
   onCommand: (input: string) => void;
 }
 
-function InteractRow({ name, onCommand }: InteractRowProps) {
+function InteractRow({ name, stats, onCommand }: InteractRowProps) {
   return (
     <div className="presence-row">
       <button
@@ -99,6 +114,13 @@ function InteractRow({ name, onCommand }: InteractRowProps) {
       >
         {name}
       </button>
+      {stats !== undefined && stats.length > 0 && (
+        <div className="presence-stats">
+          {stats.map((stat) => (
+            <StatBar key={stat.id} stat={stat} />
+          ))}
+        </div>
+      )}
     </div>
   );
 }

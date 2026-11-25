@@ -1,11 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
 import type {
+  CharacterStatsPayload,
   ChatMessage,
   GameOutput,
+  IEnemyPublic,
+  IGroupPublic,
   IItemPublic,
+  INPCPublic,
   IPlayerPublic,
   IRoomState,
+  IStat,
   JoinRejection,
   PlayerNotification,
   WelcomePayload,
@@ -25,6 +30,23 @@ import { RoomPanel } from './components/RoomPanel.js';
 import { Sidebar } from './components/Sidebar.js';
 import { useSocket } from './hooks/useSocket.js';
 
+// A copy of the character with its stats replaced. Overloaded so that each of
+// the room's two lists gets its own type back.
+function withStats(character: INPCPublic, stats: IStat[]): INPCPublic;
+function withStats(character: IEnemyPublic, stats: IStat[]): IEnemyPublic;
+function withStats(
+  character: INPCPublic | IEnemyPublic,
+  stats: IStat[],
+): INPCPublic | IEnemyPublic {
+  const next = { ...character };
+  if (stats.length > 0) {
+    next.stats = stats;
+  } else {
+    delete next.stats;
+  }
+  return next;
+}
+
 export default function App() {
   const { socket, connected } = useSocket();
 
@@ -36,6 +58,15 @@ export default function App() {
   // persisting for a reconnection — the server sends it again behind every
   // game:welcome.
   const [inventory, setInventory] = useState<IItemPublic[]>([]);
+  // The same rule once more, for the player's stats: player:stats carries the
+  // whole list, set outright, and arrives behind every game:welcome even when
+  // it is empty.
+  const [stats, setStats] = useState<IStat[]>([]);
+  // The same rule again, for the player's group: group:update carries the
+  // whole group, or null when the player has none, and is set outright. It
+  // also arrives behind every game:welcome, so a reconnection recovers it with
+  // nothing remembered here.
+  const [group, setGroup] = useState<IGroupPublic | null>(null);
   const [entries, setEntries] = useState<readonly LogEntry[]>([]);
   const [visited, setVisited] = useState<ReadonlyMap<string, VisitedRoom>>(new Map());
   const [rejection, setRejection] = useState<string | undefined>(undefined);
@@ -155,6 +186,8 @@ export default function App() {
       setPlayerId(undefined);
       setRoom(undefined);
       setInventory([]);
+      setStats([]);
+      setGroup(null);
       setEntries([]);
       setVisited(new Map());
       setRejection(undefined);
@@ -210,6 +243,47 @@ export default function App() {
       setInventory(items);
     };
 
+    // Replaces the list held, never merged into it: a stat the world no longer
+    // publishes has to disappear from the panel, and only a replacement can
+    // say so.
+    const handleStats = (next: IStat[]): void => {
+      setStats(next);
+    };
+
+    // Replaces the group held, never merged into it: a member who left has to
+    // disappear and a new leader has to take the mark, and only the whole group
+    // can say so. Members stay in the order the server sent them.
+    const handleGroup = (next: IGroupPublic | null): void => {
+      setGroup(next);
+    };
+
+    // Patches one character's stats in the room held. Searched in both lists
+    // by id, since the payload does not say which kind it is. An empty list
+    // drops the key rather than storing [], because absent is how the contract
+    // says "none". Nobody held, or nobody matching (a late message for someone
+    // who has already left), returns the same state so React skips the render.
+    const handleCharacterStats = (payload: CharacterStatsPayload): void => {
+      setRoom((previous) => {
+        if (previous === undefined) {
+          return previous;
+        }
+        const isNpc = previous.npcs.some((npc) => npc.id === payload.characterId);
+        const isEnemy = previous.enemies.some((enemy) => enemy.id === payload.characterId);
+        if (!isNpc && !isEnemy) {
+          return previous;
+        }
+        return {
+          ...previous,
+          npcs: previous.npcs.map((npc) =>
+            npc.id === payload.characterId ? withStats(npc, payload.stats) : npc,
+          ),
+          enemies: previous.enemies.map((enemy) =>
+            enemy.id === payload.characterId ? withStats(enemy, payload.stats) : enemy,
+          ),
+        };
+      });
+    };
+
     // The other half of §6.3: everybody who did not move patches their own
     // occupant list from a notification. The same notification also becomes a
     // log line, built in ChatLog rather than here — turning it into a sentence
@@ -243,6 +317,9 @@ export default function App() {
     socket.on('room:chat', handleChat);
     socket.on('room:update', handleRoomUpdate);
     socket.on('inventory:update', handleInventory);
+    socket.on('player:stats', handleStats);
+    socket.on('group:update', handleGroup);
+    socket.on('character:stats', handleCharacterStats);
     socket.on('room:playerJoined', handleJoined);
     socket.on('room:playerLeft', handleLeft);
 
@@ -256,6 +333,9 @@ export default function App() {
       socket.off('room:chat', handleChat);
       socket.off('room:update', handleRoomUpdate);
       socket.off('inventory:update', handleInventory);
+      socket.off('player:stats', handleStats);
+      socket.off('group:update', handleGroup);
+      socket.off('character:stats', handleCharacterStats);
       socket.off('room:playerJoined', handleJoined);
       socket.off('room:playerLeft', handleLeft);
     };
@@ -278,7 +358,7 @@ export default function App() {
       header={<Header onCommand={sendCommand} />}
       left={
         <>
-          <CharacterPanel player={me} />
+          <CharacterPanel player={me} stats={stats} />
           <RoomPanel room={room} onCommand={sendCommand} />
           <Minimap
             visited={visited}
@@ -294,7 +374,15 @@ export default function App() {
           <CommandInput onCommand={sendCommand} disabled={!connected} />
         </>
       }
-      right={<Sidebar room={room} inventory={inventory} onCommand={sendCommand} />}
+      right={(
+        <Sidebar
+          room={room}
+          inventory={inventory}
+          group={group}
+          playerId={playerId}
+          onCommand={sendCommand}
+        />
+      )}
     />
   );
 }

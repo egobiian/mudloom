@@ -1,6 +1,6 @@
 import type { ICommandDef } from '@mudloom/shared';
 
-import { reportMove } from '../behaviour/movement.ts';
+import { step } from '../behaviour/movement.ts';
 
 const northeast: ICommandDef = {
   name: 'northeast',
@@ -8,8 +8,7 @@ const northeast: ICommandDef = {
   description: 'Walk northeast.',
   usage: 'northeast',
   execute(playerId, _args, engine) {
-    const result = engine.movePlayer(playerId, 'northeast', { announce: true });
-    reportMove(playerId, 'northeast', result, engine);
+    step(playerId, 'northeast', engine);
   },
 };
 

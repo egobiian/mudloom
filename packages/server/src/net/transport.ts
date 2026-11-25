@@ -1,8 +1,11 @@
 import type {
+  CharacterStatsPayload,
   ChatMessage,
   GameOutput,
+  IGroupPublic,
   IItemPublic,
   IRoomState,
+  IStat,
   JoinRejection,
   PlayerNotification,
   WelcomePayload,
@@ -47,6 +50,21 @@ export type ServerMessage =
   // correct. Sent to one player and never to a room — what somebody carries is
   // theirs to see, and the floor they took it from is what room:update reports.
   | { type: 'inventory:update'; data: IItemPublic[] }
+  // The whole list on inventory:update's rule, so an empty one is a client told
+  // to clear what it holds rather than a message with nothing to say. Sent to one
+  // player and never to a room: these numbers are private to whoever they
+  // describe, which is why they travel apart from the IPlayerPublic a room sees.
+  | { type: 'player:stats'; data: IStat[] }
+  // One character's whole list, on the same rule, but sent to everyone in its
+  // room: what a world publishes about a character is public there. Apart from
+  // room:update so that a value changing on every hit does not resend the room.
+  | { type: 'character:stats'; data: CharacterStatsPayload }
+  // The whole group on inventory:update's rule, so a client that missed one is
+  // put right by the next. Sent to each member a change affects, one by one,
+  // and never to a room: a group is spread over whatever rooms its members
+  // stand in, and those rooms are full of people who are not in it. null is a
+  // player in no group, which is what somebody who has just left is sent.
+  | { type: 'group:update'; data: IGroupPublic | null }
   | { type: 'room:playerJoined'; data: PlayerNotification }
   | { type: 'room:playerLeft'; data: PlayerNotification }
   // The one member with no `data`, and the absence is the contract's rather
@@ -140,11 +158,12 @@ export interface ITransportHost {
   //
   // (1) The close always arrives. Every connection that dies ends here exactly
   // once, whatever ended it: the client dropped, the transport stopped, or the
-  // engine called close(). The whole teardown of a session hangs off this one
-  // call — it is where a player is unindexed, where their room is told, and
-  // where their name is released — so a transport that closed a connection
-  // quietly would leave a player indexed forever, holding a name nobody can use
-  // again.
+  // engine called close(). This is the session's only notice of the death, and
+  // what happens to the player starts here: either the teardown runs now — the
+  // player unindexed, their room told, their name released — or the session is
+  // held for a reconnection and that teardown runs when the hold ends. A
+  // transport that closed a connection quietly would get neither, and leave a
+  // player indexed forever, holding a name nobody can use again.
   //
   // (2) A connection the host never heard of is ordinary here, not an error.
   // Two cases produce one: a connection that opened, said nothing and died, and

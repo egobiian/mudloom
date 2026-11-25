@@ -174,11 +174,12 @@ describe('a whole session on a MemoryTransport, with no socket anywhere in it', 
     const amara = connect();
     const welcome = await joinAndWelcome(amara, 'Amara');
 
-    // Two messages, not one: the welcome, and the inventory:update seating a
-    // session always sends immediately behind it (empty here, since Amara
-    // owns nothing yet). Every index counted from a join elsewhere in this
-    // file is shifted by this same one message.
-    expect(amara.received).toHaveLength(2);
+    // Five messages, not one: the welcome, and the inventory:update, the
+    // engine's empty player:stats and the group:update (null) seating a session
+    // always sends immediately behind it, then the player:stats the world's
+    // onPlayerJoin publishes with her health. Every index counted from a join
+    // elsewhere in this file is shifted by these same four messages.
+    expect(amara.received).toHaveLength(5);
     expect(welcome.room.id).toBe('town-square');
     expect(welcome.room.exits).toEqual(['north', 'east']);
 
@@ -205,13 +206,23 @@ describe('a whole session on a MemoryTransport, with no socket anywhere in it', 
       setImmediate(settle);
     });
 
-    expect(jara.received).toHaveLength(2);
+    expect(jara.received).toHaveLength(5);
     // The welcome names who and where; nothing about it says what they hold.
     expect(welcomeDataOf(jara.received[0]).room.id).toBe('town-square');
     // The inventory follows on its own message, sent even though Jara owns
     // nothing — the client is told an empty list rather than told nothing,
     // so it never has to guess whether "nothing yet" means empty or unsent.
     expect(inventoryDataOf(jara.received[1])).toEqual([]);
+    // And the stats follow the inventory, empty for the same reason: this is
+    // the engine's own message, sent before the world's hook has had its say.
+    expect(jara.received[2]).toEqual({ type: 'player:stats', data: [] });
+    // Then the group, null since nobody has formed one.
+    expect(jara.received[3]).toEqual({ type: 'group:update', data: null });
+    // Then the hook's: the demo world publishes health for every arrival.
+    expect(jara.received[4]).toEqual({
+      type: 'player:stats',
+      data: [{ id: 'health', label: 'Health', value: 100, max: 100 }],
+    });
   });
 
   it('a command is answered with exactly one game:output naming the room', async () => {
@@ -220,10 +231,10 @@ describe('a whole session on a MemoryTransport, with no socket anywhere in it', 
 
     boris.send({ type: 'player:command', input: 'look' });
 
-    // Three, not two: the welcome and its inventory:update from the join,
-    // then the one game:output this command adds.
-    expect(boris.received).toHaveLength(3);
-    const output = outputDataOf(boris.received[2]);
+    // Six, not five: the welcome, its inventory:update, the two
+    // player:stats and the group:update from the join, then the one game:output this command adds.
+    expect(boris.received).toHaveLength(6);
+    const output = outputDataOf(boris.received[5]);
     expect(output.type).toBe('narrative');
     expect(output.content).toContain('Town Square');
   });
@@ -234,12 +245,13 @@ describe('a whole session on a MemoryTransport, with no socket anywhere in it', 
 
     cara.send({ type: 'player:command', input: 'north' });
 
-    // Four: welcome, its inventory:update, then the room:update and output
-    // this move adds.
-    expect(cara.received).toHaveLength(4);
-    const room = roomUpdateDataOf(cara.received[2]);
+    // Seven: welcome, its inventory:update, the two player:stats and the
+    // group:update, then the
+    // room:update and output this move adds.
+    expect(cara.received).toHaveLength(7);
+    const room = roomUpdateDataOf(cara.received[5]);
     expect(room.id).toBe('tavern');
-    expect(outputDataOf(cara.received[3])).toEqual({ type: 'narrative', content: 'Tavern' });
+    expect(outputDataOf(cara.received[6])).toEqual({ type: 'narrative', content: 'Tavern' });
   });
 
   it('two players standing in the same room each hear the other say something, on their own connection', async () => {
@@ -276,8 +288,9 @@ describe('a whole session on a MemoryTransport, with no socket anywhere in it', 
 
     // Closing a connection is not a message delivered to it: Gus's own list
     // ends exactly where it started, at their own welcome and the
-    // inventory:update the join sends right behind it.
-    expect(gus.received).toHaveLength(2);
+    // inventory:update, the two player:stats and the group:update the join sends
+    // right behind it.
+    expect(gus.received).toHaveLength(5);
   });
 
   it('quitting delivers the goodbye and then game:ended, in that order, before the connection is gone', async () => {
@@ -319,11 +332,10 @@ describe('a whole session on a MemoryTransport, with no socket anywhere in it', 
     ivy.send({ type: 'player:command', input: 'east' });
     ivy.send({ type: 'player:command', input: 'northeast' });
 
-    // Was index 3 before the join grew a second message: welcome and its
-    // inventory:update sit at 0 and 1, the first move's room:update and
-    // output at 2 and 3, so the second move's room:update — the arrival —
-    // lands one further on, at 4.
-    const arrival = roomUpdateDataOf(ivy.received[4]);
+    // Welcome, its inventory:update, the two player:stats and the group:update sit
+    // at 0 to 4, the first move's room:update and output at 5 and 6, so the
+    // second move's room:update — the arrival — lands one further on, at 7.
+    const arrival = roomUpdateDataOf(ivy.received[7]);
     expect(arrival.id).toBe('dark-cave');
 
     // dark-cave declares both onEnter and onPulse. Over a real socket a

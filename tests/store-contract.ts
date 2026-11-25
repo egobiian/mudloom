@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
+import type { JsonObject, JsonValue } from '@mudloom/shared';
+
 // Not exported from @mudloom/server's public entry point on purpose, the same
 // reasoning every other suite in this repository gives for its own imports:
 // straight from source by relative .ts path, so this file never depends on
@@ -7,6 +9,7 @@ import { describe, expect, it } from 'vitest';
 import type {
   INewItem,
   INewPlayer,
+  IStoredItem,
   IStores,
   ItemHolder,
 } from '../packages/server/src/persistence/stores.ts';
@@ -186,6 +189,136 @@ export function runStoreContractSuite(config: StoreContractConfig): void {
 
         await stores.close();
       });
+
+      // listValues() promises no order, so every case below sorts or looks a
+      // row up by what it holds rather than by where it landed in the answer.
+      it('listValues answers an empty list before any value has been stored', async () => {
+        const stores = config.createStore();
+
+        await expect(stores.players.listValues()).resolves.toEqual([]);
+
+        await stores.close();
+      });
+
+      it('setValue stores a value under a key, and listValues answers it with the player and key it was stored under', async () => {
+        const stores = config.createStore();
+        const player = await stores.players.create({ username: 'Collector', roomId: 'start' });
+
+        await stores.players.setValue(player.id, 'gold', 25);
+
+        await expect(stores.players.listValues()).resolves.toEqual([
+          { playerId: player.id, key: 'gold', value: 25 },
+        ]);
+
+        await stores.close();
+      });
+
+      it('setValue on a key that already holds a value replaces it: one row is left, carrying the new value', async () => {
+        const stores = config.createStore();
+        const player = await stores.players.create({ username: 'Fickle', roomId: 'start' });
+
+        await stores.players.setValue(player.id, 'mood', 'calm');
+        await stores.players.setValue(player.id, 'mood', { state: 'angry', level: 3 });
+
+        await expect(stores.players.listValues()).resolves.toEqual([
+          { playerId: player.id, key: 'mood', value: { state: 'angry', level: 3 } },
+        ]);
+
+        await stores.close();
+      });
+
+      it('carries nested objects, arrays, strings, numbers, booleans and null through setValue and listValues unchanged', async () => {
+        const stores = config.createStore();
+        const player = await stores.players.create({ username: 'Archivist', roomId: 'start' });
+        const nested: JsonValue = {
+          text: 'plain',
+          count: 42,
+          ratio: -0.5,
+          flag: true,
+          off: false,
+          nothing: null,
+          list: [1, 'two', false, null, { deep: [[], {}] }],
+          inner: { a: { b: { c: 'bottom' } } },
+        };
+        // Scalars and empty containers at the top level, because a value is
+        // not required to be an object, and falsy ones are what a store that
+        // tests truthiness instead of presence loses.
+        const stored: Record<string, JsonValue> = {
+          nested,
+          string: 'hello',
+          number: 7,
+          zero: 0,
+          boolean: true,
+          no: false,
+          nothing: null,
+          emptyString: '',
+          emptyList: [],
+          emptyObject: {},
+        };
+
+        for (const [key, value] of Object.entries(stored)) {
+          await stores.players.setValue(player.id, key, value);
+        }
+
+        const rows = await stores.players.listValues();
+        expect(rows).toHaveLength(Object.keys(stored).length);
+        for (const [key, value] of Object.entries(stored)) {
+          const row = rows.find((candidate) => candidate.key === key);
+          expect(row?.playerId).toBe(player.id);
+          expect(row?.value).toEqual(value);
+        }
+
+        await stores.close();
+      });
+
+      it('carries quotes, a percent sign and characters outside ASCII through setValue and listValues unchanged, as a key and as a value', async () => {
+        const stores = config.createStore();
+        const player = await stores.players.create({ username: 'Scribe', roomId: 'start' });
+
+        await stores.players.setValue(player.id, HOSTILE_TEXT, HOSTILE_TEXT);
+        await stores.players.setValue(player.id, 'plain', { [HOSTILE_TEXT]: [HOSTILE_TEXT] });
+
+        const rows = await stores.players.listValues();
+        expect(rows).toHaveLength(2);
+        expect(rows.find((row) => row.key === HOSTILE_TEXT)).toEqual({
+          playerId: player.id,
+          key: HOSTILE_TEXT,
+          value: HOSTILE_TEXT,
+        });
+        expect(rows.find((row) => row.key === 'plain')?.value).toEqual({
+          [HOSTILE_TEXT]: [HOSTILE_TEXT],
+        });
+
+        await stores.close();
+      });
+
+      it('keeps values apart per player: the same key holds two separate values, and writing one leaves the other alone', async () => {
+        const stores = config.createStore();
+        const first = await stores.players.create({ username: 'First', roomId: 'start' });
+        const second = await stores.players.create({ username: 'Second', roomId: 'start' });
+
+        await stores.players.setValue(first.id, 'title', 'knight');
+        await stores.players.setValue(second.id, 'title', 'bard');
+        await stores.players.setValue(first.id, 'only-first', true);
+
+        // Overwriting the first player's key must not reach the second's.
+        await stores.players.setValue(first.id, 'title', 'king');
+
+        const rows = await stores.players.listValues();
+        expect(rows).toHaveLength(3);
+        expect(rows.find((row) => row.playerId === first.id && row.key === 'title')?.value).toBe(
+          'king',
+        );
+        expect(rows.find((row) => row.playerId === second.id && row.key === 'title')?.value).toBe(
+          'bard',
+        );
+        expect(
+          rows.find((row) => row.playerId === first.id && row.key === 'only-first')?.value,
+        ).toBe(true);
+        expect(rows.filter((row) => row.playerId === second.id)).toHaveLength(1);
+
+        await stores.close();
+      });
     });
 
     describe('items', () => {
@@ -200,7 +333,7 @@ export function runStoreContractSuite(config: StoreContractConfig): void {
       it('create mints an id and returns the row it stored, holder included', async () => {
         const stores = config.createStore();
         const holder: ItemHolder = { kind: 'room', id: 'start' };
-        const item: INewItem = { prototypeId: 'sword', holder };
+        const item: INewItem = { prototypeId: 'sword', holder, data: {} };
 
         const stored = await stores.items.create(item);
 
@@ -216,7 +349,7 @@ export function runStoreContractSuite(config: StoreContractConfig): void {
         const stores = config.createStore();
         const holder: ItemHolder = { kind: 'player', id: HOSTILE_TEXT };
 
-        const created = await stores.items.create({ prototypeId: HOSTILE_TEXT, holder });
+        const created = await stores.items.create({ prototypeId: HOSTILE_TEXT, holder, data: {} });
 
         expect(created.prototypeId).toBe(HOSTILE_TEXT);
         expect(created.holder).toEqual(holder);
@@ -230,6 +363,7 @@ export function runStoreContractSuite(config: StoreContractConfig): void {
         const created = await stores.items.create({
           prototypeId: 'sword',
           holder: { kind: 'room', id: 'start' },
+          data: {},
         });
         const newHolder: ItemHolder = { kind: 'player', id: 'player-1' };
 
@@ -257,6 +391,7 @@ export function runStoreContractSuite(config: StoreContractConfig): void {
         const created = await stores.items.create({
           prototypeId: 'sword',
           holder: { kind: 'room', id: 'start' },
+          data: {},
         });
 
         await stores.items.delete(created.id);
@@ -270,6 +405,187 @@ export function runStoreContractSuite(config: StoreContractConfig): void {
         const stores = config.createStore();
 
         await expect(stores.items.delete('no-such-item')).resolves.toBeUndefined();
+
+        await stores.close();
+      });
+
+      it('insert stores the row exactly as given, the caller id included', async () => {
+        const stores = config.createStore();
+        const item: IStoredItem = {
+          id: 'minted-by-the-caller',
+          prototypeId: 'sword',
+          holder: { kind: 'room', id: 'start' },
+          data: {},
+        };
+
+        await expect(stores.items.insert(item)).resolves.toBeUndefined();
+
+        await expect(stores.items.listAll()).resolves.toEqual([item]);
+
+        await stores.close();
+      });
+
+      it('carries an id, a prototype id and a holder id with quotes, a percent sign and characters outside ASCII through insert unchanged', async () => {
+        const stores = config.createStore();
+        const item: IStoredItem = {
+          id: HOSTILE_TEXT,
+          prototypeId: HOSTILE_TEXT,
+          holder: { kind: 'player', id: HOSTILE_TEXT },
+          data: {},
+        };
+
+        await stores.items.insert(item);
+
+        await expect(stores.items.listAll()).resolves.toEqual([item]);
+
+        await stores.close();
+      });
+
+      it('an inserted row is moved by setHolder like a created one', async () => {
+        const stores = config.createStore();
+        await stores.items.insert({
+          id: 'item-1',
+          prototypeId: 'sword',
+          holder: { kind: 'room', id: 'start' },
+          data: {},
+        });
+        const newHolder: ItemHolder = { kind: 'player', id: 'player-1' };
+
+        await stores.items.setHolder('item-1', newHolder);
+
+        await expect(stores.items.listAll()).resolves.toEqual([
+          { id: 'item-1', prototypeId: 'sword', holder: newHolder, data: {} },
+        ]);
+
+        await stores.close();
+      });
+
+      it('an inserted row is removed by delete like a created one', async () => {
+        const stores = config.createStore();
+        await stores.items.insert({
+          id: 'item-1',
+          prototypeId: 'sword',
+          holder: { kind: 'room', id: 'start' },
+          data: {},
+        });
+
+        await stores.items.delete('item-1');
+
+        await expect(stores.items.listAll()).resolves.toEqual([]);
+
+        await stores.close();
+      });
+
+      it('insert of an id that already exists is rejected and leaves the original row as the only one', async () => {
+        const stores = config.createStore();
+        const original: IStoredItem = {
+          id: 'item-1',
+          prototypeId: 'sword',
+          holder: { kind: 'room', id: 'start' },
+          data: {},
+        };
+        await stores.items.insert(original);
+
+        await expect(
+          stores.items.insert({
+            id: 'item-1',
+            prototypeId: 'shield',
+            holder: { kind: 'player', id: 'player-1' },
+            data: {},
+          }),
+        ).rejects.toThrow();
+
+        await expect(stores.items.listAll()).resolves.toEqual([original]);
+
+        await stores.close();
+      });
+      it('create and insert persist data, and listAll answers it: nested objects, arrays and hostile text as key and value', async () => {
+        const stores = config.createStore();
+        const data: JsonObject = {
+          nested: { deep: { list: [1, 'two', null, true, { x: [] }] } },
+          [HOSTILE_TEXT]: HOSTILE_TEXT,
+          empty: {},
+        };
+
+        const created = await stores.items.create({
+          prototypeId: 'sword',
+          holder: { kind: 'room', id: 'start' },
+          data,
+        });
+        const inserted: IStoredItem = {
+          id: 'inserted',
+          prototypeId: 'sword',
+          holder: { kind: 'room', id: 'start' },
+          data,
+        };
+        await stores.items.insert(inserted);
+
+        expect(created.data).toEqual(data);
+        const all = await stores.items.listAll();
+        expect(all.find((row) => row.id === created.id)?.data).toEqual(data);
+        expect(all.find((row) => row.id === 'inserted')).toEqual(inserted);
+
+        await stores.close();
+      });
+
+      it('answers an empty data object for a row created or inserted with {}', async () => {
+        const stores = config.createStore();
+        const created = await stores.items.create({
+          prototypeId: 'sword',
+          holder: { kind: 'room', id: 'start' },
+          data: {},
+        });
+
+        const all = await stores.items.listAll();
+        expect(all.find((row) => row.id === created.id)?.data).toEqual({});
+
+        await stores.close();
+      });
+
+      it('setData replaces the whole bag: keys absent from the new one are gone', async () => {
+        const stores = config.createStore();
+        const created = await stores.items.create({
+          prototypeId: 'sword',
+          holder: { kind: 'room', id: 'start' },
+          data: { charges: 3, owner: 'ada', [HOSTILE_TEXT]: [1, 2] },
+        });
+
+        await expect(
+          stores.items.setData(created.id, { charges: 2, note: { a: HOSTILE_TEXT } }),
+        ).resolves.toBeUndefined();
+
+        const row = (await stores.items.listAll()).find((candidate) => candidate.id === created.id);
+        expect(row?.data).toEqual({ charges: 2, note: { a: HOSTILE_TEXT } });
+        expect(row?.holder).toEqual({ kind: 'room', id: 'start' });
+
+        await stores.items.setData(created.id, {});
+        const emptied = (await stores.items.listAll()).find((candidate) => candidate.id === created.id);
+        expect(emptied?.data).toEqual({});
+
+        await stores.close();
+      });
+
+      it('setData against an id nothing stores answers with no error, and stores no row for it', async () => {
+        const stores = config.createStore();
+
+        await expect(stores.items.setData('no-such-item', { a: 1 })).resolves.toBeUndefined();
+        await expect(stores.items.listAll()).resolves.toEqual([]);
+
+        await stores.close();
+      });
+
+      it('setData after delete stores no row for the deleted id', async () => {
+        const stores = config.createStore();
+        const created = await stores.items.create({
+          prototypeId: 'sword',
+          holder: { kind: 'room', id: 'start' },
+          data: { a: 1 },
+        });
+        await stores.items.delete(created.id);
+
+        await expect(stores.items.setData(created.id, { a: 2 })).resolves.toBeUndefined();
+
+        await expect(stores.items.listAll()).resolves.toEqual([]);
 
         await stores.close();
       });

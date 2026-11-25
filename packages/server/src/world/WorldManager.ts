@@ -1,11 +1,40 @@
+import { lstat } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-import type { IItemDef, INPCDef, IRoomDef } from '@mudloom/shared';
+import type {
+  IEngineAPI,
+  IItemDef,
+  INPCDef,
+  IRoomDef,
+  IWorldDef,
+} from '@mudloom/shared';
 
 import { Enemy } from '../entities/Enemy.js';
+import type { IEnemyNumbers } from '../entities/Enemy.js';
+import { runHook } from '../entities/entity-hooks.js';
 import { NPC } from '../entities/NPC.js';
 import { Room } from '../entities/Room.js';
+import type { ILogger } from '../logging/logger.js';
 import { listContentFiles } from './content-files.js';
+
+// The two names a world may declare itself under, for the reason content-files
+// accepts both extensions: a creator who ships a compiled world hands over .js,
+// and nothing about the definition changes between the two.
+const WORLD_FILE_NAMES = ['world.ts', 'world.js'] as const;
+
+type WorldJoinHook = NonNullable<IWorldDef['onPlayerJoin']>;
+type WorldLeaveHook = NonNullable<IWorldDef['onPlayerLeave']>;
+type WorldPulseHook = NonNullable<IWorldDef['onPulse']>;
+
+// What is kept from a world definition. Every key is always present, with the
+// undefined in the type rather than in a question mark, so the loader cannot
+// forget one of them: a world that declared no hook answers undefined for it.
+interface IWorldHooks {
+  readonly onPlayerJoin: WorldJoinHook | undefined;
+  readonly onPlayerLeave: WorldLeaveHook | undefined;
+  readonly onPulse: WorldPulseHook | undefined;
+}
 
 // What a message about one kind of character calls it, and the definition it
 // tells the creator to write. Both come from the same fact — which directory is
@@ -23,10 +52,11 @@ const NPC_KIND: ICharacterKind = { label: 'NPC', defName: 'INPCDef' };
 const ENEMY_KIND: ICharacterKind = { label: 'enemy', defName: 'IEnemyDef' };
 
 // The loaded world: every room the creator authored, held by id, and the one
-// room a new player begins in. The characters are loaded here too but not held
-// here — each is attached to the room its own definition names, because
-// placement is declared by the thing being placed (§6.1) and a room is what
-// a client asks for when it wants to know who is standing in it.
+// room a new player begins in. Each character is attached to the room its own
+// definition names, because placement is declared by the thing being placed
+// (§6.1) and a room is what a client asks for when it wants to know who is
+// standing in it. They are indexed here by id as well, for whatever addresses
+// one character without knowing where it stands.
 //
 // What it refuses to decide is the point. A world that contradicts itself
 // throws at load naming the files that disagree, because the alternatives are
@@ -53,24 +83,35 @@ export class WorldManager {
   // path here would have getStartRoom blame game/npcs/ for a missing start flag.
   private readonly loadedFrom: string[] = [];
   // How many characters were placed, counted as they load rather than found
-  // again afterwards: a room answers getNPCs() with a fresh array, so measuring
-  // the world would mean allocating two copies of it to read two lengths. Two
-  // counters and not one, because what a creator reads back at startup has to
-  // be what they wrote — thirty NPCs and no enemies is a different world from
-  // fifteen of each, and one number cannot tell them apart.
+  // again afterwards: the index below holds both kinds together, so measuring
+  // either would mean classifying every character a second time. Two counters
+  // and not one, because what a creator reads back at startup has to be what
+  // they wrote — thirty NPCs and no enemies is a different world from fifteen of
+  // each, and one number cannot tell them apart.
   private npcCount = 0;
   private enemyCount = 0;
-  // The item definitions, held here by id unlike the characters, which are
-  // attached to their rooms: a prototype declares no single place — spawn may
-  // name several rooms or none — and what reads one is the engine at load,
-  // pairing each stored instance with the definition it was made from. The
-  // instances themselves never live here; they are recorded by a store and
-  // dealt to the rooms and inventories that hold them.
+  // Every character by id, both kinds in one index because the id is what a
+  // world addresses one by and it does not say which kind it means. Each sits
+  // beside the file that declared it, so a duplicate can name both. A namespace
+  // of its own: a room and a character may both be called 'well'.
+  private readonly characters = new Map<string, { character: NPC; file: string }>();
+  // The item definitions, held here by id and in no room, unlike the characters:
+  // a prototype declares no single place — spawn may name several rooms or none
+  // — and what reads one is the engine at load, pairing each stored instance
+  // with the definition it was made from. The instances themselves never live
+  // here; they are recorded by a store and dealt to the rooms and inventories
+  // that hold them.
   private readonly itemPrototypes = new Map<string, IItemDef>();
   // itemId -> the file that declared it, kept apart from `sources` above
   // because items and rooms are different namespaces: a world naming both a
   // room and an item 'well' has made no mistake for a duplicate check to find.
   private readonly itemSources = new Map<string, string>();
+  // The hooks a world file declared, each beside the file that declared it: a
+  // world has no id of its own, so the path is the only name a failure report
+  // can give the creator to open.
+  private joinHook: { hook: WorldJoinHook; file: string } | undefined = undefined;
+  private leaveHook: { hook: WorldLeaveHook; file: string } | undefined = undefined;
+  private pulseHook: { hook: WorldPulseHook; file: string } | undefined = undefined;
 
   // A failed load leaves a half-built world behind, which is correct: every
   // failure here is a startup failure, so the caller's next move is to stop,
@@ -138,7 +179,11 @@ export class WorldManager {
   // file further down the directory is indistinguishable from one that does not
   // exist, and the loader would reject a placement that is perfectly correct.
   async loadNPCs(dirPath: string): Promise<void> {
-    this.npcCount += await this.loadCharacters(dirPath, NPC_KIND, (def) => new NPC(def));
+    this.npcCount += await this.loadCharacters(
+      dirPath,
+      NPC_KIND,
+      (def) => (id) => new NPC(def, id),
+    );
   }
 
   // The same read against game/enemies/, under the same policy. Two entry
@@ -147,20 +192,27 @@ export class WorldManager {
   // of trusting the door it arrived through, so the constructor named here is
   // what decides whether a client draws a shopkeeper or a threat.
   //
-  // Enemy takes an IEnemyDef and the check below reads an INPCDef, which is the
-  // same statement twice: IEnemyDef adds health and damage, both optional, so
-  // every definition that passes as one passes as the other. Neither number is
-  // checked, for the reason a description is not — nothing reads them until
-  // combat lands, and the day it does they are checked here.
+  // The shared path checks what every character has, and IEnemyDef adds health
+  // and damage on top, so those two are checked here, in the one step only an
+  // enemy goes through. It runs once per definition, before the constructor and
+  // before placement, so a refused definition is neither built nor standing in
+  // a room, and an NPC never reaches it: a stray health on one stays a field
+  // nothing reads.
   async loadEnemies(dirPath: string): Promise<void> {
-    this.enemyCount += await this.loadCharacters(dirPath, ENEMY_KIND, (def) => new Enemy(def));
+    this.enemyCount += await this.loadCharacters(dirPath, ENEMY_KIND, (def, file) => {
+      const numbers = readEnemyNumbers(def, file);
+      return (id) => new Enemy(def, id, numbers);
+    });
   }
 
   // One body for both kinds, unlike Room's two hook methods written out side by
   // side: those differ in when the caller runs them, which is a fact only the
-  // caller knows, while these differ in one constructor call and one word in a
-  // message. A second copy would be somewhere for the two policies to drift
-  // apart, and the policy is the whole of what this method is.
+  // caller knows, while these differ in the build step each passes in and one
+  // word in a message. A second copy would be somewhere for the two policies to
+  // drift apart, and the policy is the whole of what this method is.
+  //
+  // prepare runs once per definition and answers with what builds one character
+  // of it, so a check on the definition is not repeated for each of its count.
   //
   // Answers with how many it placed rather than counting for the callers, so
   // each adds to the counter that is its own and neither has to classify what
@@ -168,7 +220,7 @@ export class WorldManager {
   private async loadCharacters(
     dirPath: string,
     kind: ICharacterKind,
-    build: (def: INPCDef) => NPC,
+    prepare: (def: INPCDef, file: string) => (id: string) => NPC,
   ): Promise<number> {
     const listing = await listContentFiles(dirPath);
 
@@ -187,28 +239,46 @@ export class WorldManager {
     // answered.
     for (const file of listing.files) {
       const def = await importCharacterDef(file, kind);
-      const character = build(def);
+      const build = prepare(def, file);
+      const count = def.count ?? 1;
 
-      const room = this.rooms.get(character.roomId);
+      for (let ordinal = 1; ordinal <= count; ordinal += 1) {
+        const character = build(ordinal === 1 ? def.id : `${def.id}#${ordinal}`);
 
-      // The other failure rule, and deliberately not the one above: not
-      // declaring a character is a decision, while declaring one into a room
-      // that is not there is a typo, and the two are not the same mistake. A
-      // world that carried on would leave that character nowhere — no error, an
-      // empty room where the creator put a merchant, and nothing to search for.
-      // Both ids are named because the fix is one of the two: either the room
-      // was renamed or the reference was mistyped, and only the author knows
-      // which.
-      if (room === undefined) {
-        throw new Error(
-          `${file}: ${kind.label} '${character.id}' is placed in room ` +
-            `'${character.roomId}', which no room in this world declares. A character's ` +
-            'room names one of the rooms loaded from game/rooms/.',
-        );
+        // Against both kinds, since an NPC and an enemy sharing an id would leave
+        // a world's call addressing whichever happened to load last. A generated
+        // id goes through this too, because another file may have written it.
+        const declaredIn = this.characters.get(character.id)?.file;
+        if (declaredIn !== undefined) {
+          throw new Error(
+            `Duplicate character id '${character.id}', declared in ${declaredIn} and in ` +
+              `${file}. An id names exactly one character across game/npcs/ and ` +
+              'game/enemies/; rename one of them.',
+          );
+        }
+
+        const room = this.rooms.get(character.authoredRoomId);
+
+        // The other failure rule, and deliberately not the one above: not
+        // declaring a character is a decision, while declaring one into a room
+        // that is not there is a typo, and the two are not the same mistake. A
+        // world that carried on would leave that character nowhere — no error, an
+        // empty room where the creator put a merchant, and nothing to search for.
+        // Both ids are named because the fix is one of the two: either the room
+        // was renamed or the reference was mistyped, and only the author knows
+        // which.
+        if (room === undefined) {
+          throw new Error(
+            `${file}: ${kind.label} '${character.id}' is placed in room ` +
+              `'${character.authoredRoomId}', which no room in this world declares. ` +
+              "A character's room names one of the rooms loaded from game/rooms/.",
+          );
+        }
+
+        room.addCharacter(character);
+        this.characters.set(character.id, { character, file });
+        placed += 1;
       }
-
-      room.addCharacter(character);
-      placed += 1;
     }
 
     return placed;
@@ -263,6 +333,104 @@ export class WorldManager {
       this.itemPrototypes.set(def.id, def);
       this.itemSources.set(def.id, file);
     }
+  }
+
+  // The optional world.ts or world.js at the root of game/. Neither is a world
+  // with nothing to say about itself; both is a contradiction, because which one
+  // ran would come down to an order nobody chose, so it fails like a duplicate
+  // id and names the two files.
+  async loadWorldDef(gamePath: string): Promise<void> {
+    const root = resolve(gamePath);
+    const found: string[] = [];
+
+    for (const name of WORLD_FILE_NAMES) {
+      const candidate = join(root, name);
+      if (await isPresent(candidate)) {
+        found.push(candidate);
+      }
+    }
+
+    const [file, second] = found;
+
+    if (second !== undefined) {
+      throw new Error(
+        `Two world definitions, ${file} and ${second}. A world declares itself in one ` +
+          'file; remove one of them.',
+      );
+    }
+
+    if (file === undefined) {
+      this.joinHook = undefined;
+      this.leaveHook = undefined;
+      this.pulseHook = undefined;
+      return;
+    }
+
+    const { onPlayerJoin, onPlayerLeave, onPulse } = await importWorldHooks(file);
+    this.joinHook = onPlayerJoin === undefined ? undefined : { hook: onPlayerJoin, file };
+    this.leaveHook = onPlayerLeave === undefined ? undefined : { hook: onPlayerLeave, file };
+    this.pulseHook = onPulse === undefined ? undefined : { hook: onPulse, file };
+  }
+
+  // Room.runEnterHook's shape and its reasons: the containment sits behind the
+  // call so no call site can forget it, and a world that declared no hook is the
+  // ordinary world rather than an incomplete one.
+  runJoinHook(playerId: string, engine: IEngineAPI, logger: ILogger): void {
+    const joinHook = this.joinHook;
+    if (joinHook === undefined) {
+      return;
+    }
+
+    const { hook, file } = joinHook;
+
+    runHook({
+      invoke: () => hook(playerId, engine),
+      hookName: 'onPlayerJoin',
+      entity: 'World',
+      entityId: file,
+      playerId,
+      logger,
+    });
+  }
+
+  // runJoinHook's shape and its reasons, for the other end of a session.
+  runPlayerLeaveHook(playerId: string, engine: IEngineAPI, logger: ILogger): void {
+    const leaveHook = this.leaveHook;
+    if (leaveHook === undefined) {
+      return;
+    }
+
+    const { hook, file } = leaveHook;
+
+    runHook({
+      invoke: () => hook(playerId, engine),
+      hookName: 'onPlayerLeave',
+      entity: 'World',
+      entityId: file,
+      playerId,
+      logger,
+    });
+  }
+
+  // Room.runPulseHook's shape and its reasons: no playerId goes in and none
+  // comes out in a failure report, because the world pulses with nobody attached,
+  // and the number is the engine's own so a world's rhythm and a room's stay in
+  // step.
+  runPulseHook(pulse: number, engine: IEngineAPI, logger: ILogger): void {
+    const pulseHook = this.pulseHook;
+    if (pulseHook === undefined) {
+      return;
+    }
+
+    const { hook, file } = pulseHook;
+
+    runHook({
+      invoke: () => hook(pulse, engine),
+      hookName: 'onPulse',
+      entity: 'World',
+      entityId: file,
+      logger,
+    });
   }
 
   // The rooms with something to do on a pulse, for the engine's loop. The array
@@ -327,16 +495,57 @@ export class WorldManager {
   }
 
   // The two the loaders counted, for the line loadWorld() writes at startup.
-  // They are read off a field rather than off the world because the world does
-  // not hold them: the characters are in the rooms, each of which answers with
-  // a fresh array, so adding the lengths up would mean copying every character
-  // in the world to measure it and throwing the copies away.
   getNPCCount(): number {
     return this.npcCount;
   }
 
   getEnemyCount(): number {
     return this.enemyCount;
+  }
+
+  getCharacter(id: string): NPC | undefined {
+    return this.characters.get(id)?.character;
+  }
+
+  // The characters outlive a run, being the loaded world, and what a world set
+  // on them during one does not: their values and their stats. Where they stand
+  // is restoreCharacterPlacement's. The engine calls both as a run begins.
+  clearCharacterRuntimeState(): void {
+    for (const { character } of this.characters.values()) {
+      character.clearValues();
+      character.clearStats();
+    }
+  }
+
+  // The one route a character takes between rooms, so that its roomId and the
+  // rooms' lists change together and it is never in two at once. An undefined
+  // destination takes it out of the world. Answers with the room it left, which
+  // is what a caller has to notify.
+  moveCharacter(character: NPC, destination: Room | undefined): Room | undefined {
+    const roomId = character.roomId;
+    const origin = roomId === undefined ? undefined : this.rooms.get(roomId);
+
+    origin?.removeCharacter(character.id);
+    destination?.addCharacter(character);
+    character.setRoomId(destination?.id);
+
+    return origin;
+  }
+
+  // Every character back in its authored room, for the start of a run. Two
+  // passes, because a room's list is ordered by arrival: emptying them all first
+  // and refilling in load order is what makes each read as it did at load, even
+  // for a character that left and came back to the same room. Sends nothing,
+  // since this holds no connections, and with no world loaded there is nothing
+  // to walk.
+  restoreCharacterPlacement(): void {
+    for (const { character } of this.characters.values()) {
+      this.moveCharacter(character, undefined);
+    }
+
+    for (const { character } of this.characters.values()) {
+      this.moveCharacter(character, this.rooms.get(character.authoredRoomId));
+    }
   }
 
   getItemPrototype(id: string): IItemDef | undefined {
@@ -548,6 +757,21 @@ function assertCharacterDef(
     );
   }
 
+  // The loader counts up to this, so a fraction would place a number nobody
+  // wrote and NaN would place nobody, in silence. Safe integers only, because
+  // past them adding one stops changing the number and the count never ends.
+  if (
+    'count' in value &&
+    value.count !== undefined &&
+    (typeof value.count !== 'number' || !Number.isSafeInteger(value.count) || value.count <= 0)
+  ) {
+    throw new Error(
+      `${file}: ${kind.label} '${id}' has count set to ${describeNumber(value.count)}, not a ` +
+        'positive whole number. count is how many of this character its room starts with, ' +
+        'such as 3; leave it out for one.',
+    );
+  }
+
   // NPC spreads dialogue into a frozen record, and spreading anything but an
   // object is quiet nonsense in the same way spreading a room's exits is: the
   // string 'Hello.' becomes six lines keyed 0 to 5, none of them the greeting,
@@ -581,6 +805,63 @@ function assertCharacterDef(
         'when a player interacts with them; leave it out for one that only talks.',
     );
   }
+}
+
+// Apart from assertCharacterDef because that one runs for NPCs too, and a field
+// an NPC never declared is not a mistake in its file. Each number is held as
+// unknown, because type stripping means IEnemyDef has promised nothing yet.
+//
+// Zero is refused for health and accepted for damage: a creature with no health
+// is a contradiction, while one that deals no damage is a thing a world can
+// want. NaN and Infinity are typeof 'number', so the type alone would pass them.
+//
+// Answers with what it checked, because a definition can hold a getter and a
+// second read could return a number nobody validated. Only the two numbers are
+// copied: the definition stays whole, with whatever else the world put on it.
+function readEnemyNumbers(def: INPCDef, file: string): IEnemyNumbers {
+  const health: unknown = 'health' in def ? def.health : undefined;
+
+  if (
+    health !== undefined &&
+    (typeof health !== 'number' || !Number.isFinite(health) || health <= 0)
+  ) {
+    throw new Error(
+      `${file}: enemy '${def.id}' has health set to ${describeNumber(health)}, not a ` +
+        'positive finite number. health is a number above 0, such as 20; leave it out for ' +
+        'an enemy without one.',
+    );
+  }
+
+  const damage: unknown = 'damage' in def ? def.damage : undefined;
+
+  if (
+    damage !== undefined &&
+    (typeof damage !== 'number' || !Number.isFinite(damage) || damage < 0)
+  ) {
+    throw new Error(
+      `${file}: enemy '${def.id}' has damage set to ${describeNumber(damage)}, not a ` +
+        'non-negative finite number. damage is 0 or a number above it, such as 4; leave ' +
+        'it out for an enemy without one.',
+    );
+  }
+
+  const numbers: IEnemyNumbers = {};
+
+  if (typeof health === 'number') {
+    numbers.health = health;
+  }
+  if (typeof damage === 'number') {
+    numbers.damage = damage;
+  }
+
+  return numbers;
+}
+
+// describe() with the one answer that would read as nonsense here: "health set
+// to a number, not a positive finite number". The value itself stays out for
+// describe()'s reason.
+function describeNumber(value: unknown): string {
+  return typeof value === 'number' ? 'an out-of-range number' : describe(value);
 }
 
 // The item equivalent of importRoomDef, separate for the reason
@@ -676,6 +957,146 @@ function assertItemDef(value: unknown, file: string): asserts value is IItemDef 
       `${file}: item '${id}' has portable set to ${describe(value.portable)}, not a ` +
         'boolean. portable: false marks an item a take refuses; leave it out for one ' +
         'that can be picked up.',
+    );
+  }
+}
+
+// Whether a world file is there, with ENOENT as the only answer that means no.
+// lstat rather than stat, because stat follows a symlink and reports a dangling
+// one as ENOENT: a world.ts the creator can see in their editor would then be
+// skipped in silence instead of failing at its import, naming the file.
+async function isPresent(file: string): Promise<boolean> {
+  try {
+    await lstat(file);
+    return true;
+  } catch (error) {
+    if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT') {
+      return false;
+    }
+    throw error;
+  }
+}
+
+// The world equivalent of importRoomDef, answering with the hooks kept from the
+// definition. Each is read here, once, so what was checked is what runs: a getter
+// read again at each join, departure or pulse could hand back something else.
+async function importWorldHooks(file: string): Promise<IWorldHooks> {
+  let module: unknown;
+
+  try {
+    // A file URL, not the path, for the reason the other importers convert
+    // one: import() takes a module specifier, and an absolute Windows path
+    // reads as one with a protocol on the front.
+    module = await import(pathToFileURL(file).href);
+  } catch (error) {
+    throw new Error(`Could not load world definition ${file}: ${messageOf(error)}`, {
+      cause: error,
+    });
+  }
+
+  if (typeof module !== 'object' || module === null || !('default' in module)) {
+    throw new Error(
+      `${file} has no default export. A world file exports one IWorldDef as its ` +
+        'default export: `export default myWorld;`.',
+    );
+  }
+
+  const def = module.default;
+
+  if (!isPlainObject(def)) {
+    throw new Error(
+      `${file} default-exports ${describeWorldExport(def)}, not a world definition. A ` +
+        'world file exports one plain IWorldDef object as its default export.',
+    );
+  }
+
+  let onPlayerJoin: unknown;
+  let onPlayerLeave: unknown;
+  let onPulse: unknown;
+
+  try {
+    // A getter is the creator's code too, and one that throws here would
+    // otherwise surface as a bare error with no file attached.
+    onPlayerJoin = 'onPlayerJoin' in def ? def.onPlayerJoin : undefined;
+    onPlayerLeave = 'onPlayerLeave' in def ? def.onPlayerLeave : undefined;
+    onPulse = 'onPulse' in def ? def.onPulse : undefined;
+  } catch (error) {
+    throw new Error(`Could not load world definition ${file}: ${messageOf(error)}`, {
+      cause: error,
+    });
+  }
+
+  assertJoinHook(onPlayerJoin, file);
+  assertLeaveHook(onPlayerLeave, file);
+  assertPulseHook(onPulse, file);
+  return { onPlayerJoin, onPlayerLeave, onPulse };
+}
+
+// Stricter than the other definitions' object check, because nothing else here
+// would catch the difference: a world has no required field, so a Map or a class
+// instance would pass as a world that declares nothing, and its author would
+// never learn why the hook they wrote does not run.
+function isPlainObject(value: unknown): value is object {
+  if (typeof value !== 'object' || value === null) {
+    return false;
+  }
+
+  const prototype: unknown = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
+}
+
+// describe() with the two answers it has no grammar for at this call site: the
+// objects that reach here are the ones that are not plain, and `export default
+// undefined` is a value rather than "a undefined".
+function describeWorldExport(value: unknown): string {
+  if (value === undefined) {
+    return 'undefined';
+  }
+  if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
+    return 'a non-plain object';
+  }
+  return describe(value);
+}
+
+// Refused at load because runHook would otherwise report it once per join, as a
+// hook that threw, naming the containment rather than the mistake.
+function assertJoinHook(value: unknown, file: string): asserts value is WorldJoinHook | undefined {
+  if (value !== undefined && typeof value !== 'function') {
+    throw new Error(
+      `${file}: the world has ${describe(value)} where its onPlayerJoin should be. ` +
+        'onPlayerJoin(playerId, engine) is what the world does each time a player enters ' +
+        'the game; leave it out for a world with nothing to do then.',
+    );
+  }
+}
+
+// Refused at load for assertJoinHook's reason, once per departure instead.
+function assertLeaveHook(
+  value: unknown,
+  file: string,
+): asserts value is WorldLeaveHook | undefined {
+  if (value !== undefined && typeof value !== 'function') {
+    throw new Error(
+      `${file}: the world has ${describe(value)} where its onPlayerLeave should be. ` +
+        "onPlayerLeave(playerId, engine) is what the world does each time a player's " +
+        'session ends; leave it out for a world with nothing to do then.',
+    );
+  }
+}
+
+// Refused at load for assertJoinHook's reason, and with more at stake: a join is
+// occasional, while a pulse would repeat the same misleading report several
+// times a second for as long as the server stayed up.
+function assertPulseHook(
+  value: unknown,
+  file: string,
+): asserts value is WorldPulseHook | undefined {
+  if (value !== undefined && typeof value !== 'function') {
+    throw new Error(
+      `${file}: the world has ${describe(value)} where its onPulse should be. ` +
+        'onPulse(pulse, engine) is what the world as a whole does on every engine pulse, ' +
+        'whether or not anyone is connected; leave it out for a world with no rhythm of ' +
+        'its own.',
     );
   }
 }

@@ -1,10 +1,10 @@
-import type { IItemDef } from '@mudloom/shared';
+import type { IWeaponDef } from '../behaviour/equipment.ts';
 
 // The world's first object, and it is a prototype rather than an object: one
 // definition here, and as many swords as the world ever needs — this one on the
 // cave floor, another in somebody's hands, both reading off these same lines.
 // spawn is what turns the prototype into the first of them.
-const rustySword: IItemDef = {
+const rustySword: IWeaponDef = {
   id: 'rusty-sword',
   name: 'Rusty Sword',
   // One line, because that is all an item carries: description is the brief
@@ -22,6 +22,16 @@ const rustySword: IItemDef = {
   // Read once, at load, and only for a prototype with no instances yet, so a
   // sword already carried by somebody is not quietly duplicated at every boot.
   spawn: ['dark-cave'],
+  // Better than a bare fist and not by much, which is what a blade this far gone
+  // has earned: against the bare-handed 4 to 8, the goblin's twenty takes two to
+  // four blows instead of three to five. The ranges overlap on purpose, so
+  // holding it is an edge in a fight and never the whole of one.
+  //
+  // Read by game/behaviour/equipment.ts alone. The engine takes the fields
+  // IItemDef declares and leaves these where they are, the way it leaves a
+  // goblin's reaction.
+  minDamage: 6,
+  maxDamage: 10,
   // No `portable: true`, and that is a decision rather than an omission. The
   // engine resolves the flag as `portable ?? true`, so writing the default down
   // would restate it in a second place that can disagree with the first, and

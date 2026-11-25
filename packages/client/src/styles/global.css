@@ -40,6 +40,7 @@
   --npc: oklch(0.76 0.07 115);
   --enemy: oklch(0.7 0.1 25);
   --item: oklch(0.78 0.1 95);
+  --group: oklch(0.74 0.08 305);
   --hp-text: oklch(0.76 0.09 25);
   --hp-fill: oklch(0.62 0.13 25);
   --scrollbar: oklch(0.32 0.014 265);
@@ -278,19 +279,32 @@ input:focus-visible {
   color: var(--text-strong);
 }
 
-.character-panel-health {
+/* The list of stats, one row under another. It exists only when the server
+   sent at least one, so an empty list leaves no gap behind. */
+.character-panel-stats {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.stat-bar {
   display: flex;
   flex-direction: column;
   gap: 6px;
 }
 
-.character-panel-health-label {
+.stat-bar-label {
   display: flex;
   align-items: baseline;
   justify-content: space-between;
+  gap: 8px;
 }
 
-.character-panel-health-caption {
+/* A world picks its labels, so one can be long: it wraps inside its own
+   side of the row and the number keeps its width. */
+.stat-bar-caption {
+  min-width: 0;
+  overflow-wrap: anywhere;
   font-family: var(--font-mono);
   font-size: 11px;
   letter-spacing: 0.08em;
@@ -298,22 +312,23 @@ input:focus-visible {
   color: var(--muted);
 }
 
-.character-panel-health-value {
+.stat-bar-value {
+  flex-shrink: 0;
   font-family: var(--font-mono);
   font-size: 11px;
   color: var(--hp-text);
 }
 
-.character-panel-health-track {
+.stat-bar-track {
   height: 6px;
   border-radius: 3px;
   background: var(--track);
   overflow: hidden;
 }
 
-/* Width is set inline by CharacterPanel: it is the one number here that is
+/* Width is set inline by StatBar: it is the one number here that is
    data rather than styling, so this rule never sets it. */
-.character-panel-health-fill {
+.stat-bar-fill {
   height: 100%;
   background: var(--hp-fill);
 }
@@ -732,6 +747,19 @@ input:focus-visible {
   color: var(--item);
 }
 
+.presence-group .section-label {
+  color: var(--group);
+}
+
+/* The leader and the player's own entry are told apart by a small tag after
+   the name, not by reordering: members stay in the order they joined. */
+.group-tag {
+  margin-left: 8px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--group);
+}
+
 /* An inventory row carries an image alongside its name, which the plain
    presence-row above does not; the extra padding and the flex layout below
    are additive to it, not a replacement for it. */
@@ -791,6 +819,16 @@ button.presence-interact {
 
 .presence-interact:hover {
   color: var(--text-strong);
+}
+
+/* A character's stats sit inside its row, under the name, so the row's own
+   divider still separates one character from the next. Tighter than the
+   player's panel: this column is narrow and may hold several characters. */
+.presence-stats {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 6px;
 }
 
 /* ── Login screen ───────────────────────────────────── */

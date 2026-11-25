@@ -28,6 +28,8 @@ import { makeSqliteStores } from '../storage/src/index.ts';
 import { MemoryTransport } from '../transports/memory/index.ts';
 import type { IMemoryClient } from '../transports/memory/index.ts';
 
+import { createStubEngine } from './engine-stub.ts';
+
 // Injected so the suite never prints the engine's own output, the same
 // reasoning every other suite gives for its own copy.
 const silentLogger: ILogger = {
@@ -49,22 +51,11 @@ interface SentMessage {
 // tiers, not a whole engine.
 function createRecordingEngine(): { engine: IEngineAPI; sent: SentMessage[] } {
   const sent: SentMessage[] = [];
-  const engine: IEngineAPI = {
+  const engine = createStubEngine({
     sendTo: (playerId, output) => {
       sent.push({ playerId, output });
     },
-    broadcastToRoom: () => {},
-    getPlayer: () => undefined,
-    getPlayerRoomId: () => undefined,
-    getRoom: () => undefined,
-    broadcastChat: () => {},
-    movePlayer: () => ({ status: 'no-player' }),
-    interactWith: () => ({ status: 'no-player' }),
-    getInventory: () => undefined,
-    takeItem: () => ({ status: 'no-player' }),
-    dropItem: () => ({ status: 'no-player' }),
-    getCommands: () => [],
-  };
+  });
   return { engine, sent };
 }
 
@@ -160,6 +151,7 @@ describe('NPC', () => {
       id: 'old-merchant',
       name: 'Old Merchant',
       kind: 'npc',
+      protoId: 'old-merchant',
       description: 'A thin man behind the only stall whose awning is still up.',
     });
     expect('dialogue' in projected).toBe(false);

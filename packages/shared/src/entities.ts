@@ -65,10 +65,41 @@ export interface IPlayerPublic {
   username: string;
 }
 
+// The engine gives these no meaning. Which stats exist and what they measure
+// is the world's. A stat with max is drawn as a bar by a client that can. A
+// player's stats are private to that player and deliberately separate from
+// IPlayerPublic, which everyone in a room sees. A character's stats are the
+// opposite: public to everyone in its room.
+export interface IStat {
+  id: string;
+  label: string;
+  value: number;
+  max?: number;
+}
+
+// ── Groups ───────────────────────────────────────────
+
+// A group of players as everyone in it sees it. members is in join order, the
+// order they joined, oldest first, and the leader is always one of them. It is
+// built from IPlayerPublic because a member's public projection is exactly
+// what the rest of the group may see; nothing private. Groups live in memory
+// only and do not survive a restart of the engine, though they do survive a
+// reconnection inside the grace period.
+export interface IGroupPublic {
+  id: string;
+  leaderId: string;
+  members: IPlayerPublic[];
+}
+
 // ── NPCs ─────────────────────────────────────────────
 
 export interface INPCDef extends IEntityBase {
   room: string;
+  // How many characters this one definition places in its room: a positive
+  // whole number, checked at load, one when absent. Each is a separate
+  // character with its own values, stats and placement. Their ids are this
+  // definition's id for the first, then `id#2`, `id#3` and so on.
+  count?: number;
   dialogue?: Record<string, string>;
   onInteract?: (playerId: string, engine: IEngineAPI) => void;
 }
@@ -77,6 +108,13 @@ export interface INPCDef extends IEntityBase {
 // this apart from IEnemyPublic without relying on which array it arrived in.
 export interface INPCPublic extends IEntityBase {
   kind: 'npc';
+  // The id of the definition this character was made from, always set, equal
+  // to id for a definition that places one. It is what a world joins on to
+  // find a character's definition, because id names one instance.
+  protoId: string;
+  // What a world chose to show about this character to everyone in its room,
+  // such as a health bar. Absent when it has none.
+  stats?: IStat[];
 }
 
 // ── Enemies ──────────────────────────────────────────
@@ -86,10 +124,18 @@ export interface IEnemyDef extends INPCDef {
   damage?: number;
 }
 
-// Health and damage stay server-side, same as any NPC. kind is what the
-// client switches on to draw a threat differently from a shopkeeper.
+// The authored health and damage numbers stay server-side, same as any NPC;
+// only what the world puts in stats is published. kind is what the client
+// switches on to draw a threat differently from a shopkeeper.
 export interface IEnemyPublic extends IEntityBase {
   kind: 'enemy';
+  // The id of the definition this character was made from, always set, equal
+  // to id for a definition that places one. It is what a world joins on to
+  // find a character's definition, because id names one instance.
+  protoId: string;
+  // What a world chose to show about this character to everyone in its room,
+  // such as a health bar. Absent when it has none.
+  stats?: IStat[];
 }
 
 // ── Items ────────────────────────────────────────────
@@ -117,4 +163,42 @@ export interface IItemDef extends IEntityBase {
 // this instance's own id.
 export interface IItemPublic extends IEntityBase {
   protoId: string;
+}
+
+// Where an item instance is: on the floor of a room, by room id, or carried
+// by a player, by player id. A union because an instance is in exactly one
+// of the two places at any time.
+export type ItemPlace = { kind: 'room'; id: string } | { kind: 'player'; id: string };
+
+// ── World ────────────────────────────────────────────
+
+// The optional default export of a world.ts or world.js at the root of game/:
+// what a world declares about itself rather than about one room or character.
+// It lives in the contract because world files run type-stripped and may only
+// import @mudloom/shared.
+export interface IWorldDef {
+  // Runs once each time a player enters the game, new or returning, after
+  // they are placed and welcomed and before the onEnter of the room they
+  // arrive in, so that hook sees whatever state this one initialized. It does
+  // not run when a player reconnects and takes over their own live session,
+  // because that player never left.
+  onPlayerJoin?: (playerId: string, engine: IEngineAPI) => void;
+  // Runs once when a player's session ends, after the onLeave of the room they
+  // stood in and before they are removed from it, so the engine still answers
+  // about them. It runs only for a session whose onPlayerJoin ran, so a world
+  // never cleans up after a player it did not set up: a join that failed
+  // before reaching that hook does not produce it. A dropped connection being
+  // held for reconnection does not run it until the hold expires, and a player
+  // reconnecting to their own session does not run it at all, because that
+  // player never left.
+  onPlayerLeave?: (playerId: string, engine: IEngineAPI) => void;
+  // Runs once per engine pulse for the world as a whole, with no player
+  // attached, whether or not anyone is connected. Within a pulse, moves
+  // scheduled by earlier hooks are carried out first, then this hook, then
+  // each room's onPulse. A move requested from inside it is deferred and
+  // lands on the next pulse, as with every hook. It is the place for a rhythm
+  // that belongs to the world rather than to one room, such as a day and night
+  // cycle. The pulse number is the same one rooms receive, so periods
+  // measured against it stay in step.
+  onPulse?: (pulse: number, engine: IEngineAPI) => void;
 }

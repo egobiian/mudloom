@@ -1,3 +1,5 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+
 import type { ICommandDef, IEngineAPI, IRoomDef } from '@mudloom/shared';
 
 import type { ILogger } from '../logging/logger.js';
@@ -21,6 +23,18 @@ export interface RunCommandOptions {
   input: string;
   engine: IEngineAPI;
   logger: ILogger;
+}
+
+// Who typed the command now running, across its awaits too. A command receives
+// any player's id to act on, so this is what tells a player's own step from one
+// player moving another.
+const commandActor = new AsyncLocalStorage<string>();
+
+// Whether a move of this player is theirs. Outside any command nobody else is
+// acting for them, so a direct call from the code hosting the engine counts.
+export function isOwnAction(playerId: string): boolean {
+  const actor = commandActor.getStore();
+  return actor === undefined || actor === playerId;
 }
 
 export function runCommand(options: RunCommandOptions): void {
@@ -49,7 +63,7 @@ export function runCommand(options: RunCommandOptions): void {
   let result: unknown;
 
   try {
-    result = command.execute(playerId, args, engine);
+    result = commandActor.run(playerId, () => command.execute(playerId, args, engine));
   } catch (error) {
     // A synchronous throw: a typo in one file of game/commands/, costing that
     // one command and nothing else.
@@ -112,40 +126,28 @@ export interface RunHookOptions {
   logger: ILogger;
 }
 
-// How many hooks are on the current synchronous call stack.
-// GameEngine.movePlayer reads it through isHookRunning() below, so that a move
-// a hook asks for is carried out on the next pulse rather than nested inside
-// the move already running. runHook is the only route into a lifecycle hook,
-// so it is the only thing that can answer the question at all.
+// Set for whatever descends from a lifecycle hook. GameEngine's movePlayer and
+// movePlayerTo read it through isHookRunning() below, so that a move a hook asks
+// for is carried out on the next pulse rather than nested inside the move
+// already running. runHook is the only route into a lifecycle hook, so it is
+// the only thing that can answer the question at all.
 //
-// Module state, and deliberately not a token threaded GameEngine -> Room ->
-// runHook and back. What is recorded is a property of the current synchronous
-// call stack, and a single-threaded runtime has exactly one of those, so one
-// variable describes it exactly. A token would have to travel down into the
-// hook and back up to movePlayer, which means a mutable handle held by the
-// engine and passed at every runHook call site — including the ones not written
-// yet: the same process-wide fact with more places to forget it, in the one
-// file whose whole purpose is that no call site gets the chance to forget.
+// The scope follows a hook across its awaits and into timers it creates, so
+// everything descending from a hook is the world acting and stays under the
+// move limit. A command from a client arrives on the transport's own context,
+// outside any hook, and that is what makes it the player acting. A nested hook
+// needs no bookkeeping: the inner run restores the outer scope when it returns.
 //
-// Two engines in one process is the case that makes this shape look risky, and
-// being synchronous is what answers it. The count is above zero only between
-// invoke() being entered and returning, and nothing else in the process runs in
-// that window — no timer fires, no socket event is dispatched, no other
-// engine advances a line until this stack unwinds. So one engine can never
-// read a count another engine put here. The one stack that could span two of
-// them is a hook of one calling into the other, and there both engines want
-// the same answer: that move is being asked for from inside a hook.
-//
-// A count and not a flag. A flag cleared by the innermost hook returning would
-// report an outer hook still on the stack as not running, and defending a flag
-// means proving that nothing reachable from a hook ever reaches runHook
-// again, for every hook this engine has and every one it gains. A count needs
-// no such proof and costs an addition.
-let hookDepth = 0;
+// Per async context, so two engines in one process cannot read each other's.
+// The one chain that could span two of them is a hook of one calling into the
+// other, and there both engines want the same answer: that move is being asked
+// for by a hook.
+const hookScope = new AsyncLocalStorage<true>();
 
-// Whether code the world creator wrote is running on this stack right now.
+// Whether a hook is on this stack, or this code is a hook's own continuation
+// past an await or in a timer it created.
 export function isHookRunning(): boolean {
-  return hookDepth > 0;
+  return hookScope.getStore() === true;
 }
 
 export function runHook(options: RunHookOptions): void {
@@ -171,22 +173,14 @@ export function runHook(options: RunHookOptions): void {
 
   let result: unknown;
 
-  // Bracketing the call and nothing wider, in a finally so that the two always
-  // match: every way out of invoke() — returning, or throwing into the catch
-  // below — leaves through here, and a count left standing would defer every
-  // move the engine made from then on.
-  hookDepth += 1;
-
   try {
-    result = invoke();
+    result = hookScope.run(true, invoke);
   } catch (error) {
     // Whatever the hook belonged to — a move, a login, a disconnect — carries
     // on from here exactly as if it had returned normally (§8.1). A room that
     // greets badly is still a room a player can be standing in.
     fail(error);
     return;
-  } finally {
-    hookDepth -= 1;
   }
 
   // The same bivariant void as execute above, and the same consequence: an
@@ -196,16 +190,12 @@ export function runHook(options: RunHookOptions): void {
   // caused it, which is precisely the failure nobody would trace back to a
   // property in a room file.
   //
-  // The count above is not extended to cover this, and the boundary is worth
-  // stating rather than leaving to be discovered. It brackets the hook's
-  // synchronous body, because that is the stack a move could nest inside; this
-  // .catch runs on a later turn, and so does everything an async hook does
-  // after its first await. A hook that awaits and then moves the player is
-  // therefore outside the deferral and moves immediately. That is not the
-  // failure the deferral exists to stop — by then movePlayer has returned, so
-  // there is no move in progress to nest inside and no result left to go stale
-  // — but it is a second rule for the same line of code, and a creator who
-  // finds it should find it written down.
+  // This .catch runs on a later turn, and so does everything an async hook does
+  // after its first await. That later stretch is still inside hookScope, so a
+  // hook that awaits and then moves the player is deferred like any other:
+  // moving at once, two rooms with an async onEnter would hand a player back and
+  // forth on the microtask queue, and no timer or socket would ever get another
+  // turn.
   if (isThenable(result)) {
     void Promise.resolve(result).catch(fail);
   }

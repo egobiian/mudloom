@@ -1,7 +1,9 @@
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setImmediate } from 'node:timers';
 
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 
 import type { WelcomePayload } from '@mudloom/shared';
 
@@ -102,7 +104,7 @@ function makeDeferred(): Deferred {
 
 // A delegating IStores whose players.findByUsername awaits `gate` before it
 // asks the real store anything. Every other method — listAll, create,
-// setRoom, touch, and the whole of items — passes straight through
+// setRoom, touch, the two value methods, and the whole of items — passes straight through
 // unchanged: the defect lives behind this one await, and this is an
 // ordinary caller's move against IPlayerStore, not a second implementation
 // of it.
@@ -116,6 +118,8 @@ function withGatedFindByUsername(stores: IStores, gate: Deferred): IStores {
     create: (player) => stores.players.create(player),
     setRoom: (playerId, roomId) => stores.players.setRoom(playerId, roomId),
     touch: (playerId) => stores.players.touch(playerId),
+    listValues: () => stores.players.listValues(),
+    setValue: (playerId, key, value) => stores.players.setValue(playerId, key, value),
   };
 
   return {
@@ -227,7 +231,7 @@ describe('a join whose connection dies while the store is still answering', () =
       // colliding with it or duplicating it.
       const welcome = welcomeDataOf(survivor.received[0]);
       expect(welcome.playerId).toBe(abandonedRow?.id);
-      expect(survivor.received).toHaveLength(2);
+      expect(survivor.received).toHaveLength(5);
 
       // Exactly one live player in the start room: the ghost was never
       // indexed and never placed, so nothing had to be swept out for this
@@ -265,13 +269,15 @@ describe('a second player:join sent on the same connection while the first is st
       const ilse = await harness.rawPlayers.findByUsername('Ilse');
       expect(ilse).toBeDefined();
 
-      // Two messages on this connection, and both belong to Ilse's own
-      // join: the welcome, and the inventory:update a seated session always
-      // sends immediately behind it. The second join produced neither a
+      // Four messages on this connection, and all belong to Ilse's own
+      // join: the welcome, the inventory:update and the engine's empty
+      // player:stats a seated session always sends immediately behind it, and
+      // the player:stats the demo world's onPlayerJoin publishes after those.
+      // The second join produced neither a
       // welcome nor a rejection — ConnectionHandler.received() only logs a
       // warning for it — so a rejection here would be as wrong a count as a
       // second welcome would be.
-      expect(client.received).toHaveLength(2);
+      expect(client.received).toHaveLength(5);
       const welcome = welcomeDataOf(client.received[0]);
       expect(welcome.playerId).toBe(ilse?.id);
 
@@ -302,12 +308,232 @@ describe('an ordinary join through the same gated store', () => {
 
       const welcome = welcomeDataOf(client.received[0]);
       expect(welcome.room.id).toBe('town-square');
-      expect(client.received).toHaveLength(2);
+      expect(client.received).toHaveLength(5);
 
       const room = harness.engine.getRoom('town-square');
       expect(room?.players).toEqual([{ id: welcome.playerId, username: 'Odalys' }]);
     } finally {
       await harness.teardown();
     }
+  });
+});
+
+// A join whose store answer lands after the engine has stopped. Rooms outlive a
+// run, so a player seated by such a join would stay in a room's occupant list
+// into the next one, with the world's join hooks having fired for nobody.
+describe('a join whose store answer lands after the engine stopped', () => {
+  interface Probe {
+    joins: number;
+    enters: number;
+  }
+
+  const directories: string[] = [];
+  const cleanups: (() => Promise<void>)[] = [];
+
+  afterEach(async () => {
+    for (const cleanup of cleanups.splice(0)) {
+      await cleanup();
+    }
+    for (const dir of directories.splice(0)) {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  let counter = 0;
+
+  // Hooks report through a probe on globalThis under a key of its own, removed
+  // when the test ends: the one channel a world file has back to the test.
+  async function makeWorld(): Promise<{ dir: string; probe: Probe }> {
+    counter += 1;
+    const key = `__mudloomJoinRace_${process.pid}_${counter}`;
+    const probe: Probe = { joins: 0, enters: 0 };
+    Reflect.set(globalThis, key, probe);
+    cleanups.push(async () => {
+      Reflect.deleteProperty(globalThis, key);
+    });
+
+    const dir = await mkdtemp(join(tmpdir(), 'mudloom-join-race-'));
+    directories.push(dir);
+    await mkdir(join(dir, 'rooms'));
+    await mkdir(join(dir, 'commands'));
+    await writeFile(
+      join(dir, 'rooms', 'hub.ts'),
+      `export default {
+  id: 'hub', name: 'Hub', start: true, exits: {},
+  onEnter() { globalThis['${key}'].enters += 1; },
+};
+`,
+      'utf8',
+    );
+    await writeFile(
+      join(dir, 'world.ts'),
+      `export default {
+  onPlayerJoin() { globalThis['${key}'].joins += 1; },
+};
+`,
+      'utf8',
+    );
+    return { dir, probe };
+  }
+
+  interface RawRoom {
+    getPlayers(): string[];
+  }
+
+  // The occupant ids the Room itself holds. getRoom on the engine projects only
+  // sessions it knows of and would hide a ghost, so this reads the actual Room
+  // out of the engine's world.
+  function rawOccupants(engine: GameEngine, roomId: string): string[] {
+    const world: { getRoom(id: string): RawRoom | undefined } = Reflect.get(engine, 'world');
+    return world.getRoom(roomId)?.getPlayers() ?? [];
+  }
+
+  interface Rig {
+    readonly engine: GameEngine;
+    readonly gate: Deferred;
+    readonly probe: Probe;
+    // The store beneath the gate, and every message logged as an error.
+    readonly rawPlayers: IPlayerStore;
+    readonly errors: string[];
+    connect(): IMemoryClient;
+  }
+
+  async function rig(
+    options: { onClose?: (gate: Deferred) => Promise<void> } = {},
+  ): Promise<Rig> {
+    const { dir, probe } = await makeWorld();
+    const dbDir = await mkdtemp(join(tmpdir(), 'mudloom-join-race-db-'));
+    directories.push(dbDir);
+    const errors: string[] = [];
+    const logger: ILogger = {
+      debug: () => {},
+      info: () => {},
+      warn: () => {},
+      error: (message) => {
+        errors.push(message);
+      },
+    };
+    const raw = makeSqliteStores({ dbPath: join(dbDir, 'world.db'), logger });
+    const gate = makeDeferred();
+    const gated = withGatedFindByUsername(raw, gate);
+    const onClose = options.onClose;
+    const stores: IStores = {
+      ...gated,
+      close: async () => {
+        await onClose?.(gate);
+        await gated.close();
+      },
+    };
+    const transport = new MemoryTransport();
+    const engine = new GameEngine({
+      name: 'Join Race Stop World',
+      gamePath: dir,
+      logger,
+      stores,
+      transports: [transport],
+    });
+    const clients: IMemoryClient[] = [];
+    cleanups.push(async () => {
+      for (const client of clients) {
+        client.close();
+      }
+      await engine.stop();
+    });
+    await engine.loadWorld();
+    await engine.start();
+    return {
+      engine,
+      gate,
+      probe,
+      rawPlayers: raw.players,
+      errors,
+      connect: () => {
+        const client = transport.connect();
+        clients.push(client);
+        return client;
+      },
+    };
+  }
+
+  it('is abandoned when it lands after a full restart: no hook ran, no ghost, and the name is free', async () => {
+    const { engine, gate, probe, connect } = await rig();
+    const parked = connect();
+    parked.send({ type: 'player:join', username: 'Ada' });
+    await settle();
+
+    await engine.stop();
+    await engine.start();
+    gate.resolve();
+    await settle();
+    await settle();
+
+    expect(probe).toEqual({ joins: 0, enters: 0 });
+    expect(engine.getPlayers()).toEqual([]);
+    expect(rawOccupants(engine, 'hub')).toEqual([]);
+
+    const fresh = connect();
+    fresh.send({ type: 'player:join', username: 'Ada' });
+    await settle();
+    await settle();
+
+    const welcome = fresh.received.find((message) => message.type === 'game:welcome');
+    expect(welcome).toBeDefined();
+    expect(fresh.received.some((message) => message.type === 'game:rejected')).toBe(false);
+    expect(engine.getPlayers().map((player) => player.username)).toEqual(['Ada']);
+    expect(rawOccupants(engine, 'hub')).toHaveLength(1);
+  });
+
+  it('is abandoned when it lands in the middle of the stop itself: no hook ran, no ghost', async () => {
+    const { engine, probe, connect } = await rig({
+      onClose: async (gate) => {
+        // After the sessions are torn down and the handler's records emptied,
+        // before the stop has finished.
+        gate.resolve();
+        await settle();
+        await settle();
+      },
+    });
+    const parked = connect();
+    parked.send({ type: 'player:join', username: 'Ada' });
+    await settle();
+
+    await engine.stop();
+
+    expect(probe).toEqual({ joins: 0, enters: 0 });
+    expect(rawOccupants(engine, 'hub')).toEqual([]);
+  });
+
+  it('writes no row for a never-stored name when it lands after a restart, and logs no failure', async () => {
+    const { engine, gate, rawPlayers, errors, connect } = await rig();
+    const parked = connect();
+    parked.send({ type: 'player:join', username: 'Newcomer' });
+    await settle();
+
+    await engine.stop();
+    await engine.start();
+    gate.resolve();
+    await settle();
+    await settle();
+
+    // Read from the store beneath the gate, which the released join no longer
+    // waits on.
+    expect(await rawPlayers.findByUsername('Newcomer')).toBeUndefined();
+    expect(errors.filter((message) => message === 'Join failed')).toEqual([]);
+  });
+
+  it('still seats the player and runs both hooks when the answer lands while the engine runs', async () => {
+    const { engine, gate, probe, connect } = await rig();
+    const client = connect();
+    client.send({ type: 'player:join', username: 'Ada' });
+    await settle();
+
+    gate.resolve();
+    await settle();
+    await settle();
+
+    expect(client.received.some((message) => message.type === 'game:welcome')).toBe(true);
+    expect(probe).toEqual({ joins: 1, enters: 1 });
+    expect(engine.getPlayers().map((player) => player.username)).toEqual(['Ada']);
+    expect(rawOccupants(engine, 'hub')).toHaveLength(1);
   });
 });
