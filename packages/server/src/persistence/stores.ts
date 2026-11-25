@@ -1,4 +1,4 @@
-import type { ItemPlace, JsonValue } from '@mudloom/shared';
+import type { ItemPlace, JsonObject, JsonValue } from '@mudloom/shared';
 
 // What the engine needs from persistence, and the whole of it. The engine
 // declares this and is handed an implementation, exactly as it declares its
@@ -20,9 +20,9 @@ import type { ItemPlace, JsonValue } from '@mudloom/shared';
 // implementation beside game/ waits for nothing — its driver is synchronous, so
 // the promise is already resolved when it is handed back — and making one method
 // synchronous because today's driver happens to be would shut the door on the
-// one with a network in the middle. Twelve asynchronous methods is what the swap
-// costs, and it is what lets IEngineAPI stay synchronous through a change of
-// database engine.
+// one with a network in the middle. Thirteen asynchronous methods is what the
+// swap costs, and it is what lets IEngineAPI stay synchronous through a change
+// of database engine.
 
 // A player as stored: who they are, and where they were when the server last
 // heard from them. Nothing about a run appears here — a connection and the room
@@ -87,11 +87,22 @@ export interface IStoredItem {
   // under.
   prototypeId: string;
   holder: ItemHolder;
+  // Every value the world keeps on this instance, as one object under the
+  // world's own keys. Whole and on the row, unlike a player's values, because
+  // an instance's values only ever travel with it: they are read with the row at
+  // load, written as a whole by setData(), and gone with the row on delete(). An
+  // instance nobody has set anything on carries an empty object, never a missing
+  // field, so a reader has one shape to handle.
+  data: JsonObject;
 }
 
+// data is required here too, although a new instance always starts without
+// values: an explicit {} is what the row records, and a field the caller could
+// leave out is one an implementation would have to invent a default for.
 export interface INewItem {
   prototypeId: string;
   holder: ItemHolder;
+  data: JsonObject;
 }
 
 export interface IPlayerStore {
@@ -160,8 +171,16 @@ export interface IItemStore {
   // Removes one instance for good. It is the write behind destroyItem, and also
   // reconciliation's answer to an instance whose prototype or whose room the
   // world no longer has: the object has nowhere left to be, and a row nothing
-  // can point at is worse than none.
+  // can point at is worse than none. Its values go with it, being part of it.
   delete(itemId: string): Promise<void>;
+
+  // Makes this the whole of the instance's values, replacing whatever was there:
+  // the engine holds the complete bag in memory and writes it as one, so there
+  // is no merge for an implementation to get wrong. Nothing is answered, for the
+  // reason setHolder answers nothing, and an id that matches nothing updates
+  // nothing — an instance destroyed after this write was queued has no row left
+  // for it to land on, and none should be made.
+  setData(itemId: string, data: JsonObject): Promise<void>;
 }
 
 // The pair, as GameEngineConfig takes them, with the two calls that bracket a

@@ -17,11 +17,12 @@
 // loses its data in silence, because a column left out of a SELECT list is not
 // an error anywhere.
 //
-// Three entries so far: the first brought who a player is and where they were
+// Four entries so far: the first brought who a player is and where they were
 // standing, the second brought which concrete items exist and who holds each
 // one — appended when the engine gained something that makes instances, exactly
-// as the first entry's comment promised — and the third brought the values a
-// player holds under keys of their own.
+// as the first entry's comment promised — the third brought the values a player
+// holds under keys of their own, and the fourth the values an item instance
+// carries with it.
 export const MIGRATIONS: readonly string[] = [
   // Two columns for one name, which is the only part of this table that is not
   // obvious. The UNIQUE is on the folded name, so User1, user1 and USER1 are one
@@ -98,4 +99,19 @@ export const MIGRATIONS: readonly string[] = [
     value     TEXT NOT NULL,
     PRIMARY KEY (player_id, key)
   ) WITHOUT ROWID`,
+
+  // An instance's values as one JSON object in a column of its own row, rather
+  // than a table of rows keyed like player_values. An instance is written by id
+  // and only ever as a whole — the engine coalesces a burst of sets into one
+  // write of the latest bag — and a delete then takes the values with the
+  // instance in the same statement, with no second table to keep in step and no
+  // reference for a rebuild to trip over.
+  //
+  // An ADD COLUMN and not a rebuild, so no row is copied and none can lose a
+  // column on the way. The DEFAULT is what lets the column be NOT NULL at all —
+  // SQLite refuses to add one without a default — and it gives every instance
+  // already stored an empty object, which is exactly the values it carried
+  // before this column existed. The database never looks inside the text, as
+  // with player_values.value; ItemStore is what checks it on the way out.
+  `ALTER TABLE item_instances ADD COLUMN data TEXT NOT NULL DEFAULT '{}'`,
 ];

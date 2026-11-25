@@ -10,6 +10,7 @@ import type {
   GameOutput,
   ICommandDef,
   IEngineAPI,
+  IItemDef,
   IItemPublic,
   InteractResult,
   IPlayerPublic,
@@ -273,6 +274,26 @@ export class GameEngine implements IEngineAPI {
   // the pair here has nothing to add, and a store slower than the flush interval
   // holds at most one waiting write per key instead of a growing backlog.
   private readonly pendingValueWrites = new Map<string, Set<string>>();
+  // The item instances whose values changed in memory since they were last
+  // handed to the queue, or whose write failed, keyed by instance id. The marks
+  // dirtyValues keeps for a player, kept per instance rather than per key because
+  // the store writes an instance's values as one bag. The Item itself is held
+  // and not only its id, because the write reads the bag off the instance and
+  // nothing here can find an instance by id without knowing where it stands.
+  private readonly dirtyItems = new Map<string, Item>();
+  // The instances with a write already in the queue, by id, for the reason
+  // pendingValueWrites exists: that write reads the latest bag when its turn
+  // comes, so a store slower than the flush interval holds at most one waiting
+  // write per instance. Mapped to the Item the write was queued for, so the
+  // write can tell that a load has since replaced the instance and its mark.
+  private readonly pendingItemWrites = new Map<string, Item>();
+  // The instances destroyItem has removed. A write already queued for one, or
+  // one that failed while the destroy happened, must not land after the delete
+  // or mark the instance dirty again. Keyed by the object and held weakly, so
+  // an entry lasts exactly as long as the queued writes that still hold the
+  // instance and the set never grows with every item a world has ever
+  // destroyed.
+  private readonly destroyedItems = new WeakSet<Item>();
 
   constructor(config: GameEngineConfig) {
     this.name = config.name;
@@ -498,6 +519,14 @@ export class GameEngine implements IEngineAPI {
   private async loadItemInstances(): Promise<void> {
     const stored = await this.stores.items.listAll();
 
+    // Both together, for loadPlayerValues' reason: a mark left from before
+    // describes an instance this load is about to replace. Clearing the pending
+    // ones is also what tells a write still queued for one of those instances
+    // that it has been overtaken, since what this load read is what storage
+    // holds.
+    this.dirtyItems.clear();
+    this.pendingItemWrites.clear();
+
     // Which prototypes have any instance at all, floor or inventory. Seeding
     // reads this and not a per-room count, because that is the rule: a
     // prototype with one surviving instance anywhere seeds nothing, which is
@@ -529,13 +558,14 @@ export class GameEngine implements IEngineAPI {
           deletedForRoom += 1;
           continue;
         }
-        room.addItem(new Item(row, proto));
+        room.addItem(this.toLoadedItem(row, proto));
       } else {
+        const item = this.toLoadedItem(row, proto);
         const inventory = this.offlineInventories.get(row.holder.id);
         if (inventory === undefined) {
-          this.offlineInventories.set(row.holder.id, [new Item(row, proto)]);
+          this.offlineInventories.set(row.holder.id, [item]);
         } else {
-          inventory.push(new Item(row, proto));
+          inventory.push(item);
         }
       }
 
@@ -569,6 +599,7 @@ export class GameEngine implements IEngineAPI {
         const created = await this.stores.items.create({
           prototypeId: proto.id,
           holder: { kind: 'room', id: roomId },
+          data: {},
         });
         room.addItem(new Item(created, proto));
         seeded += 1;
@@ -599,6 +630,49 @@ export class GameEngine implements IEngineAPI {
         instances: seeded,
       });
     }
+  }
+
+  // A surviving row as an instance in memory, its values checked on
+  // loadPlayerValues' terms: the row may have been written by an older version
+  // of this code, by hand, or by a store that is not the one beside game/. One
+  // value the engine refuses costs that value, and a bag that is not an object
+  // at all costs the bag, never the boot — the instance is still a perfectly
+  // good sword, and a world seeing a key as never set is the smaller harm.
+  //
+  // Each value is checked on its own rather than the bag as one, because that
+  // is how they were accepted: setItemValue bounds every value at 64 KiB, so a
+  // bag holding several large ones can weigh more than that in total and still
+  // be exactly what the world was allowed to keep.
+  private toLoadedItem(row: IStoredItem, proto: IItemDef): Item {
+    const bag: unknown = row.data;
+    if (typeof bag !== 'object' || bag === null || Array.isArray(bag)) {
+      this.logger.error('Ignored the stored values of an item instance: they are not an object', {
+        world: this.name,
+        item: row.id,
+        prototype: row.prototypeId,
+      });
+      return new Item({ ...row, data: {} }, proto);
+    }
+
+    const kept: [string, JsonValue][] = [];
+    for (const [key, value] of Object.entries(bag)) {
+      const frozen = toFrozenJson(value);
+      if (frozen === undefined) {
+        this.logger.error('Skipped a stored item value the engine refuses to hold', {
+          world: this.name,
+          item: row.id,
+          prototype: row.prototypeId,
+          key,
+        });
+        continue;
+      }
+
+      kept.push([key, frozen]);
+    }
+
+    // fromEntries defines each property rather than assigning it, so a key
+    // named __proto__ stays an ordinary entry on its way into the instance.
+    return new Item({ ...row, data: Object.fromEntries(kept) }, proto);
   }
 
   // The one read of the stored values a run makes; from here on memory is the
@@ -983,10 +1057,10 @@ export class GameEngine implements IEngineAPI {
     // next start() would open by moving the last run's ghosts.
     this.scheduledMoves.length = 0;
 
-    // Every value still unsaved, on the last turn the queue will accept it. Here
-    // and not beside the timer at the top, because ending the held sessions and
-    // closing the transports ran every leave hook above, and any of them may have
-    // set a value.
+    // Every value still unsaved, a player's or an item's, on the last turn the
+    // queue will accept it. Here and not beside the timer at the top, because
+    // ending the held sessions and closing the transports ran every leave hook
+    // above, and any of them may have set a value.
     this.flushDirtyValues();
 
     // Drained here, after everything above that could still add to it and before
@@ -997,11 +1071,14 @@ export class GameEngine implements IEngineAPI {
     // the close would fail every write it was holding.
     await this.writes?.stop();
     // Emptied the moment the drain is over. A write offered to a stopped queue is
-    // dropped without its run ever firing, so the pair it marked would otherwise
-    // stay pending into the next run and silently block that key's writes there.
-    // The dirty marks go too: nothing is left to write them to in this run.
+    // dropped without its run ever firing, so the pair or the instance it marked
+    // would otherwise stay pending into the next run and silently block its
+    // writes there. The dirty marks go too: nothing is left to write them to in
+    // this run.
     this.pendingValueWrites.clear();
     this.dirtyValues.clear();
+    this.pendingItemWrites.clear();
+    this.dirtyItems.clear();
     this.writes = undefined;
 
     // Closed like a transport, and a failure treated like one: reported and
@@ -1863,7 +1940,9 @@ export class GameEngine implements IEngineAPI {
       target.kind === 'room'
         ? { kind: 'room', id: target.room.id }
         : { kind: 'player', id: target.player.id };
-    const stored: IStoredItem = { id: randomUUID(), prototypeId: proto.id, holder };
+    // No values yet: an instance starts with none, and the row says so with an
+    // explicit empty bag for setData to replace later.
+    const stored: IStoredItem = { id: randomUUID(), prototypeId: proto.id, holder, data: {} };
     const item = new Item(stored, proto);
 
     if (target.kind === 'room') {
@@ -1913,10 +1992,7 @@ export class GameEngine implements IEngineAPI {
       return { status: 'no-place' };
     }
 
-    // By id and by strict equality, so an id that is not a string — the
-    // runtime check this signature needs — is simply one that matches nothing.
-    const held = target.kind === 'room' ? target.room.getItems() : target.player.getItems();
-    const item = held.find((candidate) => candidate.id === itemId);
+    const item = this.findItemAt(target, itemId);
     if (item === undefined) {
       return { status: 'not-found' };
     }
@@ -1926,6 +2002,14 @@ export class GameEngine implements IEngineAPI {
     } else {
       target.player.removeItem(item.id);
     }
+
+    // Its values go with it. The dirty mark is dropped so no flush ever queues
+    // a write for an instance that is gone, and the instance is recorded as
+    // destroyed for a write that was queued already — or is in flight — when
+    // this ran: the delete below lands after it in the queue, and that write
+    // has to know to stand aside rather than mark the instance dirty again.
+    this.dirtyItems.delete(item.id);
+    this.destroyedItems.add(item);
 
     writes.enqueue('items.delete', { item: item.id, prototype: item.protoId }, async () => {
       await this.stores.items.delete(item.id);
@@ -1977,6 +2061,17 @@ export class GameEngine implements IEngineAPI {
     return undefined;
   }
 
+  // The instance with this id among what a resolved place holds, or undefined.
+  // By id and by strict equality, so an id that is not a string — the runtime
+  // check these signatures need — is simply one that matches nothing.
+  private findItemAt(
+    target: { kind: 'room'; room: Room } | { kind: 'player'; player: Player },
+    itemId: string,
+  ): Item | undefined {
+    const held = target.kind === 'room' ? target.room.getItems() : target.player.getItems();
+    return held.find((candidate) => candidate.id === itemId);
+  }
+
   // What a create and a destroy both owe the people who can see the change,
   // and the same two messages takeItem and dropItem send for their halves: the
   // room's state to everyone standing in it, or the whole inventory to the
@@ -1996,6 +2091,64 @@ export class GameEngine implements IEngineAPI {
         data: target.player.getItems().map((carried) => carried.toPublic()),
       });
     }
+  }
+
+  // Values on an instance, addressed as destroyItem addresses one and answered
+  // from the Item itself, so wherever a take or a drop has carried it the
+  // values are already there. The frozen value itself, as getPlayerValue hands
+  // one out. An engine that is not started answers undefined, room places
+  // included: resolveItemPlace stands on the session index, and every method
+  // that writes to an instance refuses there, so a reader answering for a room
+  // would be the one route reaching a place none of the others can.
+  getItemValue(place: ItemPlace, itemId: string, key: string): JsonValue | undefined {
+    const connections = this.connections;
+    if (connections === undefined) {
+      return undefined;
+    }
+
+    const target = this.resolveItemPlace(place, connections);
+    if (target === undefined) {
+      return undefined;
+    }
+
+    return this.findItemAt(target, itemId)?.getValue(key);
+  }
+
+  // setPlayerValue's checks in setPlayerValue's order, and for its reason:
+  // world files are type-stripped. Memory changes now and the instance is
+  // marked, and the next flush writes its whole bag. Nobody is told, because
+  // values never reach a client. A queue is not required here, unlike
+  // createItem: a set made while there is none stays marked, and the mark is
+  // what the next flush reads.
+  setItemValue(place: ItemPlace, itemId: string, key: string, value: JsonValue): SetValueResult {
+    const connections = this.connections;
+    if (connections === undefined) {
+      return { status: 'no-target' };
+    }
+
+    const target = this.resolveItemPlace(place, connections);
+    if (target === undefined) {
+      return { status: 'no-target' };
+    }
+
+    const item = this.findItemAt(target, itemId);
+    if (item === undefined) {
+      return { status: 'no-target' };
+    }
+
+    if (typeof key !== 'string' || key.trim() === '') {
+      return { status: 'invalid-key' };
+    }
+
+    const frozen = toFrozenJson(value);
+    if (frozen === undefined) {
+      return { status: 'invalid-value' };
+    }
+
+    item.setValue(key, frozen);
+    this.dirtyItems.set(item.id, item);
+
+    return { status: 'set' };
   }
 
   // Answered from memory, and the frozen value itself rather than a copy: a
@@ -2040,12 +2193,14 @@ export class GameEngine implements IEngineAPI {
     return { status: 'set' };
   }
 
-  // Every player's unsaved values: the autosave's whole body, and the last thing
-  // stop() does before the queue drains.
+  // Every unsaved value, every player's and every item instance's: the
+  // autosave's whole body, and the last thing stop() does before the queue
+  // drains.
   private flushDirtyValues(): void {
     for (const playerId of this.dirtyValues.keys()) {
       this.flushPlayerValues(playerId);
     }
+    this.flushItemValues();
   }
 
   // Moves one player's dirty pairs into the queue. With no queue they stay
@@ -2123,6 +2278,73 @@ export class GameEngine implements IEngineAPI {
     if (pendingKeys?.size === 0) {
       this.pendingValueWrites.delete(playerId);
     }
+  }
+
+  // Moves every dirty instance into the queue, on flushPlayerValues' terms:
+  // with no queue the marks stay, since consuming them would be losing the
+  // record that those bags are unsaved.
+  private flushItemValues(): void {
+    if (this.writes === undefined) {
+      return;
+    }
+
+    const items = [...this.dirtyItems.values()];
+    this.dirtyItems.clear();
+    for (const item of items) {
+      this.queueItemValueWrite(item);
+    }
+  }
+
+  // Hands the queue one write for this instance unless one is already waiting:
+  // queueValueWrite's design, with the whole bag as the unit instead of a key.
+  private queueItemValueWrite(item: Item): void {
+    const writes = this.writes;
+    if (writes === undefined) {
+      return;
+    }
+
+    if (this.pendingItemWrites.has(item.id)) {
+      return;
+    }
+    this.pendingItemWrites.set(item.id, item);
+
+    writes.enqueue('items.setData', { item: item.id, prototype: item.protoId }, async () => {
+      // A mark that is gone, or that now names another object, means a load
+      // replaced this instance after the write was queued, and what that load
+      // read is what storage already holds — this bag would put storage ahead
+      // of memory.
+      if (this.pendingItemWrites.get(item.id) !== item) {
+        return;
+      }
+      // Off before the bag is read and before the store is awaited, for
+      // queueValueWrite's reason: a set landing during that await has changed
+      // something this write may not carry.
+      this.pendingItemWrites.delete(item.id);
+
+      // An instance destroyed after this write was queued still has its row
+      // here, because its delete was queued behind this write. Nothing would be
+      // resurrected by writing — setData is an update and never makes a row,
+      // and the delete lands right after — but the write is skipped anyway:
+      // the world has let go of this instance, and a write that the queue is
+      // about to undo is a store round trip spent on nothing.
+      if (this.destroyedItems.has(item)) {
+        return;
+      }
+
+      try {
+        await this.stores.items.setData(item.id, item.valuesAsObject());
+      } catch (error) {
+        // Marked again for the next flush, exactly as a player value is, unless
+        // the instance was destroyed while this write was in flight: a mark on
+        // it would only queue another write for a row that is gone.
+        if (!this.destroyedItems.has(item)) {
+          this.dirtyItems.set(item.id, item);
+        }
+
+        // Rethrown so the queue reports it like any other failed write.
+        throw error;
+      }
+    });
   }
 
   // Asks nothing of the connections, because a character exists whether or not

@@ -224,6 +224,27 @@ export interface IEngineAPI {
   createItem(prototypeId: string, place: ItemPlace): CreateItemResult;
   destroyItem(place: ItemPlace, itemId: string): DestroyItemResult;
 
+  // Values on one item instance, opaque to the engine the same as a player's:
+  // the world keys and shapes them, and this is where it keeps something like
+  // an expiry time on loot or the charges left on a wand. The instance is
+  // addressed by the place it is in and its id, as destroyItem addresses it;
+  // a player place is a connected player. Undefined for a place that cannot
+  // be reached, for an instance that is not there, and for a key that was
+  // never set. What comes back is frozen.
+  getItemValue(place: ItemPlace, itemId: string, key: string): JsonValue | undefined;
+
+  // no-target for a place that cannot be reached or an instance that is not
+  // there, invalid-key for a blank key, invalid-value for something that is
+  // not JSON or whose expanded JSON exceeds 64 KiB. The check runs at runtime
+  // because world files run type-stripped. Unlike character values these are
+  // stored with the instance and survive a restart, and they travel with it
+  // when it is taken or dropped. Storage follows by the same autosave as
+  // player values: a set changes memory at once, and the instance's values
+  // are written on the configured interval and when the engine stops,
+  // coalesced per instance, so a crash can lose the last interval. A
+  // destroyed instance takes its values with it. Values never reach a client.
+  setItemValue(place: ItemPlace, itemId: string, key: string, value: JsonValue): SetValueResult;
+
   // Values are opaque to the engine: the world keys and shapes them, and no
   // key carries any meaning here. Undefined for a player who is not
   // connected, the same as every other reader on this interface, and for a
