@@ -40,6 +40,7 @@
   --npc: oklch(0.76 0.07 115);
   --enemy: oklch(0.7 0.1 25);
   --item: oklch(0.78 0.1 95);
+  --group: oklch(0.74 0.08 305);
   --hp-text: oklch(0.76 0.09 25);
   --hp-fill: oklch(0.62 0.13 25);
   --scrollbar: oklch(0.32 0.014 265);
@@ -744,6 +745,19 @@ input:focus-visible {
 
 .presence-inventory .section-label {
   color: var(--item);
+}
+
+.presence-group .section-label {
+  color: var(--group);
+}
+
+/* The leader and the player's own entry are told apart by a small tag after
+   the name, not by reordering: members stay in the order they joined. */
+.group-tag {
+  margin-left: 8px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--group);
 }
 
 /* An inventory row carries an image alongside its name, which the plain
