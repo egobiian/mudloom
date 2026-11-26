@@ -563,14 +563,16 @@ export type SellResult =
   | { status: 'faulty'; message: string };
 
 // Selling one thing the player is carrying, matched by name the way the engine
-// matches a drop, so the instance named here is the one a drop of the same name
-// would have put down. First match, as there: two of one thing share a name.
+// matches a drop. First match, as there: two of one thing share a name. The one
+// difference is the blade in hand: when the name lands on it and the pack holds
+// another of the same thing, the other is the one sold, since a player holding
+// one sword and carrying a second means the spare.
 //
-// The blade in hand is refused rather than lowered for the player, as drop lowers
-// it, because a sale cannot be taken back by picking the thing up again: the
-// player puts it away themselves, and is in no doubt about which one they gave
-// up. Anything with no price on his list is refused, whatever it is worth to
-// anybody else.
+// With no spare, the blade in hand is refused rather than lowered for the
+// player, as drop lowers it, because a sale cannot be taken back by picking the
+// thing up again: the player puts it away themselves, and is in no doubt about
+// which one they gave up. Anything with no price on his list is refused,
+// whatever it is worth to anybody else.
 //
 // Everything that can refuse is checked before anything is destroyed, the purse
 // included, so a refusal leaves both as they were. Then the item, then the coin,
@@ -590,11 +592,22 @@ export function sell(playerId: string, target: string, engine: IEngineAPI): Sell
     return { status: 'no-player' };
   }
 
-  const item = matchByName(carried, target);
+  const named = matchByName(carried, target);
 
-  if (item === undefined) {
+  if (named === undefined) {
     return { status: 'not-carried', carried: carried.map((held) => held.name) };
   }
+
+  // The instance and not the prototype, as equipment.ts compares them: a second
+  // sword in the pack is a different blade, and selling it leaves this one held.
+  // So a name that lands on the blade in hand is read as its spare when there is
+  // one, and only a blade with no spare is refused below.
+  const wieldedId = readWielded(playerId, engine)?.item.id;
+  const spare =
+    named.id === wieldedId
+      ? carried.find((held) => held.protoId === named.protoId && held.id !== wieldedId)
+      : undefined;
+  const item = spare ?? named;
 
   const ware = wares.find((priced) => priced.protoId === item.protoId && priced.buysFor > 0);
 
@@ -602,9 +615,7 @@ export function sell(playerId: string, target: string, engine: IEngineAPI): Sell
     return { status: 'not-wanted', item };
   }
 
-  // The instance and not the prototype, as equipment.ts compares them: a second
-  // sword in the pack is a different blade, and selling it leaves this one held.
-  if (readWielded(playerId, engine)?.item.id === item.id) {
+  if (item.id === wieldedId) {
     return { status: 'wielded', item };
   }
 
