@@ -24,6 +24,8 @@ export function describeRejection(rejection: JoinRejection): string {
       return rejection.detail;
     case 'stale-client':
       return `This page is out of date and needs a reload (the server expects protocol ${rejection.expected}).`;
+    case 'not-ready':
+      return 'The world is still loading. Try again in a moment.';
   }
 }
 

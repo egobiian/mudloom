@@ -846,6 +846,9 @@ export class GameEngine implements IEngineAPI {
       // this count moves for as long as the run lasts.
       currentPulse: () => this.pulseCount,
       commandLimit: this.commandLimit,
+      // The same flag /healthz reports as `ready`, so a join is refused for
+      // exactly as long as the probe says the server is not ready for one.
+      worldReady: () => this.worldLoaded,
     });
 
     // Set before anything is started, so a bind that fails leaves a started

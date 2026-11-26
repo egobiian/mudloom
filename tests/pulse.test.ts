@@ -1000,7 +1000,10 @@ describe('the pulse hooks while the world is still loading', () => {
     expect(during).toEqual({ world: [], rooms: [] });
   });
 
-  it('keeps what a world onPulse sets for a player who joined during the load', async () => {
+  // A join that lands during the load used to be seated, and the load still
+  // running could then clear what the world set for that player. It is now
+  // refused until the load is over, and the same connection joins afterwards.
+  it('refuses a join during the load as not-ready, then seats it once the load is over and keeps what a world onPulse sets', async () => {
     const { dir, probe } = await makeWorld();
     const { engine, gate, transport } = makeGatedEngine(dir);
     await engine.start();
@@ -1012,6 +1015,16 @@ describe('the pulse hooks while the world is still loading', () => {
       client.close();
     });
     client.send({ type: 'player:join', username: 'Ada' });
+    await waitUntil(() => client.received.some((m) => m.type === 'game:rejected'), 'the refusal');
+    expect(client.received).toEqual([{ type: 'game:rejected', data: { reason: 'not-ready' } }]);
+
+    await waitForPulseCount(engine, engine.getPulseCount() + 5, 'five more pulses');
+    const setsWhileParked = probe.sets;
+
+    gate.release();
+    await loading;
+
+    client.send({ type: 'player:join', username: 'Ada' });
     await waitUntil(() => client.received.some((m) => m.type === 'game:welcome'), 'the welcome');
     const welcome = client.received.find((m) => m.type === 'game:welcome');
     if (welcome === undefined || welcome.type !== 'game:welcome') {
@@ -1019,11 +1032,6 @@ describe('the pulse hooks while the world is still loading', () => {
     }
     const id = welcome.data.playerId;
 
-    await waitForPulseCount(engine, engine.getPulseCount() + 5, 'five more pulses');
-    const setsWhileParked = probe.sets;
-
-    gate.release();
-    await loading;
     await waitUntil(() => probe.sets > 0, 'the world hook to run after the load');
     await waitForPulseCount(engine, engine.getPulseCount() + 3, 'three more pulses');
 

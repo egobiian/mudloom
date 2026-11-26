@@ -908,7 +908,8 @@ export interface CharacterStatsPayload {
 export type JoinRejection =
   | { reason: 'name-taken' }
   | { reason: 'invalid-name'; detail: string }
-  | { reason: 'stale-client'; expected: number };
+  | { reason: 'stale-client'; expected: number }
+  | { reason: 'not-ready' };                       // the world has not finished loading
 
 // ── Event Maps (socket.io typed events) ─────────────
 
@@ -1747,6 +1748,7 @@ The join flow follows from that:
 | is stored, and its owner is connected | `game:rejected` with `name-taken`, whatever else the join carries — one session per player, and a live one is never displaced (§6.3). |
 | fails validation | `game:rejected` with `invalid-name` (§13.3). |
 | arrives from a client on the wrong protocol | `game:rejected` with `stale-client` (§6.3). |
+| arrives before `loadWorld()` has finished | `game:rejected` with `not-ready`, before the name is judged; the same join sent once the load is over is seated. The transports may already be listening, since `start()` before `loadWorld()` is a supported order, and a player seated into a half-loaded world could have their values cleared by the load still running. The flag is the one `/healthz` reports as `ready`. |
 
 `name-taken` means *that player is already playing*, not *that name is in use by somebody connected right now*.
 

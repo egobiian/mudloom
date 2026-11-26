@@ -56,7 +56,11 @@ export interface CharacterStatsPayload {
 export type JoinRejection =
   | { reason: 'name-taken' }
   | { reason: 'invalid-name'; detail: string }
-  | { reason: 'stale-client'; expected: number };
+  | { reason: 'stale-client'; expected: number }
+  // The server is up but its world has not finished loading, so there is
+  // nowhere yet to put a player. Nothing about the join was wrong: the same one
+  // sent a moment later succeeds.
+  | { reason: 'not-ready' };
 
 // ── Event Maps (socket.io typed events) ─────────────
 

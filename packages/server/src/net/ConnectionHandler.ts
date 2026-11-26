@@ -129,6 +129,11 @@ export interface ConnectionHandlerOptions {
   // to say "no limit" rather than forget to pass one: undefined is no limit at
   // all, and every line goes through.
   commandLimit: CommandLimit | undefined;
+  // Whether loadWorld() has finished. The transports may be listening before it
+  // has — start() before loadWorld() is a supported order — and a join seated
+  // into a half-loaded world could have its player values cleared by the load
+  // still running, or meet a room whose characters are not in it yet.
+  worldReady: () => boolean;
 }
 
 // The session lifecycle: who is connected, who they are, and where they stand.
@@ -154,6 +159,7 @@ export class ConnectionHandler {
   private readonly reconnectGracePulses: number;
   private readonly currentPulse: () => number;
   private readonly commandLimit: CommandLimit | undefined;
+  private readonly worldReady: () => boolean;
   // Three views of the players in the world, each answering a question the
   // others cannot. The connection is the teardown key, player.id is what the
   // engine sends to, and the folded name is what answers `name-taken` and what
@@ -247,6 +253,7 @@ export class ConnectionHandler {
     this.reconnectGracePulses = options.reconnectGracePulses;
     this.currentPulse = options.currentPulse;
     this.commandLimit = options.commandLimit;
+    this.worldReady = options.worldReady;
   }
 
   // One of the two doors a transport knocks on, and everything a client can say
@@ -609,6 +616,15 @@ export class ConnectionHandler {
     // slipping through the gap would seat two players behind one socket.
     if (this.byConnection.has(connection) || this.joiningConnections.has(connection)) {
       this.logger.warn('Ignoring a second join on one connection', { connection: connection.id });
+      return;
+    }
+
+    // Before the name is even read: until the world has loaded there is no
+    // answer about a name worth giving, and the same join a moment later is
+    // the one that will be judged. Refused rather than queued, so a load that
+    // never finishes leaves no join waiting on it forever.
+    if (!this.worldReady()) {
+      this.reject(connection, { reason: 'not-ready' });
       return;
     }
 

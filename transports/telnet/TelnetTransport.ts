@@ -308,7 +308,9 @@ class TelnetConnection implements IPlayerConnection {
         this.write(
           rejection.reason === 'invalid-name'
             ? `${rejection.detail} Type another name.`
-            : `That name was refused (${rejection.reason}). Type another name.`,
+            : rejection.reason === 'not-ready'
+              ? 'The world is still loading. Type your name again in a moment.'
+              : `That name was refused (${rejection.reason}). Type another name.`,
         );
         return;
       }
