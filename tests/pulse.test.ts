@@ -694,7 +694,11 @@ describe("a room's onPulse hook", () => {
     await engine.start();
 
     const witness = await openClientOn(requireBoundPort(transport), clients);
-    await joinAndAwaitWelcome(witness, 'PulseWitness');
+    // Listening before the join, not after its welcome. The pulse is already
+    // running at 15 ms, and both reporters run in one synchronous pass, so the
+    // witness hears either both reports of a pulse or neither — unless the
+    // listener is attached in between, which records one room's report of that
+    // pulse and not the other's and shifts every index pairing below by one.
     witness.on('game:output', (output: GameOutput) => {
       const report = tryParseReport(output.content);
       if (report === undefined) {
@@ -706,6 +710,7 @@ describe("a room's onPulse hook", () => {
         reportsB.push(report);
       }
     });
+    await joinAndAwaitWelcome(witness, 'PulseWitness');
   });
 
   afterAll(async () => {
