@@ -21,9 +21,13 @@ const MAX_USERNAME_LENGTH = 20;
 // or a client that is not one.
 const MAX_COMMAND_LENGTH = 2048;
 
-// Unicode's own definition of a control character — C0, C1 and DEL. Spelling the
-// ranges out by hand is how one of them gets missed.
-const CONTROL_CHARACTERS = /\p{Cc}/u;
+// What a username may be made of: the ASCII letters and digits, nothing else.
+// A list of what is allowed rather than of what is not, because the dangerous
+// characters are the ones nobody thinks to list — a zero-width space, a
+// right-to-left override, a Cyrillic letter drawn exactly like a Latin one —
+// and each of them lets one name pass for another on everybody's screen. No
+// spaces either, so a name is always one word wherever a command reads one.
+const USERNAME_CHARACTERS = /^[A-Za-z0-9]+$/;
 
 // How many command lines one session may send in how many pulses. Server-owned,
 // so it stays out of @mudloom/shared: a client is told it is going too fast, not
@@ -899,10 +903,10 @@ export class ConnectionHandler {
       return undefined;
     }
 
-    if (CONTROL_CHARACTERS.test(username)) {
+    if (!USERNAME_CHARACTERS.test(username)) {
       this.reject(connection, {
         reason: 'invalid-name',
-        detail: 'A username cannot contain control characters.',
+        detail: 'A username can only use the letters A to Z and the digits 0 to 9, with no spaces.',
       });
       return undefined;
     }

@@ -353,6 +353,34 @@ describe('multiplayer', () => {
       expect(rejection.reason).toBe('invalid-name');
     });
 
+    // Every character outside A-Z, a-z and 0-9 is refused, and these are the
+    // ones the rule exists for: each lets one name pass for another on screen.
+    // Built from code points rather than typed, so the source carries no
+    // invisible or look-alike character of its own.
+    it.each([
+      ['a space', 'Pell Marsh'],
+      ['a zero-width space', `Ana${String.fromCodePoint(0x200b)}`],
+      ['a right-to-left override', `${String.fromCodePoint(0x202e)}anA`],
+      ['a Cyrillic letter drawn like a Latin one', `${String.fromCodePoint(0x0410)}na`],
+      ['an accented letter', `In${String.fromCodePoint(0x00ed)}go`],
+      ['punctuation', 'O_Brien'],
+    ])('rejects a username containing %s with invalid-name, naming the rule', async (_label, username) => {
+      const socket = await openClient();
+      const rejection = await joinAndExpectRejection(socket, { username, protocol: PROTOCOL_VERSION });
+
+      expect(rejection).toEqual({
+        reason: 'invalid-name',
+        detail: 'A username can only use the letters A to Z and the digits 0 to 9, with no spaces.',
+      });
+    });
+
+    it('accepts ASCII letters and digits, trimming the space around them', async () => {
+      const socket = await openClient();
+      const welcome = await joinAndExpectWelcome(socket, { username: '  Ada42  ', protocol: PROTOCOL_VERSION });
+
+      expect(welcome.room.players.map((player) => player.username)).toContain('Ada42');
+    });
+
     it('rejects a username that is not a string at all with invalid-name', async () => {
       const socket = await openClient();
       const rejection = await joinAndExpectRejection(socket, {
