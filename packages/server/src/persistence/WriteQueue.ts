@@ -6,10 +6,10 @@ import type { ILogger } from '../logging/logger.js';
 //
 // It lives on the engine's side of the store seam and not in the implementation,
 // because the engine is what knows which calls happen inside a synchronous
-// method — a store sees nine method calls and cannot tell one call site from
+// method — a store sees thirteen method calls and cannot tell one call site from
 // another. On the far side it would be rebuilt by every implementation, and it
 // would make the interface lie: an async method that returned before it had even
-// attempted its write. So an implementation writes nine honest methods, and this
+// attempted its write. So an implementation writes thirteen honest methods, and this
 // is where the engine decides which of them it waits for.
 //
 // What that buys is commands that stay synchronous, and what it costs is a
