@@ -310,7 +310,9 @@ class TelnetConnection implements IPlayerConnection {
             ? `${rejection.detail} Type another name.`
             : rejection.reason === 'not-ready'
               ? 'The world is still loading. Type your name again in a moment.'
-              : `That name was refused (${rejection.reason}). Type another name.`,
+              : rejection.reason === 'full'
+                ? 'The game is full. Type your name again in a little while.'
+                : `That name was refused (${rejection.reason}). Type another name.`,
         );
         return;
       }

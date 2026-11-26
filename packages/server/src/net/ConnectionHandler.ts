@@ -142,6 +142,10 @@ export interface ConnectionHandlerOptions {
   // to say "no limit" rather than forget to pass one: undefined is no limit at
   // all, and every line goes through.
   commandLimit: CommandLimit | undefined;
+  // The most players the game holds at once, already validated by the engine
+  // that owns the option. Required and possibly undefined for the reason the
+  // command limit is: undefined is no limit, said rather than forgotten.
+  maxPlayers: number | undefined;
   // Whether loadWorld() has finished. The transports may be listening before it
   // has — start() before loadWorld() is a supported order — and a join seated
   // into a half-loaded world could have its player values cleared by the load
@@ -178,6 +182,7 @@ export class ConnectionHandler {
   private readonly reconnectGracePulses: number;
   private readonly currentPulse: () => number;
   private readonly commandLimit: CommandLimit | undefined;
+  private readonly maxPlayers: number | undefined;
   private readonly worldReady: () => boolean;
   private readonly forgetPlayer: ((player: Player) => Promise<void>) | undefined;
   // Three views of the players in the world, each answering a question the
@@ -278,6 +283,7 @@ export class ConnectionHandler {
     this.reconnectGracePulses = options.reconnectGracePulses;
     this.currentPulse = options.currentPulse;
     this.commandLimit = options.commandLimit;
+    this.maxPlayers = options.maxPlayers;
     this.worldReady = options.worldReady;
     this.forgetPlayer = options.forgetPlayer;
   }
@@ -700,6 +706,22 @@ export class ConnectionHandler {
     // of being told plainly that it is already playing.
     if (this.joining.has(folded)) {
       this.reject(connection, { reason: 'name-taken' });
+      return;
+    }
+
+    // After every answer about the name, so a name in use is told so even in a
+    // full game, and after the hold above, since coming back to a session takes
+    // no new place: a held player is already counted here. The joins still
+    // waiting on the store are counted with the players already seated, or as
+    // many of them as arrived in one turn would all read the same count and
+    // all be let in. One of those that fails gives its place back in the
+    // finally below, having refused nobody but the joins that arrived while it
+    // was pending.
+    if (
+      this.maxPlayers !== undefined &&
+      this.byPlayerId.size + this.joining.size >= this.maxPlayers
+    ) {
+      this.reject(connection, { reason: 'full' });
       return;
     }
 

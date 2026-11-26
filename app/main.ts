@@ -39,6 +39,20 @@ function envPort(name: string, fallback: number): number {
   return Number(value);
 }
 
+function envCount(name: string, fallback: number): number {
+  const value = process.env[name]?.trim();
+  if (!value) return fallback;
+  // A count of players is a whole number from 1 up. Matching the digits, as
+  // envPort does, keeps `1e3` or `0x10` from becoming a number the operator
+  // never typed, and a zero is refused with them: a game that lets nobody in is
+  // a mistake rather than a setting.
+  if (!/^\d+$/.test(value) || Number(value) < 1 || !Number.isSafeInteger(Number(value))) {
+    console.warn(`${name}="${value}" is not a whole number of at least 1; using ${fallback}`);
+    return fallback;
+  }
+  return Number(value);
+}
+
 // One logger for the process, chosen here and handed to both the libraries that
 // have something to say. Neither the engine nor the store implementation picks
 // its own stream — a library that writes to stdout has taken a decision that was
@@ -84,6 +98,14 @@ const RECONNECT_GRACE_PULSES = KEEP_PLAYERS ? 120 : 0;
 // Counted in pulses like the grace above, so it scales if the rate changes.
 const COMMAND_LIMIT: CommandLimit = { commands: 20, perPulses: 8 };
 
+// How many players the game holds at once; a join past it is told the game is
+// full. A hundred is far more than this world's seven rooms were written for
+// and far fewer than would trouble the process, so nobody playing meets it,
+// while a script opening sessions without end against a server strangers can
+// reach is stopped at a number. A deployment that wants another sets
+// MUD_MAX_PLAYERS, with no edit to source.
+const MAX_PLAYERS = envCount('MUD_MAX_PLAYERS', 100);
+
 // The one file in the repository that names both the engine and a protocol, and
 // now the engine and a database as well. That is the arrangement rather than an
 // accident: the engine is handed the transports it runs on and the stores it
@@ -95,6 +117,7 @@ const engine = new GameEngine({
   logger,
   reconnectGracePulses: RECONNECT_GRACE_PULSES,
   commandLimit: COMMAND_LIMIT,
+  maxPlayers: MAX_PLAYERS,
   forgetPlayersOnLeave: !KEEP_PLAYERS,
   // Built here and handed over already open and already migrated, which is what
   // lets loadWorld() read it below. The path is handed on as it was resolved

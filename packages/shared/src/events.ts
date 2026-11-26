@@ -60,7 +60,10 @@ export type JoinRejection =
   // The server is up but its world has not finished loading, so there is
   // nowhere yet to put a player. Nothing about the join was wrong: the same one
   // sent a moment later succeeds.
-  | { reason: 'not-ready' };
+  | { reason: 'not-ready' }
+  // The game already holds as many players as it was built to. Nothing about
+  // the join was wrong either: the same one succeeds once somebody has left.
+  | { reason: 'full' };
 
 // ── Event Maps (socket.io typed events) ─────────────
 

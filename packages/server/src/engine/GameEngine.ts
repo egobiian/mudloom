@@ -151,6 +151,14 @@ export interface GameEngineConfig {
   // claim by typing its name. Left out, it is false: players are kept, and a
   // returning name resumes where it left off.
   forgetPlayersOnLeave?: boolean;
+  // The most players the game holds at once. A join that would go past it is
+  // refused as `full`, and succeeds once somebody has left. A player held for
+  // reconnection still counts, since they are still in the world, and coming
+  // back to that hold is never refused: it takes no new place. The creator's
+  // because how many players a world has room for, and how many a server
+  // reachable by strangers should let in, are both theirs to judge. Left out,
+  // there is no limit.
+  maxPlayers?: number;
 }
 
 // A move a hook asked for, waiting for the pulse that will carry it out. The
@@ -192,6 +200,7 @@ export class GameEngine implements IEngineAPI {
   // after the constructor has checked it.
   private readonly commandLimit: CommandLimit | undefined;
   private readonly forgetPlayersOnLeave: boolean;
+  private readonly maxPlayers: number | undefined;
   // The caller's objects, held for the life of the engine rather than for the
   // length of a run: they were chosen and built before this engine existed, and
   // a run is only what start() and stop() do to them. Possibly none, which is an
@@ -342,6 +351,7 @@ export class GameEngine implements IEngineAPI {
     );
     this.commandLimit = resolveCommandLimit(config.commandLimit, this.name);
     this.forgetPlayersOnLeave = resolveForgetPlayersOnLeave(config.forgetPlayersOnLeave, this.name);
+    this.maxPlayers = resolveMaxPlayers(config.maxPlayers, this.name);
     this.parser = new CommandParser(this.commands, this.logger);
 
     // Here and not in loadWorld(), so the engine's three are in before anything
@@ -861,6 +871,7 @@ export class GameEngine implements IEngineAPI {
       // this count moves for as long as the run lasts.
       currentPulse: () => this.pulseCount,
       commandLimit: this.commandLimit,
+      maxPlayers: this.maxPlayers,
       // The same flag /healthz reports as `ready`, so a join is refused for
       // exactly as long as the probe says the server is not ready for one.
       worldReady: () => this.worldLoaded,
@@ -2923,6 +2934,28 @@ function resolveForgetPlayersOnLeave(configured: boolean | undefined, name: stri
         `true or false. Give it a boolean, or leave it out to keep players.`,
     );
   }
+  return value;
+}
+
+// A count of players, so a whole number and at least one: a game that lets
+// nobody in is a mistake rather than a setting, and a fraction or a string such
+// as '100' — which the creator's type-stripped source would let through — is
+// not a number of people. Refused at construction like every other bad option,
+// rather than compared against at each join and found to admit everybody.
+function resolveMaxPlayers(configured: number | undefined, name: string): number | undefined {
+  if (configured === undefined) {
+    return undefined;
+  }
+
+  const value: unknown = configured;
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) {
+    throw new Error(
+      `Engine '${name}' was given a maxPlayers of ${String(value)}, which is not a number of ` +
+        `players it can hold. Give it a whole number between 1 and ${Number.MAX_SAFE_INTEGER}, ` +
+        `or leave it out for no limit.`,
+    );
+  }
+
   return value;
 }
 
