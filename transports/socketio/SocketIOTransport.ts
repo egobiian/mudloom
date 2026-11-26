@@ -471,19 +471,9 @@ function receiveJoin(host: ITransportHost, connection: IPlayerConnection, data: 
   }
 
   // What makes a name acceptable is the session's to judge and is judged there:
-  // all this says is that the field is text. A resumeId that is anything but
-  // text is no answer about the name being claimed, so it is left out entirely
-  // and the session reads a plain join — one of two literals rather than one
-  // with an undefined in it, because under exactOptionalPropertyTypes an absent
-  // property and one holding undefined are different things.
-  const resumeId = 'resumeId' in data ? data.resumeId : undefined;
-
-  host.received(
-    connection,
-    typeof resumeId === 'string'
-      ? { type: 'player:join', username, resumeId }
-      : { type: 'player:join', username },
-  );
+  // all this says is that the field is text. Any other field the client sent is
+  // left behind, so nothing it adds can reach the session.
+  host.received(connection, { type: 'player:join', username });
 }
 
 // The same work for a command, and the answer differs because the sender does:

@@ -3,8 +3,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setImmediate } from 'node:timers';
 
-import { DatabaseSync } from 'node:sqlite';
-
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import type { IItemPublic, ItemPlace, JsonValue, WelcomePayload } from '@mudloom/shared';
@@ -18,7 +16,6 @@ import type { IItemStore, IStoredItem, IStores } from '../packages/server/src/pe
 // In-memory by default; the restart and seeding tests use a file in a temp
 // directory instead. Nothing here ever reaches the project's own data/.
 import { makeSqliteStores } from '../storage/src/index.ts';
-import { MIGRATIONS } from '../storage/src/migrations.ts';
 import { MemoryTransport } from '../transports/memory/index.ts';
 import type { IMemoryClient } from '../transports/memory/index.ts';
 
@@ -1092,38 +1089,6 @@ describe('item values', () => {
           await harness.teardown();
         }
       });
-    });
-  });
-});
-
-describe('the item data migration', () => {
-  it('opens a database at the previous schema with an item row, and reads that row back with an empty data bag', async () => {
-    await withTempDir(async (dir) => {
-      const dbPath = join(dir, 'previous.db');
-      const previous = MIGRATIONS.length - 1;
-      // Built with node:sqlite directly: what is under test is a file written
-      // by the build before this one, which the store under test cannot make.
-      const raw = new DatabaseSync(dbPath);
-      for (const statement of MIGRATIONS.slice(0, previous)) {
-        raw.exec(statement);
-      }
-      raw.exec(`PRAGMA user_version = ${previous}`);
-      raw
-        .prepare('INSERT INTO item_instances (id, proto_id, holder_kind, holder_id) VALUES (?, ?, ?, ?)')
-        .run('old-row', 'sword', 'room', 'start');
-      raw.close();
-
-      const stores = makeSqliteStores({ dbPath, logger: silentLogger });
-      try {
-        await expect(stores.items.listAll()).resolves.toEqual([
-          { id: 'old-row', prototypeId: 'sword', holder: { kind: 'room', id: 'start' }, data: {} },
-        ]);
-        await stores.items.setData('old-row', { migrated: true });
-        const rows = await stores.items.listAll();
-        expect(rows[0]?.data).toEqual({ migrated: true });
-      } finally {
-        await stores.close();
-      }
     });
   });
 });

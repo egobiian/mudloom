@@ -58,14 +58,14 @@ Scope: packages/server/src/, game/, storage/ and app/.
 - Reconciling an edited world is normal operation, not broken-world. broken-world means the files contradict themselves — an exit naming a room that does not exist — and is reported as the mistake it is.
 - Schema changes are append-only migrations: a new SQL entry at the end of storage/src/migrations.ts, applied on open with PRAGMA user_version tracking how many have run. Never edit an entry that has shipped; append another. Review the SQL like the code it is: SQLite expresses many alterations as a table rebuild, which is where a column loses its data silently.
 - Anything that boots an engine outside production passes stores built with dbPath: ':memory:'. A smoke script or a test that writes to the real database is a bug.
-- Store methods are async, all nine of them, even though node:sqlite hands back a resolved promise. That signature is the seam a different database engine is swapped at; making one synchronous because it happens to be today closes it.
+- Store methods are async, all fourteen of them, even though node:sqlite hands back a resolved promise. That signature is the seam a different database engine is swapped at; making one synchronous because it happens to be today closes it.
 
 ## Security and paths
 
 - Never trust the client. Validate anything arriving over the socket before acting on it.
 - A path from a request is attacker-controlled: decode percent-encoding first, then verify the resolved path is inside the root after the join rather than assuming it from it.
 - Resolve gamePath and clientPath — and the dbPath that makeSqliteStores takes — from import.meta.dirname, never relative to the working directory: the cwd differs between launch modes, and app/main.ts runs as authored in every mode, so its own location never moves.
-- Nothing in the engine runs on a clock. There is no game loop: every reaction traces back to a player acting, which is what makes the whole engine testable without waiting on real seconds. A loop arrives with the first thing that genuinely needs one — respawn, regeneration, a wandering NPC — and not before.
+- The engine has two clocks and no more: the pulse (pulseMs), which drives every onPulse hook and every deferred move, and the value autosave (valueFlushMs). Anything periodic in a world rides the pulse and is counted in pulses, so it scales with the rate; it never starts a timer of its own. Writes never follow the pulse: a value changed on every tick is coalesced into the next autosave. Tests configure a short pulse and wait on state the engine reports, never on a duration guessed in advance.
 
 ## Style
 

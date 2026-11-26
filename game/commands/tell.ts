@@ -26,8 +26,9 @@ const tell: ICommandDef = {
     }
 
     // Only the first word is the name, because everything after it is the
-    // message. matchByName goes exact, then prefix, then substring, so a unique
-    // first word still reaches somebody whose username has spaces in it.
+    // message — and a username is always one word, since the engine refuses
+    // spaces in one. matchByName goes exact, then prefix, then substring, so a
+    // unique start of a name is enough to reach its player.
     const recipient = matchByName(byUsername(engine.getPlayers()), typed)?.player;
 
     // Before the message is looked at: a name that finds nobody is the problem

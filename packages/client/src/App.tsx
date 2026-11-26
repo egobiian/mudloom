@@ -73,9 +73,10 @@ export default function App() {
   const [visited, setVisited] = useState<ReadonlyMap<string, VisitedRoom>>(new Map());
   const [rejection, setRejection] = useState<string | undefined>(undefined);
 
-  // What a reconnection needs to reclaim the player's own character. A ref and
-  // not state: it is read inside socket handlers to decide what to emit, and it
-  // never decides what renders.
+  // The name a reconnection sends again, and the id the welcome behind it is
+  // checked against to tell the same character from a new one. A ref and not
+  // state: it is read inside socket handlers to decide what to do, and it never
+  // decides what renders.
   const sessionRef = useRef<{ username: string; playerId: string } | undefined>(undefined);
   // Set by game:ended and read by the disconnect that follows it, since the
   // server closes the socket right after sending that event. socket.io still
@@ -152,52 +153,12 @@ export default function App() {
       setVisited((previous) => placeRoom(previous, next, from, direction));
     };
 
-    const handleWelcome = (payload: WelcomePayload): void => {
-      const name = pendingNameRef.current;
-      if (name !== undefined) {
-        sessionRef.current = { username: name, playerId: payload.playerId };
-      }
-
-      setRejection(undefined);
-      setPlayerId(payload.playerId);
-      setRoom(payload.room);
-      remember(payload.room);
-      append(outputEntry({ type: 'system', content: payload.message }));
-    };
-
-    const handleRejected = (data: JoinRejection): void => {
-      setRejection(describeRejection(data));
-    };
-
-    // socket.io fires this for the first connection and for every reconnection
-    // after it, and the two are told apart by whether a session exists. A phone
-    // moving from wifi to mobile data comes back before its old socket has
-    // timed out; without resending the name and the resumeId here the server
-    // would answer name-taken and lock the player out of their own character.
-    const handleConnect = (): void => {
-      const session = sessionRef.current;
-      if (session === undefined) {
-        return;
-      }
-      pendingNameRef.current = session.username;
-      socket.emit('player:join', {
-        username: session.username,
-        protocol: PROTOCOL_VERSION,
-        resumeId: session.playerId,
-      });
-    };
-
-    // The server sends this and only then closes the socket, in that order and
-    // guaranteed to arrive in that order — so by the time the close reaches
-    // handleDisconnect below, this has already had the chance to say the
-    // ending was announced rather than leaving it to guess from the close
-    // itself.
-    const handleEnded = (): void => {
-      endedRef.current = true;
-
-      // The session is over, so everything that described it goes. sessionRef
-      // above all: left behind, the reconnection below would quietly sign the
-      // player straight back in and the Disconnect button would do nothing.
+    // Everything that described a session, dropped at once: when the server
+    // ends it, when a reconnection is refused, and when the character that
+    // comes back is not the one that was on screen. sessionRef above all: left
+    // behind, the next reconnection would quietly sign the player back in and
+    // the Disconnect button would do nothing.
+    const resetSession = (): void => {
       sessionRef.current = undefined;
       pendingNameRef.current = undefined;
       pendingDirectionRef.current = undefined;
@@ -212,6 +173,70 @@ export default function App() {
       setEntries([]);
       setVisited(new Map());
       setRejection(undefined);
+    };
+
+    const handleWelcome = (payload: WelcomePayload): void => {
+      // A reconnection that came back as a different player: the previous
+      // session ended while the socket was away, so this is a new character
+      // under the same name, and the log and map of the old one are not its.
+      const previous = sessionRef.current;
+      if (previous !== undefined && previous.playerId !== payload.playerId) {
+        const pending = pendingNameRef.current;
+        resetSession();
+        pendingNameRef.current = pending;
+      }
+
+      const name = pendingNameRef.current;
+      if (name !== undefined) {
+        sessionRef.current = { username: name, playerId: payload.playerId };
+      }
+
+      setRejection(undefined);
+      setPlayerId(payload.playerId);
+      setRoom(payload.room);
+      remember(payload.room);
+      append(outputEntry({ type: 'system', content: payload.message }));
+    };
+
+    // A refusal while a session is on screen can only answer the automatic
+    // join behind a reconnection, and leaving the game screen up would strand
+    // the player in front of a session that is no longer theirs. So it goes
+    // back to the login screen, with the refusal said there.
+    const handleRejected = (data: JoinRejection): void => {
+      const rejoining = sessionRef.current !== undefined;
+      if (rejoining) {
+        resetSession();
+      }
+      setRejection(
+        rejoining && data.reason === 'name-taken'
+          ? 'The connection dropped, and the server has not seen the old one close yet. Try again in a moment.'
+          : describeRejection(data),
+      );
+    };
+
+    // socket.io fires this for the first connection and for every reconnection
+    // after it, and the two are told apart by whether a session exists. On a
+    // reconnection the name is sent again: a server holding the dropped session
+    // gives it back, one that already ended it starts a new character under the
+    // name (handleWelcome), and one that has not yet seen the old connection
+    // close answers name-taken (handleRejected).
+    const handleConnect = (): void => {
+      const session = sessionRef.current;
+      if (session === undefined) {
+        return;
+      }
+      pendingNameRef.current = session.username;
+      socket.emit('player:join', { username: session.username, protocol: PROTOCOL_VERSION });
+    };
+
+    // The server sends this and only then closes the socket, in that order and
+    // guaranteed to arrive in that order — so by the time the close reaches
+    // handleDisconnect below, this has already had the chance to say the
+    // ending was announced rather than leaving it to guess from the close
+    // itself.
+    const handleEnded = (): void => {
+      endedRef.current = true;
+      resetSession();
     };
 
     // This fires for a dropped network exactly as it does for the close that

@@ -134,13 +134,13 @@ interface IMemoryHarness {
   readonly engine: GameEngine;
   connect(): IMemoryClient;
   join(username: string): Promise<{ id: string; client: IMemoryClient }>;
-  // A second connection claiming a live session by the id its welcome carried,
-  // which is the only way a name already in play is taken over rather than
-  // refused as name-taken.
-  resume(username: string, id: string): Promise<IMemoryClient>;
+  // Drops the player's latest connection and joins again by name: the held
+  // session is reclaimed, which is the only way a name already in play comes
+  // back rather than being refused as name-taken.
+  resume(username: string): Promise<IMemoryClient>;
 }
 
-async function startMemory(): Promise<IMemoryHarness> {
+async function startMemory(held = false): Promise<IMemoryHarness> {
   const transport = new MemoryTransport();
   const engine = new GameEngine({
     name: 'Player Stats Test World',
@@ -148,11 +148,13 @@ async function startMemory(): Promise<IMemoryHarness> {
     logger: silentLogger,
     stores: makeSqliteStores({ dbPath: ':memory:', logger: silentLogger }),
     transports: [transport],
+    ...(held ? { reconnectGracePulses: 1000 } : {}),
   });
   engines.push(engine);
   await engine.loadWorld();
   await engine.start();
 
+  const latest = new Map<string, IMemoryClient>();
   const connect = (): IMemoryClient => {
     const client = transport.connect();
     clients.push(client);
@@ -165,12 +167,16 @@ async function startMemory(): Promise<IMemoryHarness> {
     async join(username) {
       const client = connect();
       client.send({ type: 'player:join', username });
+      latest.set(username, client);
       await settle();
       return { id: welcomeIdOf(client.received[0]), client };
     },
-    async resume(username, id) {
+    async resume(username) {
+      latest.get(username)?.close();
+      await settle();
       const client = connect();
-      client.send({ type: 'player:join', username, resumeId: id });
+      client.send({ type: 'player:join', username });
+      latest.set(username, client);
       await settle();
       return client;
     },
@@ -212,12 +218,12 @@ describe('player:stats on a join', () => {
     expect(statsOf(client.received[2])).toEqual([]);
   });
 
-  it('a takeover restores the current list on the new connection, behind welcome and inventory', async () => {
-    const harness = await startMemory();
+  it('a held reclaim restores the current list on the new connection, behind welcome and inventory', async () => {
+    const harness = await startMemory(true);
     const { id, client: first } = await harness.join('Boris');
     expect(harness.engine.setPlayerStats(id, [HEALTH, GOLD])).toEqual({ status: 'set' });
 
-    const second = await harness.resume('Boris', id);
+    const second = await harness.resume('Boris');
 
     expect(second.received.map((message) => message.type)).toEqual([
       'game:welcome',
@@ -226,15 +232,15 @@ describe('player:stats on a join', () => {
       'group:update',
     ]);
     expect(statsOf(second.received[2])).toEqual([HEALTH, GOLD]);
-    // The old connection was closed by the takeover, so it is told nothing more.
+    // The old connection was dropped before the reclaim, so it is told nothing more.
     expect(statMessages(first)).toHaveLength(2);
   });
 
   it('a takeover with nothing published still sends an empty list', async () => {
-    const harness = await startMemory();
+    const harness = await startMemory(true);
     const { id } = await harness.join('Cleo');
 
-    const second = await harness.resume('Cleo', id);
+    const second = await harness.resume('Cleo');
 
     expect(second.received.map((message) => message.type)).toEqual([
       'game:welcome',
@@ -355,7 +361,7 @@ describe('a refused list', () => {
   it.each(refused)(
     'answers invalid-stats for %s, and sends nothing and changes nothing',
     async (_name, list) => {
-      const harness = await startMemory();
+      const harness = await startMemory(true);
       const { id, client } = await harness.join('Ines');
       harness.engine.setPlayerStats(id, [GOLD]);
       const before = client.received.length;
@@ -368,7 +374,7 @@ describe('a refused list', () => {
 
       // What the player holds is read back through a takeover: the only way
       // out of the engine for it, and the one a stale list would show up in.
-      const next = await harness.resume('Ines', id);
+      const next = await harness.resume('Ines');
       expect(statsOf(next.received[2])).toEqual([GOLD]);
     },
   );
@@ -440,7 +446,7 @@ describe('what an accepted list becomes', () => {
 
 describe('what the engine keeps apart from what it hands out', () => {
   it('is not changed by mutating the list that was passed in', async () => {
-    const harness = await startMemory();
+    const harness = await startMemory(true);
     const { id } = await harness.join('Omar');
     const list: IStat[] = [{ id: 'health', label: 'Health', value: 7, max: 10 }];
     harness.engine.setPlayerStats(id, list);
@@ -452,12 +458,12 @@ describe('what the engine keeps apart from what it hands out', () => {
     first.value = 999;
     list.push({ id: 'extra', label: 'Extra', value: 1 });
 
-    const next = await harness.resume('Omar', id);
+    const next = await harness.resume('Omar');
     expect(statsOf(next.received[2])).toEqual([{ id: 'health', label: 'Health', value: 7, max: 10 }]);
   });
 
   it('is not changed by mutating a message already delivered', async () => {
-    const harness = await startMemory();
+    const harness = await startMemory(true);
     const { id, client } = await harness.join('Pia');
     harness.engine.setPlayerStats(id, [HEALTH]);
 
@@ -469,23 +475,23 @@ describe('what the engine keeps apart from what it hands out', () => {
     first.value = 999;
     delivered.push({ id: 'extra', label: 'Extra', value: 1 });
 
-    const next = await harness.resume('Pia', id);
+    const next = await harness.resume('Pia');
     expect(statsOf(next.received[2])).toEqual([HEALTH]);
   });
 
   it('is not changed by mutating what an earlier takeover received', async () => {
-    const harness = await startMemory();
+    const harness = await startMemory(true);
     const { id } = await harness.join('Quin');
     harness.engine.setPlayerStats(id, [HEALTH]);
 
-    const second = await harness.resume('Quin', id);
+    const second = await harness.resume('Quin');
     const first = statsOf(second.received[2])[0];
     if (first === undefined) {
       throw new Error('Expected the takeover to carry the stat.');
     }
     first.value = 0;
 
-    const third = await harness.resume('Quin', id);
+    const third = await harness.resume('Quin');
     expect(statsOf(third.received[2])).toEqual([HEALTH]);
   });
 });

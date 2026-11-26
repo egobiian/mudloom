@@ -66,7 +66,7 @@ afterEach(async () => {
 
 interface IRunning {
   readonly engine: GameEngine;
-  join(username: string, resumeId?: string): Promise<IMemoryClient>;
+  join(username: string): Promise<IMemoryClient>;
 }
 
 async function start(stores?: IStores, logger: ILogger = silentLogger): Promise<IRunning> {
@@ -85,13 +85,11 @@ async function start(stores?: IStores, logger: ILogger = silentLogger): Promise<
 
   return {
     engine,
-    async join(username, resumeId) {
+    async join(username) {
       const client = transport.connect();
       clients.push(client);
       client.send(
-        resumeId === undefined
-          ? { type: 'player:join', username }
-          : { type: 'player:join', username, resumeId },
+        { type: 'player:join', username },
       );
       await settle();
       return client;
@@ -452,6 +450,54 @@ describe('sell', () => {
     ]);
     expect(goldOf(running.engine, id)).toBe(30);
     expect(pack(running.engine, id)).toEqual([]);
+  });
+
+  it('sells the spare when the name lands on the wielded copy, and keeps the one in hand', async () => {
+    const running = await start();
+    const { client, id } = await shopper(running, 'Posy', 0);
+    // Made first, so it is the first match for the name and the one equip takes.
+    const held = created(running.engine, id, 'iron-sword');
+    const spare = created(running.engine, id, 'iron-sword');
+    say(client, 'equip iron');
+    expect(running.engine.getPlayerValue(id, 'wielding')).toBe(held.id);
+
+    expect(answerTo(client, 'sell iron sword')).toEqual([
+      { type: 'narrative', content: 'You sell the Iron Sword for 30 gold.' },
+    ]);
+    expect(goldOf(running.engine, id)).toBe(30);
+    expect(running.engine.getInventory(id)?.map((item) => item.id)).toEqual([held.id]);
+    expect(running.engine.getInventory(id)?.map((item) => item.id)).not.toContain(spare.id);
+    expect(running.engine.getPlayerValue(id, 'wielding')).toBe(held.id);
+
+    // With the spare gone the name lands on the blade in hand alone, and that
+    // one is still refused.
+    expect(answerTo(client, 'sell iron sword')).toEqual([
+      {
+        type: 'error',
+        content: 'You are wielding the Iron Sword. Type remove to put it away before you sell it.',
+      },
+    ]);
+    expect(goldOf(running.engine, id)).toBe(30);
+    expect(running.engine.getInventory(id)?.map((item) => item.id)).toEqual([held.id]);
+  });
+
+  it('does not sell a different thing in place of the wielded weapon', async () => {
+    const running = await start();
+    const { client, id } = await shopper(running, 'Pim', 0);
+    const held = created(running.engine, id, 'iron-sword');
+    const other = created(running.engine, id, 'rusty-sword');
+    say(client, 'equip iron');
+    expect(running.engine.getPlayerValue(id, 'wielding')).toBe(held.id);
+
+    // A Rusty Sword is a sword he would buy, but it is not a spare of this one.
+    expect(answerTo(client, 'sell iron')).toEqual([
+      {
+        type: 'error',
+        content: 'You are wielding the Iron Sword. Type remove to put it away before you sell it.',
+      },
+    ]);
+    expect(goldOf(running.engine, id)).toBe(0);
+    expect(running.engine.getInventory(id)?.map((item) => item.id)).toEqual([held.id, other.id]);
   });
 
   it('puts a fresh copy back when the payment fails, leaving gold as it was', async () => {

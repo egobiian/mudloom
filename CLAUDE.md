@@ -20,11 +20,14 @@ A monorepo on native npm workspaces.
 | `packages/client/` | The React UI. |
 | `game/` | World content, authored by the creator. |
 | `app/` | The runnable entry point that wires a world to the engine. |
+| `transports/` | The socket.io, in-memory and telnet implementations of the engine's transport contract. |
+| `storage/` | The SQLite implementation of the stores the engine declares. |
 | `docs/` | Project documentation. |
 | `tests/` | The test suite, outside the tsconfig solution on purpose. |
 
-`packages/` is compiled to `dist/`. The creator's side — the world content and the
-entry point — is run as authored: Node strips the types, so it is never compiled.
+`packages/` is compiled to `dist/`. The creator's side — the world content, the
+entry point, and the transports and storage it chooses — is run as authored: Node
+strips the types, so it is never compiled.
 Those directories exist as TypeScript projects anyway, so that a malformed
 definition fails the build rather than the game.
 

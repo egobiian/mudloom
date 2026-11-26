@@ -1,6 +1,13 @@
 import { useRef, useState } from 'react';
 import type { FormEvent, KeyboardEvent } from 'react';
 
+// Mirrors the server's own limit (packages/server/src/net/ConnectionHandler.ts),
+// as LoginScreen mirrors the one on a username and for its reason: the player
+// should not need a round trip to learn the line is too long. Counted in UTF-16
+// code units on both ends. It is convenience, not the rule: the server checks
+// again, and its answer is the one that counts.
+const MAX_COMMAND_LENGTH = 2048;
+
 export interface CommandInputProps {
   onCommand: (input: string) => void;
   // While the socket is down. The line is still readable, so a player can
@@ -86,6 +93,7 @@ export function CommandInput({ onCommand, disabled = false }: CommandInputProps)
         autoComplete="off"
         autoFocus
         placeholder="look · say hello · help"
+        maxLength={MAX_COMMAND_LENGTH}
         value={draft}
         disabled={disabled}
         onChange={(event) => setDraft(event.target.value)}

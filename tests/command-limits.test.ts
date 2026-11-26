@@ -33,6 +33,18 @@ export default {
   },
 };
 `;
+// Sends its argument back as it was handed over, so a test can read what the
+// command was given character by character.
+const MIRROR_SOURCE = `
+export default {
+  name: 'mirror',
+  description: 'Sends its argument back.',
+  usage: 'mirror <text>',
+  execute(playerId, args, engine) {
+    engine.sendTo(playerId, { type: 'info', content: 'mirror:' + args.join(' ') });
+  },
+};
+`;
 const PING_SOURCE = `
 export default {
   name: 'ping',
@@ -56,6 +68,7 @@ async function makeWorld(): Promise<string> {
   await mkdir(join(dir, 'commands'));
   await writeFile(join(dir, 'rooms', 'hub.ts'), HUB_SOURCE, 'utf8');
   await writeFile(join(dir, 'commands', 'echo.ts'), ECHO_SOURCE, 'utf8');
+  await writeFile(join(dir, 'commands', 'mirror.ts'), MIRROR_SOURCE, 'utf8');
   await writeFile(join(dir, 'commands', 'ping.ts'), PING_SOURCE, 'utf8');
   return dir;
 }
@@ -237,6 +250,88 @@ describe('the command length limit', () => {
   });
 });
 
+// The embeddings, overrides and isolates, written as escapes so that none of
+// them sits invisibly in this file.
+const DIRECTION_CONTROLS = [
+  '\u202a',
+  '\u202b',
+  '\u202c',
+  '\u202d',
+  '\u202e',
+  '\u2066',
+  '\u2067',
+  '\u2068',
+  '\u2069',
+];
+
+describe('direction controls in a command line', () => {
+  it('takes an override out of the line before the command is handed it', async () => {
+    const client = await joinGame(await boot(), 'ada');
+    const seen = outputs(client).length;
+
+    client.send({ type: 'player:command', input: 'mirror hello \u202eolleh' });
+    await until(() => outputsAfter(client, seen).length >= 1);
+
+    expect(outputsAfter(client, seen)).toEqual([{ type: 'info', content: 'mirror:hello olleh' }]);
+  });
+
+  it.each(DIRECTION_CONTROLS.map((control) => [control.codePointAt(0)?.toString(16), control]))(
+    'takes out U+%s wherever it sits',
+    async (_code, control) => {
+      const client = await joinGame(await boot(), 'ada');
+      const seen = outputs(client).length;
+
+      client.send({ type: 'player:command', input: `${control}mirror a${control}b${control}` });
+      await until(() => outputsAfter(client, seen).length >= 1);
+
+      expect(outputsAfter(client, seen)).toEqual([{ type: 'info', content: 'mirror:ab' }]);
+    },
+  );
+
+  it('leaves right-to-left text and the direction marks as they were typed', async () => {
+    const client = await joinGame(await boot(), 'ada');
+    const seen = outputs(client).length;
+    // Hebrew and Arabic letters, then the three marks that reorder nothing.
+    const text = '\u05e9\u05dc\u05d5\u05dd \u0645\u0631\u062d\u0628\u0627 a\u200eb\u200fc\u061cd';
+
+    client.send({ type: 'player:command', input: `mirror ${text}` });
+    await until(() => outputsAfter(client, seen).length >= 1);
+
+    expect(outputsAfter(client, seen)).toEqual([{ type: 'info', content: `mirror:${text}` }]);
+  });
+
+  it('reads a line of nothing but controls as a blank one', async () => {
+    const client = await joinGame(await boot(), 'ada');
+    const seen = outputs(client).length;
+
+    client.send({ type: 'player:command', input: DIRECTION_CONTROLS.join('') });
+    // Commands are handled in order, so the pong proves the line before it has
+    // been answered with whatever it was going to be answered with.
+    client.send({ type: 'player:command', input: 'ping' });
+    await until(() => outputs(client).some((o) => o.content === 'pong'));
+
+    expect(outputsAfter(client, seen)).toEqual([{ type: 'info', content: 'pong' }]);
+  });
+
+  it('measures the length of what arrived, controls included', async () => {
+    const client = await joinGame(await boot(), 'ada');
+    const seen = outputs(client).length;
+    // 2048 code units of command and one control: over the limit as sent,
+    // although it would fit once the control was gone.
+    const line = echoLine('a', MAX_COMMAND_LENGTH) + '\u202e';
+    expect(line.length).toBe(MAX_COMMAND_LENGTH + 1);
+
+    client.send({ type: 'player:command', input: line });
+    client.send({ type: 'player:command', input: 'ping' });
+    await until(() => outputs(client).some((o) => o.content === 'pong'));
+
+    expect(outputsAfter(client, seen)).toEqual([
+      { type: 'error', content: TOO_LONG },
+      { type: 'info', content: 'pong' },
+    ]);
+  });
+});
+
 const TOO_FAST = 'You are sending commands too fast. What you send is ignored for a moment.';
 
 // Large enough that the window cannot roll during a test that is not about it.
@@ -372,7 +467,7 @@ describe('the command rate limit', () => {
     first.close();
     const second = transport.connect();
     clients.push(second);
-    second.send({ type: 'player:join', username: 'ada', resumeId: welcome.data.playerId });
+    second.send({ type: 'player:join', username: 'ada' });
     await until(() => hasWelcome(second));
     const seen = outputs(second).length;
 
