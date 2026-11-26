@@ -122,7 +122,7 @@ afterEach(async () => {
 
 interface IRunning {
   readonly engine: GameEngine;
-  join(username: string, resumeId?: string): Promise<IMemoryClient>;
+  join(username: string): Promise<IMemoryClient>;
 }
 
 interface IStartOptions {
@@ -153,13 +153,11 @@ async function start(options: IStartOptions = {}): Promise<IRunning> {
 
   return {
     engine,
-    async join(username, resumeId) {
+    async join(username) {
       const client = transport.connect();
       clients.push(client);
       client.send(
-        resumeId === undefined
-          ? { type: 'player:join', username }
-          : { type: 'player:join', username, resumeId },
+        { type: 'player:join', username },
       );
       await settle();
       return client;
@@ -901,7 +899,7 @@ describe('a player brought to zero', () => {
     expect(running.engine.getPlayerRoomId(id)).toBe(RECOVERY_ROOM);
     expect(playerHealth(running.engine, id)).toBe(RESTORED_HEALTH);
 
-    const returned = await running.join('Zora', id);
+    const returned = await running.join('Zora');
 
     expect(welcomeId(returned)).toBe(id);
     expect(running.engine.getPlayerRoomId(id)).toBe(RECOVERY_ROOM);
@@ -1190,7 +1188,7 @@ describe('a link-dead player', () => {
     expect(playerHealth(running.engine, id)).toBe(FULL_HEALTH - 3);
     expect(goblinHealth(running.engine)).toBe(GOBLIN_HEALTH - 4);
 
-    const returned = await running.join('Finn', id);
+    const returned = await running.join('Finn');
 
     expect(welcomeId(returned)).toBe(id);
     expect(latestHealth(returned)).toEqual({ id: 'health', label: 'Health', value: 97, max: 100 });
@@ -1738,7 +1736,7 @@ describe('the pulse between a defeat and the move landing', () => {
     pulses(1);
 
     expect(running.engine.getPlayerRoomId(id)).toBe(RECOVERY_ROOM);
-    const returned = await running.join('Held', id);
+    const returned = await running.join('Held');
     expect(welcomeId(returned)).toBe(id);
     pulses(3);
     expect(running.engine.getPlayerRoomId(id)).toBe(RECOVERY_ROOM);

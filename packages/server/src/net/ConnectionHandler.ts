@@ -263,7 +263,7 @@ export class ConnectionHandler {
         // try/catch to do: an async method whose body throws before its first
         // await rejects the promise rather than throwing out of the call, so
         // both failures arrive here.
-        void this.join(connection, message.username, message.resumeId).catch((error: unknown) => {
+        void this.join(connection, message.username).catch((error: unknown) => {
           this.logger.error('Join failed', {
             connection: connection.id,
             error: messageOf(error),
@@ -594,11 +594,7 @@ export class ConnectionHandler {
   // it first, and afterwards to whoever types it. Authentication is what adds a
   // credential, alongside the account row that would let one person own several
   // characters.
-  private async join(
-    connection: IPlayerConnection,
-    raw: string,
-    resumeId: string | undefined,
-  ): Promise<void> {
+  private async join(connection: IPlayerConnection, raw: string): Promise<void> {
     // A second join on one connection would leave the first player indexed and
     // unreachable. There is no rejection reason for it and none should be
     // invented: JoinRejection is for what a player can act on, and this is a
@@ -623,22 +619,21 @@ export class ConnectionHandler {
     const folded = username.toLowerCase();
     const holder = this.byFoldedName.get(folded);
     if (holder !== undefined) {
-      // Two ways back into a session. A matching resumeId reclaims one whose old
-      // connection may not have died yet. A hold needs no id at all, because a
-      // page reload loses it and telnet never sends one. That grants nothing
-      // new: identity is the username alone, and typing a name already claims
-      // that player whenever they are offline, which is what a held player is
-      // about to be.
-      if (resumeId === holder.id || this.held.has(holder.id)) {
+      // One way back into a session: a hold, which has no connection left to
+      // collide with. That grants nothing new: identity is the username alone,
+      // and typing a name already claims that player whenever they are offline,
+      // which is what a held player is about to be.
+      if (this.held.has(holder.id)) {
         this.takeOver(holder, connection);
         return;
       }
 
-      // name-taken, and what it now means is that this player is already
-      // playing on a live connection and this join did not present their id —
-      // not that somebody else is using the name. One session per player: the
-      // second one would be the same character in two places, each walking out
-      // from under the other.
+      // name-taken for a session that is still connected, whoever is asking.
+      // The engine cannot tell the same person reconnecting from anybody else
+      // who typed the name, and nothing a client sends can prove it, so a live
+      // session is never displaced: it ends when its own connection does. One
+      // session per player besides: the second would be the same character in
+      // two places, each walking out from under the other.
       this.reject(connection, { reason: 'name-taken' });
       return;
     }
@@ -915,47 +910,20 @@ export class ConnectionHandler {
     return username;
   }
 
-  // A reconnecting player reclaiming their own session, whether its old
-  // connection is still open or it was being held after losing one. For the room
-  // nothing happened, so it is told nothing: no room:playerLeft, no
-  // room:playerJoined and no onLeave either — a player who never left is not one
-  // the room says goodbye to.
+  // A player reclaiming a session that was being held after its connection
+  // dropped. For the room nothing happened, so it is told nothing: no
+  // room:playerLeft, no room:playerJoined and no onLeave either — a player who
+  // never left is not one the room says goodbye to.
   private takeOver(player: Player, connection: IPlayerConnection): void {
-    // Both before anything can fail or re-enter. The hold is over because the
-    // player is back. The mark goes too because a transport may report a close
-    // on a later turn: a reconnection landing after `quit` has rescued this
-    // session, and a mark left on it would end it at its next network failure
-    // instead of holding it.
-    const wasHeld = this.held.delete(player.id);
-    this.ending.delete(player);
+    // Before anything can fail or re-enter: the hold is over because the player
+    // is back.
+    this.held.delete(player.id);
 
-    const previous = player.connection;
-
-    // Dropped from the connection index before the old one is closed, and that
-    // order is the whole trick: disconnected() keys off this index, so once the
-    // entry is gone the teardown it would otherwise run finds nothing.
-    // Reversed, the reconnection tears down the session it came to rescue.
-    this.byConnection.delete(previous);
-
-    // Not for a held player, whose old connection has already reported its death
-    // and has nothing left to close. The reconnection may have arrived over the
-    // very wire that connection used, and closing it could cut the session this
-    // call is in the middle of rescuing.
-    if (!wasHeld) {
-      // Contained, because the player has already left the connection index: a
-      // throw here would strand them with no connection and no hold, so nothing
-      // could ever end the session and the name would stay taken.
-      try {
-        previous.close();
-      } catch (error) {
-        this.logger.error('The previous connection could not be closed on a takeover', {
-          player: player.username,
-          connection: previous.id,
-          error: messageOf(error),
-        });
-      }
-    }
-
+    // The old connection is left alone. It already reported its death, which is
+    // what started the hold, and it left the connection index then, so there is
+    // nothing to close and no teardown it could still trigger. The reconnection
+    // may even have arrived over the very wire it used, and closing it could
+    // cut the session this call is rescuing.
     player.attach(connection);
     this.byConnection.set(connection, player);
 

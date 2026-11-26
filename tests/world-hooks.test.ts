@@ -121,7 +121,7 @@ const onUnhandled = (reason: unknown): void => {
 interface Running {
   readonly engine: GameEngine;
   readonly logger: RecordingLogger;
-  join(username: string, resumeId?: string): Promise<IMemoryClient>;
+  join(username: string): Promise<IMemoryClient>;
 }
 
 const stoppers: (() => Promise<void>)[] = [];
@@ -175,13 +175,11 @@ async function run(fixture: Fixture, pulseMs?: number): Promise<Running> {
   return {
     engine,
     logger,
-    join: async (username, resumeId) => {
+    join: async (username) => {
       const client = transport.connect();
       clients.push(client);
       client.send(
-        resumeId === undefined
-          ? { type: 'player:join', username }
-          : { type: 'player:join', username, resumeId },
+        { type: 'player:join', username },
       );
       await settle();
       return client;
@@ -306,19 +304,6 @@ describe('onPlayerJoin', () => {
     expect(welcomeId(second)).toBe(welcomeId(first));
     expect(contents(first).filter((line) => line === 'join')).toHaveLength(1);
     expect(contents(second).filter((line) => line === 'join')).toHaveLength(1);
-  });
-
-  it('does not run on a takeover of a live session', async () => {
-    const fixture = await makeFixture();
-    await fixture.writeWorld('world.ts', `export default { onPlayerJoin(playerId, engine) { ${JOIN_MARK} } };`);
-    const { join } = await run(fixture);
-
-    const original = await join('Ada');
-    const resumed = await join('Ada', welcomeId(original));
-
-    expect(welcomeId(resumed)).toBe(welcomeId(original));
-    expect(contents(original).filter((line) => line === 'join')).toHaveLength(1);
-    expect(contents(resumed)).not.toContain('join');
   });
 
   it('runs before the arrival room onEnter, and onEnter reads what the hook set', async () => {
@@ -656,7 +641,7 @@ interface DepartureRig {
   readonly logger: RecordingLogger;
   readonly transport: MemoryTransport;
   readonly worldFile: string;
-  join(username: string, resumeId?: string): Promise<IMemoryClient>;
+  join(username: string): Promise<IMemoryClient>;
   trace(): Promise<string[]>;
   // Lines of the trace that start with the prefix.
   traced(prefix: string): Promise<string[]>;
@@ -751,13 +736,11 @@ async function runDeparture(
     stop,
     trace,
     traced: async (prefix) => (await trace()).filter((line) => line.startsWith(prefix)),
-    join: async (username, resumeId) => {
+    join: async (username) => {
       const client = transport.connect();
       clients.push(client);
       client.send(
-        resumeId === undefined
-          ? { type: 'player:join', username }
-          : { type: 'player:join', username, resumeId },
+        { type: 'player:join', username },
       );
       await settle();
       return client;
@@ -1068,7 +1051,7 @@ describe('world onPlayerLeave: held sessions', () => {
     const first = await rig.join('Ada');
     const adaId = welcomeId(first);
     first.close();
-    const second = await rig.join('Ada', adaId);
+    const second = await rig.join('Ada');
     expect(welcomeId(second)).toBe(adaId);
     expect(await rig.traced('world:join:')).toHaveLength(1);
     expect(await leaves(rig, 'Ada')).toEqual([]);
@@ -1083,7 +1066,7 @@ describe('world onPlayerLeave: held sessions', () => {
     expect(await leaves(rig, 'Ada')).toHaveLength(1);
   });
 
-  it('does not run when a new connection takes over a live session by resumeId, and runs once at the real departure', async () => {
+  it('runs no hook for a second join of a live name, which is refused, and runs once at the real departure', async () => {
     const fixture = await makeFixture();
     const rig = await runDeparture(fixture, (tracePath) => ({
       grace: GRACE,
@@ -1092,13 +1075,20 @@ describe('world onPlayerLeave: held sessions', () => {
 
     const original = await rig.join('Ada');
     const adaId = welcomeId(original);
-    const taker = await rig.join('Ada', adaId);
-    expect(welcomeId(taker)).toBe(adaId);
+    const intruder = await rig.join('Ada');
     await settle();
+    expect(intruder.received.some((message) => message.type === 'game:welcome')).toBe(false);
+    expect(
+      intruder.received.some(
+        (message) => message.type === 'game:rejected' && message.data.reason === 'name-taken',
+      ),
+    ).toBe(true);
+    expect(await rig.traced('world:join:')).toHaveLength(1);
     expect(await leaves(rig, 'Ada')).toEqual([]);
     expect(isOnlineIn(rig.engine, 'Ada')).toBe(true);
+    expect(rig.engine.getPlayer(adaId)?.username).toBe('Ada');
 
-    taker.send({ type: 'player:command', input: 'quit' });
+    original.send({ type: 'player:command', input: 'quit' });
     await waitUntil(() => !isOnlineIn(rig.engine, 'Ada'), 'Ada to quit');
     await settle();
     expect(await leaves(rig, 'Ada')).toHaveLength(1);

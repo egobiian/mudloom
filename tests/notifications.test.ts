@@ -8,6 +8,7 @@ import type {
   GameOutput,
   IEngineAPI,
   IRoomState,
+  JoinRejection,
   MoveResult,
   PlayerNotification,
   WelcomePayload,
@@ -749,22 +750,13 @@ describe('lifecycle hooks: containment and timing on a fixture world', () => {
     });
   }
 
-  // resumeId is a separate parameter rather than folded into one payload
-  // object the caller assembles, because exactOptionalPropertyTypes rejects
-  // an explicit `resumeId: undefined` — the plain join below has to omit the
-  // key entirely rather than set it to nothing.
   function joinHook(
     socket: TestSocket,
     username: string,
-    resumeId?: string,
   ): Promise<WelcomePayload> {
     return new Promise((resolve) => {
       socket.once('game:welcome', (payload: WelcomePayload) => resolve(payload));
-      if (resumeId === undefined) {
-        socket.emit('player:join', { username, protocol: PROTOCOL_VERSION });
-      } else {
-        socket.emit('player:join', { username, protocol: PROTOCOL_VERSION, resumeId });
-      }
+      socket.emit('player:join', { username, protocol: PROTOCOL_VERSION });
     });
   }
 
@@ -931,28 +923,36 @@ describe('lifecycle hooks: containment and timing on a fixture world', () => {
     });
   });
 
-  describe('a session takeover', () => {
-    it('fires neither hook, because a reconnecting player never left', async () => {
+  describe('a second join for a live name', () => {
+    it('fires neither hook, because the refused join never touches the session', async () => {
       const original = await openHookClient();
       const originalWelcome = await joinHook(original, 'TakeoverWalkerA');
 
-      // Moved into a room that declares onEnter before the takeover, so a
-      // hook mistakenly re-run by the reconnect has something to leak: hub
-      // declares no onEnter at all, and a takeover while still standing
-      // there could never tell the two apart.
+      // Moved into a room that declares onEnter before the second join, so a
+      // hook mistakenly re-run by it has something to leak: hub declares no
+      // onEnter at all, and a join while still standing there could never
+      // tell the two apart.
       const movedIn = nextRoomUpdate(original);
       hooksEngine.movePlayer(originalWelcome.playerId, 'toRecord');
       await movedIn;
       await flush(original, originalWelcome.playerId);
 
-      const resumer = await openHookClient();
       const outputs: GameOutput[] = [];
-      resumer.on('game:output', (output: GameOutput) => outputs.push(output));
+      original.on('game:output', (output: GameOutput) => outputs.push(output));
 
-      const resumeWelcome = await joinHook(resumer, 'TakeoverWalkerA', originalWelcome.playerId);
-      await flush(resumer, resumeWelcome.playerId);
+      const intruder = await openHookClient();
+      const rejection = new Promise<JoinRejection>((resolve) => {
+        intruder.once('game:rejected', (payload: JoinRejection) => resolve(payload));
+      });
+      intruder.emit('player:join', {
+        username: 'TakeoverWalkerA',
+        protocol: PROTOCOL_VERSION,
+        resumeId: originalWelcome.playerId,
+      });
 
-      expect(resumeWelcome.playerId).toBe(originalWelcome.playerId);
+      expect((await rejection).reason).toBe('name-taken');
+      await flush(original, originalWelcome.playerId);
+      expect(original.connected).toBe(true);
       expect(outputs.some((output) => output.content.startsWith('HOOK'))).toBe(false);
     });
   });

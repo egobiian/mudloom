@@ -97,12 +97,11 @@ export interface ClientToServerEvents {
   // production a cached client bundle outlives a deploy, and without the check
   // the mismatch surfaces as undefined fields and silent failures.
   //
-  // resumeId is the playerId from a previous game:welcome. socket.io reconnects
-  // on its own, and a reconnecting player can arrive before their old socket has
-  // died — the name is still held, by them — so the plain rule would answer
-  // name-taken and lock them out of their own character until a timeout they
-  // cannot see. A resumeId that does not match the name in hand is ignored, so
-  // it grants nothing a plain join would not.
-  'player:join': (data: { username: string; protocol: number; resumeId?: string }) => void;
+  // A name and nothing else: there is no credential and no way to claim a
+  // session that is still connected. A join for a name already playing is
+  // answered name-taken, whoever sends it, until that session ends — the engine
+  // cannot tell the same person reconnecting from anyone else who typed the
+  // name, so it does not try. A world that needs more than that adds accounts.
+  'player:join': (data: { username: string; protocol: number }) => void;
   'player:command': (data: { input: string }) => void;
 }

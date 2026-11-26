@@ -42,9 +42,9 @@ export function useSocket(): { socket: AppSocket; connected: boolean } {
     socket.on('disconnect', handleDisconnect);
     setConnected(socket.connected);
 
-    // Reconnection stays enabled: resumeId exists in the join contract so a
-    // socket that drops and comes back can recover its player rather than
-    // being told its own name is taken. Strict Mode's replay disconnects
+    // Reconnection stays enabled: a socket that drops and comes back sends its
+    // name again, which recovers the player whenever the server held their
+    // session (App's handleConnect). Strict Mode's replay disconnects
     // this same socket on its simulated unmount, so connect() here is what
     // brings it back for the second, real mount rather than leaving it dead.
     socket.connect();

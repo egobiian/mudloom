@@ -522,10 +522,6 @@ class TelnetConnection implements IPlayerConnection {
       // Taken as the name whatever it says, including a blank line. What makes
       // a name acceptable is the session's to judge and it judges it — this
       // knows only that the protocol has nowhere else to put a first line.
-      //
-      // No resumeId: that exists for a client library reconnecting on a
-      // player's behalf, and nothing reconnects here. A person who dropped
-      // opens a new connection and types their name again.
       this.named = true;
       this.host.received(this, { type: 'player:join', username: line });
       return;

@@ -372,7 +372,7 @@ describe('the command rate limit', () => {
     first.close();
     const second = transport.connect();
     clients.push(second);
-    second.send({ type: 'player:join', username: 'ada', resumeId: welcome.data.playerId });
+    second.send({ type: 'player:join', username: 'ada' });
     await until(() => hasWelcome(second));
     const seen = outputs(second).length;
 

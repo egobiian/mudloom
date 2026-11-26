@@ -80,13 +80,17 @@ afterEach(async () => {
 
 interface IRunning {
   readonly engine: GameEngine;
-  join(username: string, resumeId?: string): Promise<IMemoryClient>;
+  join(username: string): Promise<IMemoryClient>;
 }
 
 // An in-memory database unless the test restarts the engine, in which case it
 // is handed the file both engines share. A pulseMs is passed only by a test that
 // has to see the world's own rhythm come round without waiting for it.
-async function start(stores?: IStores, pulseMs?: number): Promise<IRunning> {
+async function start(
+  stores?: IStores,
+  pulseMs?: number,
+  reconnectGracePulses?: number,
+): Promise<IRunning> {
   const transport = new MemoryTransport();
   const engine = new GameEngine({
     name: 'Demo Test World',
@@ -95,6 +99,7 @@ async function start(stores?: IStores, pulseMs?: number): Promise<IRunning> {
     stores: stores ?? makeSqliteStores({ dbPath: ':memory:', logger: silentLogger }),
     transports: [transport],
     ...(pulseMs === undefined ? {} : { pulseMs }),
+    ...(reconnectGracePulses === undefined ? {} : { reconnectGracePulses }),
   });
   engines.push(engine);
   await engine.loadWorld();
@@ -102,13 +107,11 @@ async function start(stores?: IStores, pulseMs?: number): Promise<IRunning> {
 
   return {
     engine,
-    async join(username, resumeId) {
+    async join(username) {
       const client = transport.connect();
       clients.push(client);
       client.send(
-        resumeId === undefined
-          ? { type: 'player:join', username }
-          : { type: 'player:join', username, resumeId },
+        { type: 'player:join', username },
       );
       await settle();
       return client;
@@ -242,14 +245,15 @@ describe('a wound', () => {
   }
 
   it('survives a reconnect, and is what the new connection is sent, without the hook running again', async () => {
-    const { engine, join } = await start();
+    const { engine, join } = await start(undefined, undefined, 1000);
     const first = await join('Hana');
     const id = welcomeId(first);
     wound(engine, id);
+    first.close();
 
-    const second = await join('Hana', id);
+    const second = await join('Hana');
 
-    // Exactly four messages: a takeover sends the current list once and does
+    // Exactly four messages: a held reclaim sends the current list once and does
     // not run onPlayerJoin, which would add a second player:stats and, worse,
     // could reset what a wound had left.
     expect(second.received.map((message) => message.type)).toEqual([
