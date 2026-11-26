@@ -196,8 +196,8 @@ mudloom/
 │       ├── PlayerStore.ts
 │       └── ItemStore.ts
 │
-├── data/                         # Runtime state — gitignored; the demo writes nothing here by default (§6.6)
-│   └── mudloom.db                # SQLite database, when MUD_DB_PATH names one (§9)
+├── data/                         # Runtime state — gitignored; the demo stores its players here by default (§6.6)
+│   └── mudloom.db                # SQLite database, created on first boot unless MUD_DB_PATH names another (§9)
 │
 ├── packages/
 │   ├── shared/                   # @mudloom/shared — the contract, zero deps
@@ -1230,7 +1230,7 @@ Each is checked rather than believed when read: the files run type-stripped, so 
 
 ### 6.6 Creator Entry Point (`app/main.ts`)
 
-`app/main.ts` is the creator's file rather than the engine's. The sketch below is its core, abridged, in its default mode, which keeps no players: the real file also reads `MUD_NAME`, `PORT` and `MUD_DB_PATH` from the environment, switches the three lines marked below when `MUD_DB_PATH` is set, hands one logger to both the engine and the stores, and installs the shutdown handlers described below.
+`app/main.ts` is the creator's file rather than the engine's. The sketch below is its core, abridged, in its default mode, which stores players in a file: the real file also reads `MUD_NAME`, `PORT` and `MUD_DB_PATH` from the environment, switches the three lines marked below when `MUD_DB_PATH` is `:memory:`, hands one logger to both the engine and the stores, and installs the shutdown handlers described below.
 
 ```typescript
 import { join } from 'node:path';
@@ -1253,9 +1253,9 @@ const engine = new GameEngine({
       clientPath: join(root, 'packages', 'client', 'dist'),
     }),
   ],
-  stores: makeSqliteStores({ dbPath: ':memory:' }), // MUD_DB_PATH set: that path
-  reconnectGracePulses: 0, // MUD_DB_PATH set: 120
-  forgetPlayersOnLeave: true, // MUD_DB_PATH set: false
+  stores: makeSqliteStores({ dbPath: join(root, 'data', 'mudloom.db') }), // MUD_DB_PATH=:memory: opens ':memory:'
+  reconnectGracePulses: 120, // MUD_DB_PATH=:memory: 0
+  forgetPlayersOnLeave: false, // MUD_DB_PATH=:memory: true
   commandLimit: { commands: 20, perPulses: 8 },
 });
 
@@ -1276,7 +1276,7 @@ await engine.start();
 | `forgetPlayersOnLeave` | `false` | Whether a player exists only as long as their session. When `true`, a session's end — `quit`, a drop with no hold, a hold running out — runs `onLeave` and `onPlayerLeave` as usual, then destroys every item the player carries, drops their values from memory and deletes their stored row and values; the next join under that name is a new player with a new id, in the start room, carrying nothing (§9.6). A value that is not a boolean throws at construction. |
 | `commandLimit` | none | The most command lines one session may send, as `{ commands, perPulses }` (§13.3). Absent means no limit. Both fields are whole numbers from 1 up; anything else throws at construction. The `CommandLimit` type is exported from `@mudloom/server`. |
 
-**Configuration comes from the environment, paths from the module.** `MUD_NAME`, `PORT` and `MUD_DB_PATH` are read from `process.env`, falling back to `Mudloom`, `3000` and nothing; an empty variable counts as absent, and a `PORT` that is not a number from 0 to 65535 is reported and replaced by the fallback. `PORT` is handed to `SocketIOTransport`, the same way it would be handed to whichever transport a creator chose instead. `PORT` keeps the unprefixed name every PaaS already sets; what belongs to this project rather than to convention takes `MUD_`. The paths stay anchored to `import.meta.dirname`: they describe the repository's shape, not its configuration.
+**Configuration comes from the environment, paths from the module.** `MUD_NAME`, `PORT` and `MUD_DB_PATH` are read from `process.env`, falling back to `Mudloom`, `3000` and `data/mudloom.db`; an empty variable counts as absent, and a `PORT` that is not a number from 0 to 65535 is reported and replaced by the fallback. `PORT` is handed to `SocketIOTransport`, the same way it would be handed to whichever transport a creator chose instead. `PORT` keeps the unprefixed name every PaaS already sets; what belongs to this project rather than to convention takes `MUD_`. The paths stay anchored to `import.meta.dirname`: they describe the repository's shape, not its configuration.
 
 **Shutdown is the creator's to wire, and the template wires it.** `main.ts` handles `SIGTERM` and `SIGINT` by calling `engine.stop()` and exiting — once, so a second signal does not start a second teardown, and behind a grace timer after which it exits anyway. The process in production is stopped by a signal from Docker, systemd or an orchestrator; without a handler a deploy kills the queued writes §9.3 promises to drain and leaves the WAL unclosed.
 
@@ -1290,13 +1290,13 @@ await engine.start();
 
 **`valueFlushMs` is the creator's trade between disk traffic and progress at risk.** It is the interval at which the engine writes player values that changed since the last write; it is independent of `pulseMs` and the two never share a timer (§9.4).
 
-**`MUD_DB_PATH` picks between two modes, and the template keeps nothing by default.** Unset, `app/main.ts` opens `':memory:'`, builds the engine with `forgetPlayersOnLeave: true` and `reconnectGracePulses: 0`: a dropped connection or a `quit` ends that character for good, a restart wipes everything and no file is created. Set to a file path, the stores open that path, `forgetPlayersOnLeave` is off and `reconnectGracePulses` is `120`: players are stored and resume across reconnections and restarts. The path is read as given, so a relative one is relative to the working directory. Forgetting is what makes the unset mode fit a public demo: the store does not grow with every name ever typed, and no offline character is left for someone else to claim by typing its name, since identity is the username alone (§9.6).
+**`MUD_DB_PATH` picks between two modes, and the template stores players by default.** Unset or empty, `app/main.ts` opens the file `data/mudloom.db`, anchored to the module, which the store creates on first boot; `forgetPlayersOnLeave` is off and `reconnectGracePulses` is `120`: players are stored and resume across reconnections and restarts. Set to another path, the stores open that path and behave the same way; the path is read as given, so a relative one is relative to the working directory. Set to `:memory:`, `app/main.ts` opens `':memory:'`, builds the engine with `forgetPlayersOnLeave: true` and `reconnectGracePulses: 0`: a dropped connection or a `quit` ends that character for good, a restart wipes everything and no file is created. Forgetting is what makes the `:memory:` mode fit a public demo: the store does not grow with every name ever typed, and no offline character is left for someone else to claim by typing its name, since identity is the username alone (§9.6).
 
-**`reconnectGracePulses` is counted in pulses, so it scales with `pulseMs`.** The template passes `120` from `app/main.ts` when `MUD_DB_PATH` is set — thirty seconds at the default rate — and `0` otherwise, since a game that forgets its players has nothing to hold. The engine's own default is `0`, which holds nothing.
+**`reconnectGracePulses` is counted in pulses, so it scales with `pulseMs`.** The template passes `120` from `app/main.ts` unless `MUD_DB_PATH` is `:memory:` — thirty seconds at the default rate — and `0` in that mode, since a game that forgets its players has nothing to hold. The engine's own default is `0`, which holds nothing.
 
 **`commandLimit` is counted in pulses too, so it scales with `pulseMs`.** The template passes `{ commands: 20, perPulses: 8 }` from `app/main.ts` — two seconds at the default rate, ten commands a second sustained. The engine's own default is no limit.
 
-**`gamePath` is expected to be absolute**; a relative value resolves against the process working directory, which is not the same under every launch mode. Anchoring to `import.meta.dirname` is what keeps one expression correct in development and in production: `app/main.ts` runs as authored in every mode (§10), so the module's own location never moves. The `clientPath` passed to `SocketIOTransport` follows the same rule; the `dbPath` is the exception, taken verbatim from `MUD_DB_PATH`.
+**`gamePath` is expected to be absolute**; a relative value resolves against the process working directory, which is not the same under every launch mode. Anchoring to `import.meta.dirname` is what keeps one expression correct in development and in production: `app/main.ts` runs as authored in every mode (§10), so the module's own location never moves. The `clientPath` passed to `SocketIOTransport` follows the same rule; the default `dbPath`, `data/mudloom.db`, is anchored the same way, and only a path given in `MUD_DB_PATH` is taken verbatim.
 
 `SocketIOTransport`'s own `clientPath` may legitimately be absent in development, where Vite serves the client on 5173 and proxies `/socket.io` to the port this transport binds; static requests to the transport itself simply 404.
 
@@ -1971,7 +1971,7 @@ The criterion for creating a new agent is that a task repeats with the same inst
 - **Static file path traversal guarded**: the web transport's static server decodes and resolves each request path before checking it against the static root, so a path that would escape it (via `../` or its percent-encoded form) is refused with a 404 (§7.2).
 - **SQL is never concatenated**: every store statement is prepared with bound parameters, so player-supplied text is data and never syntax (§9.3).
 - **The database file is not served**: `data/` sits outside the `clientPath` given to `SocketIOTransport`, and the containment check in §7.2 refuses any path that resolves outside it.
-- **Identity is a username and nothing more** (§9.6). `player:join` resumes a stored player on the name alone, so anyone who types a name gets that player. That is the chosen model for this version, not an oversight, and it bounds where the engine belongs: trusted or local play. A public server needs the credential that authentication brings (§13.5), or an engine that stores no player at all (`forgetPlayersOnLeave`, §6.6), which is how the demo runs by default.
+- **Identity is a username and nothing more** (§9.6). `player:join` resumes a stored player on the name alone, so anyone who types a name gets that player. That is the chosen model for this version, not an oversight, and it bounds where the engine belongs: trusted or local play. A public server needs the credential that authentication brings (§13.5), or an engine that stores no player at all (`forgetPlayersOnLeave`, §6.6), which is how the demo runs when `MUD_DB_PATH` is `:memory:`.
 - **World-authored code is contained at both entry points**: `runHook` for the seven lifecycle hooks and `runCommand` for every `ICommandDef.execute` (§8.1). Both catch a synchronous throw and a rejected promise, so a creator's mistake costs one command rather than the process.
 - **Output is plain text** (§6.3). `GameOutput.content` is never interpreted as markup, which is what keeps a username out of an injection site; formatting arrives as structured fields, not as tags inside the string.
 - **The web transport refuses a stale client before a join ever reaches the session** (§6.3, §7.2), so a cached bundle from before a deploy fails loudly at join instead of quietly at every field it does not know about.

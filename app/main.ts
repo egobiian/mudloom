@@ -45,16 +45,25 @@ function envPort(name: string, fallback: number): number {
 // not its to take — so the decision is made once, in the file that runs.
 const logger = consoleLogger;
 
-// Where players are kept, if anywhere. Left unset, the game keeps nothing: the
-// database lives in memory, and each player is forgotten the moment their
-// session ends — their character, items and values with them — so a public
-// demo carries nobody's progress, grows with nobody who has left, and leaves no
-// character behind for someone else to claim by typing its name. Set to a file
-// path, players are stored there and resume where they left off, across
-// reconnections and restarts. Read verbatim, so a relative path is relative to
-// the working directory.
-const DB_PATH = envText('MUD_DB_PATH', '');
-const KEEP_PLAYERS = DB_PATH !== '';
+// SQLite's own name for a database with no file behind it, gone when the
+// process ends.
+const IN_MEMORY = ':memory:';
+
+// Where players are kept. Left unset, that is a SQLite file under data/, which
+// .gitignore already ignores: players are stored there and resume where they
+// left off, across reconnections and restarts. The default is anchored to this
+// module like every other path here; a path given in the variable is read
+// verbatim, so a relative one is relative to the working directory, and a
+// deployment that keeps its data on a mounted volume points it there with no
+// edit to source.
+//
+// Set to ':memory:', the game keeps nothing instead: no file is created, and
+// each player is forgotten the moment their session ends — their character,
+// items and values with them — so a public demo carries nobody's progress,
+// grows with nobody who has left, and leaves no character behind for someone
+// else to claim by typing its name.
+const DB_PATH = envText('MUD_DB_PATH', join(root, 'data', 'mudloom.db'));
+const KEEP_PLAYERS = DB_PATH !== IN_MEMORY;
 
 // How many pulses a session is held after its connection drops. At the
 // engine's default rate of four a second, 120 is thirty seconds: long enough to
@@ -88,12 +97,10 @@ const engine = new GameEngine({
   commandLimit: COMMAND_LIMIT,
   forgetPlayersOnLeave: !KEEP_PLAYERS,
   // Built here and handed over already open and already migrated, which is what
-  // lets loadWorld() read it below. ':memory:' is SQLite's own name for a
-  // database with no file behind it, gone when the process ends; a deployment
-  // that keeps its data on a mounted volume points MUD_DB_PATH there instead,
-  // with no edit to source.
+  // lets loadWorld() read it below. The path is handed on as it was resolved
+  // above, ':memory:' included: that name is the store's own to understand.
   stores: makeSqliteStores({
-    dbPath: KEEP_PLAYERS ? DB_PATH : ':memory:',
+    dbPath: DB_PATH,
     logger,
   }),
   transports: [
