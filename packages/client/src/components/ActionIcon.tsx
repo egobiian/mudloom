@@ -11,23 +11,26 @@ export interface ActionIconProps {
 }
 
 // Simple line icons on a 24-unit grid, one stroke width throughout, drawn in
-// the colour of the button's text. Inline rather than files: three small
-// shapes do not earn an asset pipeline or a dependency.
+// the colour of the button's text. Every one is drawn for this project rather
+// than taken from an icon set, so the client carries no third-party artwork and
+// no licence notice. Inline rather than files: five small shapes do not earn an
+// asset pipeline or a dependency.
 function Glyph({ kind }: { kind: ActionKind }) {
   switch (kind) {
     case 'attack':
-      // A sword, point up and to the left.
+      // A sword, point up and to the right: an outlined blade, a crossguard
+      // square to it, the grip, and a round pommel.
       return (
         <>
-          <path d="M14.5 17.5 3 6V3h3l11.5 11.5" />
-          <path d="M13 19l6-6" />
-          <path d="M16 16l4 4" />
-          <path d="M19 21l2-2" />
+          <path d="M20 4l-2.6 1-8.2 8.2 1.6 1.6 8.2-8.2z" />
+          <path d="M7.5 11.5l5 5" />
+          <path d="M9 15l-3 3" />
+          <path d="M5 17.7a1.3 1.3 0 1 0 0 2.6 1.3 1.3 0 1 0 0-2.6z" />
         </>
       );
     case 'talk':
-      // A speech bubble.
-      return <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />;
+      // A speech bubble with its tail at the bottom right.
+      return <path d="M7 5h10a3 3 0 0 1 3 3v5a3 3 0 0 1-3 3h-1l1 4-5-4H7a3 3 0 0 1-3-3V8a3 3 0 0 1 3-3z" />;
     case 'equip':
       // A shield.
       return <path d="M12 3 4 6v6c0 4.5 3.2 7.8 8 9 4.8-1.2 8-4.5 8-9V6z" />;
@@ -44,9 +47,9 @@ function Glyph({ kind }: { kind: ActionKind }) {
       // An arrow dropping into a tray.
       return (
         <>
-          <path d="M12 3v12" />
-          <path d="m7 10 5 5 5-5" />
-          <path d="M4 20h16" />
+          <path d="M12 4v10" />
+          <path d="M8.5 10.5 12 14l3.5-3.5" />
+          <path d="M5 19.5h14" />
         </>
       );
   }
