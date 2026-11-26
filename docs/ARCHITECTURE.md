@@ -196,8 +196,8 @@ mudloom/
 │       ├── PlayerStore.ts
 │       └── ItemStore.ts
 │
-├── data/                         # Runtime state — gitignored
-│   └── mudloom.db                # SQLite database (§9)
+├── data/                         # Runtime state — gitignored; the demo writes nothing here by default (§6.6)
+│   └── mudloom.db                # SQLite database, when MUD_DB_PATH names one (§9)
 │
 ├── packages/
 │   ├── shared/                   # @mudloom/shared — the contract, zero deps
@@ -1226,11 +1226,11 @@ Each is checked rather than believed when read: the files run type-stripped, so 
 
 **The import graph runs one way.** `purse.ts` imports nothing of the world's; `progression.ts` reads it and builds the stat list; `economy.ts` changes gold and publishes through `progression.ts`; `quests.ts` sits below `combat.ts`, which calls it when a creature falls. Two files that import each other would not load, so a reader that two layers need goes in the lower file.
 
-**Nothing here is stored beyond player values and item instances.** Experience, gold and the quest stage are player values and follow the autosave rules of §13.4; a bought sword or a dropped club is an item instance. Fights, returns and the party are the world's memory and start empty after a restart.
+**Nothing here is stored beyond player values and item instances.** Experience, gold and the quest stage are player values and follow the autosave rules of §13.4; a bought sword or a dropped club is an item instance. Fights, returns and the party are the world's memory and start empty after a restart. Where the engine forgets players on leave (§6.6), the player values and carried items go with the session as well.
 
 ### 6.6 Creator Entry Point (`app/main.ts`)
 
-`app/main.ts` is the creator's file rather than the engine's. The sketch below is its core, abridged: the real file also reads `MUD_NAME`, `PORT` and `MUD_DB_PATH` from the environment, hands one logger to both the engine and the stores, and installs the shutdown handlers described below.
+`app/main.ts` is the creator's file rather than the engine's. The sketch below is its core, abridged, in its default mode, which keeps no players: the real file also reads `MUD_NAME`, `PORT` and `MUD_DB_PATH` from the environment, switches the three lines marked below when `MUD_DB_PATH` is set, hands one logger to both the engine and the stores, and installs the shutdown handlers described below.
 
 ```typescript
 import { join } from 'node:path';
@@ -1253,8 +1253,9 @@ const engine = new GameEngine({
       clientPath: join(root, 'packages', 'client', 'dist'),
     }),
   ],
-  stores: makeSqliteStores({ dbPath: join(root, 'data', 'mudloom.db') }),
-  reconnectGracePulses: 120,
+  stores: makeSqliteStores({ dbPath: ':memory:' }), // MUD_DB_PATH set: that path
+  reconnectGracePulses: 0, // MUD_DB_PATH set: 120
+  forgetPlayersOnLeave: true, // MUD_DB_PATH set: false
   commandLimit: { commands: 20, perPulses: 8 },
 });
 
@@ -1272,9 +1273,10 @@ await engine.start();
 | `pulseMs` | `250` | How often the engine beats, in milliseconds (§8.2). From 1 up to the largest delay a Node timer takes; a value outside that range, below 1 included, throws at construction. |
 | `valueFlushMs` | `5000` | How often unsaved player values are written, in milliseconds, from 1 up to the largest delay a Node timer takes (§9.4). A value outside that range throws at construction. |
 | `reconnectGracePulses` | `0` | How many pulses a session is held after its connection drops, before it is ended (§8.1). `0` holds nothing: a dropped connection ends its session at once. A whole number from 0 up; anything else throws at construction. |
+| `forgetPlayersOnLeave` | `false` | Whether a player exists only as long as their session. When `true`, a session's end — `quit`, a drop with no hold, a hold running out — runs `onLeave` and `onPlayerLeave` as usual, then destroys every item the player carries, drops their values from memory and deletes their stored row and values; the next join under that name is a new player with a new id, in the start room, carrying nothing (§9.6). A value that is not a boolean throws at construction. |
 | `commandLimit` | none | The most command lines one session may send, as `{ commands, perPulses }` (§13.3). Absent means no limit. Both fields are whole numbers from 1 up; anything else throws at construction. The `CommandLimit` type is exported from `@mudloom/server`. |
 
-**Configuration comes from the environment, paths from the module.** `MUD_NAME`, `PORT` and `MUD_DB_PATH` are read from `process.env`, falling back to `Mudloom`, `3000` and `data/mudloom.db`; an empty variable counts as absent, and a `PORT` that is not a number from 0 to 65535 is reported and replaced by the fallback. `PORT` is handed to `SocketIOTransport`, the same way it would be handed to whichever transport a creator chose instead. `PORT` keeps the unprefixed name every PaaS already sets; what belongs to this project rather than to convention takes `MUD_`. The paths stay anchored to `import.meta.dirname`: they describe the repository's shape, not its configuration.
+**Configuration comes from the environment, paths from the module.** `MUD_NAME`, `PORT` and `MUD_DB_PATH` are read from `process.env`, falling back to `Mudloom`, `3000` and nothing; an empty variable counts as absent, and a `PORT` that is not a number from 0 to 65535 is reported and replaced by the fallback. `PORT` is handed to `SocketIOTransport`, the same way it would be handed to whichever transport a creator chose instead. `PORT` keeps the unprefixed name every PaaS already sets; what belongs to this project rather than to convention takes `MUD_`. The paths stay anchored to `import.meta.dirname`: they describe the repository's shape, not its configuration.
 
 **Shutdown is the creator's to wire, and the template wires it.** `main.ts` handles `SIGTERM` and `SIGINT` by calling `engine.stop()` and exiting — once, so a second signal does not start a second teardown, and behind a grace timer after which it exits anyway. The process in production is stopped by a signal from Docker, systemd or an orchestrator; without a handler a deploy kills the queued writes §9.3 promises to drain and leaves the WAL unclosed.
 
@@ -1288,11 +1290,13 @@ await engine.start();
 
 **`valueFlushMs` is the creator's trade between disk traffic and progress at risk.** It is the interval at which the engine writes player values that changed since the last write; it is independent of `pulseMs` and the two never share a timer (§9.4).
 
-**`reconnectGracePulses` is counted in pulses, so it scales with `pulseMs`.** The template passes `120` from `app/main.ts` — thirty seconds at the default rate — and the engine's own default is `0`, which holds nothing.
+**`MUD_DB_PATH` picks between two modes, and the template keeps nothing by default.** Unset, `app/main.ts` opens `':memory:'`, builds the engine with `forgetPlayersOnLeave: true` and `reconnectGracePulses: 0`: a dropped connection or a `quit` ends that character for good, a restart wipes everything and no file is created. Set to a file path, the stores open that path, `forgetPlayersOnLeave` is off and `reconnectGracePulses` is `120`: players are stored and resume across reconnections and restarts. The path is read as given, so a relative one is relative to the working directory. Forgetting is what makes the unset mode fit a public demo: the store does not grow with every name ever typed, and no offline character is left for someone else to claim by typing its name, since identity is the username alone (§9.6).
+
+**`reconnectGracePulses` is counted in pulses, so it scales with `pulseMs`.** The template passes `120` from `app/main.ts` when `MUD_DB_PATH` is set — thirty seconds at the default rate — and `0` otherwise, since a game that forgets its players has nothing to hold. The engine's own default is `0`, which holds nothing.
 
 **`commandLimit` is counted in pulses too, so it scales with `pulseMs`.** The template passes `{ commands: 20, perPulses: 8 }` from `app/main.ts` — two seconds at the default rate, ten commands a second sustained. The engine's own default is no limit.
 
-**`gamePath` is expected to be absolute**; a relative value resolves against the process working directory, which is not the same under every launch mode. Anchoring to `import.meta.dirname` is what keeps one expression correct in development and in production: `app/main.ts` runs as authored in every mode (§10), so the module's own location never moves. The `clientPath` passed to `SocketIOTransport`, and the `dbPath` that `makeSqliteStores` takes, follow the same rule.
+**`gamePath` is expected to be absolute**; a relative value resolves against the process working directory, which is not the same under every launch mode. Anchoring to `import.meta.dirname` is what keeps one expression correct in development and in production: `app/main.ts` runs as authored in every mode (§10), so the module's own location never moves. The `clientPath` passed to `SocketIOTransport` follows the same rule; the `dbPath` is the exception, taken verbatim from `MUD_DB_PATH`.
 
 `SocketIOTransport`'s own `clientPath` may legitimately be absent in development, where Vite serves the client on 5173 and proxies `/socket.io` to the port this transport binds; static requests to the transport itself simply 404.
 
@@ -1485,7 +1489,7 @@ A hook that calls back into the engine therefore never catches a move half-done,
 
 **Commands are contained the same way, by `runCommand`.** `ICommandDef.execute` is world-authored too — it lives in `game/commands/`, the creator wrote it, and it fails the same two ways a hook does, the bivariant `void` included. It is also by far the larger surface: seven hooks against every verb the world has. Uncontained, a typo in `take.ts` does not break `take`, it takes the process down with every player inside it. `CommandParser.execute` therefore routes through `runCommand`, which catches both failures, logs the command name and the input that produced it, and answers the player rather than leaving them without a reply.
 
-**One teardown, several triggers.** A session ends one way, `ConnectionHandler`'s `finishSession`: `onLeave`, the world's `onPlayerLeave`, removal from the room, the `room:playerLeft` broadcast, the flush of that player's unsaved values, the `last_seen_at` write and clearing all three session indexes (by connection, by player id and by folded name) live there and nowhere else. Teardown in two places would run `onLeave` twice and broadcast `room:playerLeft` twice. Four things reach it:
+**One teardown, several triggers.** A session ends one way, `ConnectionHandler`'s `finishSession`: `onLeave`, the world's `onPlayerLeave`, removal from the room, the `room:playerLeft` broadcast, the flush of that player's unsaved values, the `last_seen_at` write and clearing all three session indexes (by connection, by player id and by folded name) live there and nowhere else. Teardown in two places would run `onLeave` twice and broadcast `room:playerLeft` twice. When `forgetPlayersOnLeave` is set (§6.6), the unsaved-values flush and the `last_seen_at` write give way to the forget: after both leave hooks, the room broadcast and the indexes, the engine destroys the player's items, drops their values and deletes their row (§9.4). Four things reach it:
 
 | Trigger | How it reaches `finishSession` |
 |---|---|
@@ -1498,7 +1502,7 @@ A join whose own answer could not be delivered is marked as leaving the same way
 
 **A held session is a player the world still has.** With `reconnectGracePulses` above `0`, a connection that drops leaves its player where they were for that many pulses: still in the room's occupant list and in the indexes by id and by name, keeping their inventory and values, listed by `who`, by `getPlayers()` and in the `/healthz` player count, and still reachable by the world — a hook may read their values, set them, publish their stats or move them. Nothing is announced and no hook runs when the hold begins, and anything addressed to them, including what a hook sends, is dropped silently. The hold lasts until the pulse count reaches the one it was given at the drop; it is counted in pulses, so a stalled process does not expire a player for time the world never lived through. It ends one of two ways: the player is reclaimed (§6.3), and nothing has happened; or it expires, and `finishSession` runs once — `onLeave` once, `room:playerLeft` once, values flushed, `last_seen_at` written.
 
-**Three moments run no join or room hook, on purpose.** A session takeover — reclaiming a held session by name — runs none of `onLeave`, `onEnter`, `onPlayerJoin` and `onPlayerLeave`: from the room's side nothing happened, so nothing is told, the same rule that already withholds `room:playerLeft` and `room:playerJoined` (§6.3). The start of a hold runs none either, for the same reason: the player has not left yet. `ConnectionHandler.clear()`, called when the engine stops, removes every remaining player from their room without running `onLeave` or `onPlayerLeave` either: `stop()` has already finished the held sessions and the transports have already disconnected every client by the time it runs, so whoever was in the world has already left through the ordinary path, hook included — what `clear()` finds is the residue of a server stopping, not a player walking out of a room. When a transport's `stop()` fails or does not report a connection, a session is left behind; `clear()` still runs no hook for it, and queues `players.touch` so its `last_seen_at` is recorded before the stores close (§9.3).
+**Three moments run no join or room hook, on purpose.** A session takeover — reclaiming a held session by name — runs none of `onLeave`, `onEnter`, `onPlayerJoin` and `onPlayerLeave`: from the room's side nothing happened, so nothing is told, the same rule that already withholds `room:playerLeft` and `room:playerJoined` (§6.3). The start of a hold runs none either, for the same reason: the player has not left yet. `ConnectionHandler.clear()`, called when the engine stops, removes every remaining player from their room without running `onLeave` or `onPlayerLeave` either: `stop()` has already finished the held sessions and the transports have already disconnected every client by the time it runs, so whoever was in the world has already left through the ordinary path, hook included — what `clear()` finds is the residue of a server stopping, not a player walking out of a room. When a transport's `stop()` fails or does not report a connection, a session is left behind; `clear()` still runs no hook for it, and queues `players.touch` so its `last_seen_at` is recorded before the stores close (§9.3) — or, when the engine forgets players, forgets it instead, and discards its record of pending forgets.
 
 ### 8.2 The Pulse
 
@@ -1584,9 +1588,9 @@ Editing a room file changes the world on the next boot. Deleting the database re
 
 **`node:sqlite`** is the driver: `DatabaseSync`, synchronous and single-connection, shipped with the Node.js this project already requires (≥ 26, §1). It costs zero packages, and with them zero native-module overhead — no prebuilt binary to match the platform and ABI, no toolchain fallback, no Node upgrade held hostage by a binding that has not caught up. It is stable from Node 26, which is one of the two reasons the version floor sits there (§1).
 
-**There is no ORM over it, and that is a decision rather than an economy.** The seam this design swaps databases at is not a query builder: it is the pair of store interfaces the engine declares (§9.3) plus the executable contract any implementation must pass (§9.9). A move to Postgres is a new `storage/` implementing thirteen methods against an asynchronous driver — and it was always going to be that, because SQLite's schema does not port across dialects anyway. An ORM inside a directory whose whole purpose is to be replaced wholesale is a seam inside a seam, and the queries it would abstract are a dozen prepared statements over three tables.
+**There is no ORM over it, and that is a decision rather than an economy.** The seam this design swaps databases at is not a query builder: it is the pair of store interfaces the engine declares (§9.3) plus the executable contract any implementation must pass (§9.9). A move to Postgres is a new `storage/` implementing fourteen methods against an asynchronous driver — and it was always going to be that, because SQLite's schema does not port across dialects anyway. An ORM inside a directory whose whole purpose is to be replaced wholesale is a seam inside a seam, and the queries it would abstract are a dozen prepared statements over three tables.
 
-**Should `node:sqlite` ever prove insufficient, `better-sqlite3` is the fallback**: the same synchronous, single-connection model behind the same thirteen methods, so adopting it is a change inside `storage/` that the engine never sees.
+**Should `node:sqlite` ever prove insufficient, `better-sqlite3` is the fallback**: the same synchronous, single-connection model behind the same fourteen methods, so adopting it is a change inside `storage/` that the engine never sees.
 
 **Nothing here is a dependency of `@mudloom/server`.** `storage/` is a directory beside `game/` and `transports/` rather than a workspace package — the same shape, for the same reason: it is the creator's to replace. The engine depends on `@mudloom/shared` and on nothing that knows what a protocol is or what a database is (§7).
 
@@ -1653,14 +1657,16 @@ Each reconciliation is logged with a count at boot. Reconciliation is **not** `b
 
 | Interface | Methods |
 |---|---|
-| `IPlayerStore` | `listAll`, `findByUsername`, `create`, `setRoom`, `touch`, `listValues`, `setValue` |
+| `IPlayerStore` | `listAll`, `findByUsername`, `create`, `setRoom`, `touch`, `listValues`, `setValue`, `delete` |
 | `IItemStore` | `listAll`, `create`, `insert`, `setHolder`, `setData`, `delete` |
 
-They are the whole contract. `GameEngineConfig.stores` takes an object with one of each, `GameEngine` calls them and closes them on `stop()`, and nothing in the engine imports a driver, a query builder or a dialect. Swapping SQLite for anything else is implementing thirteen methods: seven on `IPlayerStore`, six on `IItemStore`.
+They are the whole contract. `GameEngineConfig.stores` takes an object with one of each, `GameEngine` calls them and closes them on `stop()`, and nothing in the engine imports a driver, a query builder or a dialect. Swapping SQLite for anything else is implementing fourteen methods: eight on `IPlayerStore`, six on `IItemStore`.
 
-Both `listAll`s exist for `loadWorld()`: every player row is read to reconcile `room_id` against the rooms that still exist (§9.2), and every instance row to reconcile, to answer whether a prototype has instances yet (§9.5), and to build the in-memory state commands read (§13.4). Item `create` takes an instance without an id and answers the row with the id the store minted, which is what seeding at load uses. `insert` takes an instance whose id the engine has already minted and answers nothing: `createItem` is synchronous and has to hand the item back at once, so the engine mints the id and the store only records the row. `delete` is how reconciliation removes an orphaned instance, and the write behind `destroyItem`; the instance's values go with the row. `setData` replaces the whole of an instance's value bag and updates nothing for an id that matches no row, so a write that lands after a destroy makes no row. `listValues` answers every value of every player in one call, also for `loadWorld()`, so a store with a network in the middle pays one round trip rather than one per player; `setValue` makes the given value the one under that key whether or not the key held one, and answers nothing. After load, the running engine reads memory and touches the store only to write.
+Both `listAll`s exist for `loadWorld()`: every player row is read to reconcile `room_id` against the rooms that still exist (§9.2), and every instance row to reconcile, to answer whether a prototype has instances yet (§9.5), and to build the in-memory state commands read (§13.4). Item `create` takes an instance without an id and answers the row with the id the store minted, which is what seeding at load uses. `insert` takes an instance whose id the engine has already minted and answers nothing: `createItem` is synchronous and has to hand the item back at once, so the engine mints the id and the store only records the row. `delete` is how reconciliation removes an orphaned instance, and the write behind `destroyItem`; the instance's values go with the row. `setData` replaces the whole of an instance's value bag and updates nothing for an id that matches no row, so a write that lands after a destroy makes no row. `listValues` answers every value of every player in one call, also for `loadWorld()`, so a store with a network in the middle pays one round trip rather than one per player; `setValue` makes the given value the one under that key whether or not the key held one, and answers nothing. Player `delete` removes the row and every value stored for it, values first, and removes nothing for an id that matches no row; it is the write behind forgetting a player (§9.4), and the items the player carried are deleted by the engine one by one through `IItemStore.delete`. After load, the running engine reads memory and touches the store only to write.
 
-`WriteQueue` sits on the engine's side too, beside the interfaces. It has to: it is the engine that knows which calls happen inside a synchronous `IEngineAPI` method, and putting the queue in the implementation would make every store author rebuild it and would make the interface lie — an `async` method that returns before its write has been attempted. So an implementation writes thirteen honest methods and the engine decides which of them it waits for.
+`WriteQueue` sits on the engine's side too, beside the interfaces. It has to: it is the engine that knows which calls happen inside a synchronous `IEngineAPI` method, and putting the queue in the implementation would make every store author rebuild it and would make the interface lie — an `async` method that returns before its write has been attempted. So an implementation writes fourteen honest methods and the engine decides which of them it waits for.
+
+`enqueue` returns a `Promise<void>` that settles once that write has had its turn — succeeded, failed or dropped by a stopped queue — and never rejects. Almost every caller ignores it; the forget path waits on its last write, so that a join under the same name does not find the old row (§9.6).
 
 **The implementation's side is `storage/src/`:**
 
@@ -1669,7 +1675,7 @@ Both `listAll`s exist for `loadWorld()`: every player row is read to reconcile `
 | `index.ts` | `makeSqliteStores({ dbPath })` — opens, migrates, returns both stores. |
 | `Database.ts` | Opens the file, applies the pragmas, runs pending migrations, exposes `close()`. |
 | `migrations.ts` | The append-only migration list. The single declaration of every table (§9.2, §9.5). |
-| `PlayerStore.ts` / `ItemStore.ts` | The thirteen methods, each a prepared statement. |
+| `PlayerStore.ts` / `ItemStore.ts` | The fourteen methods, each a prepared statement. |
 
 **No SQL is built by string concatenation**: every statement is prepared once with placeholders, and a name a player typed is always a bound parameter. With no query builder to enforce it, the rule is held by review and exercised by the store contract (§9.9), which feeds every method names that would break an interpolated string.
 
@@ -1677,9 +1683,9 @@ Both `listAll`s exist for `loadWorld()`: every player row is read to reconcile `
 
 **Every store method is `async`.** Under `node:sqlite` the promise is already resolved when it is handed back, so nothing actually waits; the signature exists so that the day the driver is asynchronous, the interface is unchanged (§9.1), and an `async` method over a synchronous driver is what makes that real rather than aspirational.
 
-That leaves one question, and it has a narrow answer. Six of the thirteen store methods are only ever called from asynchronous contexts and always awaited — `findByUsername`, player `create` at join in `ConnectionHandler`, and both `listAll`s, `listValues` and item `create` inside `loadWorld()`. The other seven are each handed to the queue from at least one place, and whether a given call is awaited or queued follows the call site rather than the method: `setRoom` is awaited during reconciliation at load and, in `ConnectionHandler`, when a returning player's stored room no longer exists — and queued from `movePlayer`; `setHolder` has no awaited call anywhere, and is queued from both `takeItem` and `dropItem`; `touch` is awaited at join, for a player found already stored, and queued from `disconnected()` and from `ConnectionHandler.clear()`; `setValue` has no awaited call anywhere, and is queued by the autosave (§9.4); `delete` is awaited during reconciliation at load and queued from `destroyItem`; `insert` and `setData` have no awaited call anywhere, `insert` being queued from `createItem` and `setData` by the autosave.
+That leaves one question, and it has a narrow answer. Six of the fourteen store methods are only ever called from asynchronous contexts and always awaited — `findByUsername`, player `create` at join in `ConnectionHandler`, and both `listAll`s, `listValues` and item `create` inside `loadWorld()`. The other eight are each handed to the queue from at least one place, and whether a given call is awaited or queued follows the call site rather than the method: `setRoom` is awaited during reconciliation at load and, in `ConnectionHandler`, when a returning player's stored room no longer exists — and queued from `movePlayer`; `setHolder` has no awaited call anywhere, and is queued from both `takeItem` and `dropItem`; `touch` is awaited at join, for a player found already stored, and queued from `disconnected()` and from `ConnectionHandler.clear()`; `setValue` has no awaited call anywhere, and is queued by the autosave (§9.4); item `delete` is awaited during reconciliation at load and queued from `destroyItem` and from the forget; player `delete` has no awaited call anywhere and is queued from the forget; `insert` and `setData` have no awaited call anywhere, `insert` being queued from `createItem` and `setData` by the autosave.
 
-**Nine call sites enqueue onto `WriteQueue`, naming seven store operations.** Five sit inside a synchronous `IEngineAPI` method that has already returned its result and has nothing left to wait on: `players.setRoom` from `movePlayer`, `items.setHolder` from each of `takeItem` and `dropItem`, `items.insert` from `createItem` and `items.delete` from `destroyItem`. The sixth sits where there was never a promise to wait on in the first place: `ITransportHost.disconnected()` returns `void` by contract (§7.1), so `players.touch` is handed to the queue from inside it rather than awaited. The seventh and eighth are the autosave's: `players.setValue` and `items.setData` are queued from the engine's own interval and from `stop()`, and `players.setValue` also from a player's departure, none of which has a caller to hand a promise to; `setPlayerValue` and `setItemValue` themselves write nothing. The ninth is `ConnectionHandler.clear()`: a session still standing when it runs is one a transport failed to report, so it queues `players.touch` for each before `stop()` drains the queue and the stores close. In every case the engine mutates memory, hands the write to the queue and returns — a `MoveResult`, a `TakeResult`, a `CreateItemResult`, or nothing at all — in the same turn; the queue drains in order, one write at a time. `IEngineAPI` stays synchronous, `game/commands/` stays free of `async`, a transport's disconnect callback stays `void`, and the database engine underneath is free to be whatever it is.
+**Eleven call sites enqueue onto `WriteQueue`, naming eight store operations.** Five sit inside a synchronous `IEngineAPI` method that has already returned its result and has nothing left to wait on: `players.setRoom` from `movePlayer`, `items.setHolder` from each of `takeItem` and `dropItem`, `items.insert` from `createItem` and `items.delete` from `destroyItem`. The sixth sits where there was never a promise to wait on in the first place: `ITransportHost.disconnected()` returns `void` by contract (§7.1), so `players.touch` is handed to the queue from inside it rather than awaited. The seventh and eighth are the autosave's: `players.setValue` and `items.setData` are queued from the engine's own interval and from `stop()`, and `players.setValue` also from a player's departure, none of which has a caller to hand a promise to; `setPlayerValue` and `setItemValue` themselves write nothing. The ninth is `ConnectionHandler.clear()`: a session still standing when it runs is one a transport failed to report, so it queues `players.touch` for each before `stop()` drains the queue and the stores close. The tenth and eleventh belong to the forget (§9.4), in `GameEngine`: `items.delete` for each item a forgotten player carried, and `players.delete` for the player, whose promise the engine keeps. In every case the engine mutates memory, hands the write to the queue and returns — a `MoveResult`, a `TakeResult`, a `CreateItemResult`, or nothing at all — in the same turn; the queue drains in order, one write at a time. `IEngineAPI` stays synchronous, `game/commands/` stays free of `async`, a transport's disconnect callback stays `void`, and the database engine underneath is free to be whatever it is.
 
 **What that costs is durability at the boundary.** A queued write can fail after the command has already told the player it succeeded, and memory and storage then disagree until the next restart, when storage wins. `WriteQueue` therefore logs a failure with the operation and its arguments rather than swallowing it, and `stop()` drains before closing so an orderly shutdown loses nothing. The exposure is a crash between a command and its flush — one move, one item, and for player and item values up to one `valueFlushMs` interval of changes (§9.4) — which is the price of the seam, and is stated here so it is a known bound rather than a surprise. A synchronous write-through has no such window; this design trades that away for a synchronous `IEngineAPI` over any store.
 
@@ -1694,6 +1700,7 @@ That leaves one question, and it has a narrow answer. Six of the thirteen store 
 | `takeItem` / `dropItem` succeeds | Update `item_instances.holder_kind` and `holder_id`. | **queued** |
 | `createItem` returns `created` | Insert an `item_instances` row: engine-minted uuid, prototype, holder, empty `data`. | **queued** |
 | `destroyItem` returns `destroyed` | Delete the `item_instances` row, values included. | **queued** |
+| A session ends, with `forgetPlayersOnLeave` | Delete the `item_instances` row of each item the player carried, then the `players` row and every `player_values` row for it. The player's values are dropped from memory, so nothing is flushed. | **queued**; the last delete is waited on by a join for the same name |
 | Autosave interval (`valueFlushMs`), a player's departure, `stop()` | Upsert each `player_values` row whose value changed since its last write. | **queued** |
 | Autosave interval (`valueFlushMs`), `stop()` | Replace `item_instances.data` for each instance whose values changed since its last write. | **queued** |
 | Load, reconciliation (§9.2) | Delete orphaned `item_instances`; point lost players at the start room. | awaited |
@@ -1735,7 +1742,7 @@ A username is scoped to who is stored, not to who is connected.
 |---|---|
 | Player id | `players.id`, a uuid, stable across sessions |
 | Username uniqueness | Among stored players, `UNIQUE` on `username_folded` |
-| Name freed on disconnect | No |
+| Name freed on disconnect | No — unless `forgetPlayersOnLeave` is set (§6.6), where the player is deleted when the session ends and the name is free again |
 | Room on login | `players.room_id` — where they left; the start room for a new player |
 
 The join flow follows from that:
@@ -1744,6 +1751,7 @@ The join flow follows from that:
 |---|---|
 | is not stored | A new player is created in the start room. |
 | is stored, and its owner is not in the game | The player resumes: same id, same room, same inventory. |
+| was forgotten when its session ended (`forgetPlayersOnLeave`) | A new player: new id, start room, nothing carried. A join arriving while the delete is still queued waits for it, so the old row is never found. |
 | is stored, and its owner's session is held after a dropped connection (§8.1) | Reclaim: the held session is taken over by name alone — no hook runs and the room is told nothing (§6.3). |
 | is stored, and its owner is connected | `game:rejected` with `name-taken`, whatever else the join carries — one session per player, and a live one is never displaced (§6.3). |
 | fails validation | `game:rejected` with `invalid-name` (§13.3). |
@@ -1752,7 +1760,7 @@ The join flow follows from that:
 
 `name-taken` means *that player is already playing*, not *that name is in use by somebody connected right now*.
 
-**Registration is the username, and nothing else.** A player claims a name the first time they type it and resumes it by typing it again. There is no password and the `players` table has no column for one: this is the identity model for this version, not an unfinished half of a bigger one. A name is claimed by whoever types it first, and afterwards by whoever types it at all. Authentication adds the credential, together with the account row that lets one person own several characters (§13.5).
+**Registration is the username, and nothing else.** A player claims a name the first time they type it and resumes it by typing it again. There is no password and the `players` table has no column for one: this is the identity model for this version, not an unfinished half of a bigger one. A name is claimed by whoever types it first, and afterwards by whoever types it at all. An engine built with `forgetPlayersOnLeave` leaves no stored character to type a name into: the claim lasts only as long as the session. Authentication adds the credential, together with the account row that lets one person own several characters (§13.5).
 
 ### 9.7 In-memory databases
 
@@ -1770,7 +1778,7 @@ It is here for the reason `stores` is. A library that writes to stdout takes the
 
 `tests/store-contract.ts` exports a function that takes a store factory and declares the whole battery against it; `persistence.test.ts` calls it with `makeSqliteStores`. It names no dialect, no driver and no `dbPath` — a factory is all it receives.
 
-Making the seam swappable and leaving the contract unwritten would mean "implement thirteen methods" is verified by the first replacement, in production. A parameterised suite is what turns it into something a second implementation runs before a game is ever pointed at it.
+Making the seam swappable and leaving the contract unwritten would mean "implement fourteen methods" is verified by the first replacement, in production. A parameterised suite is what turns it into something a second implementation runs before a game is ever pointed at it.
 
 ---
 
@@ -1963,7 +1971,7 @@ The criterion for creating a new agent is that a task repeats with the same inst
 - **Static file path traversal guarded**: the web transport's static server decodes and resolves each request path before checking it against the static root, so a path that would escape it (via `../` or its percent-encoded form) is refused with a 404 (§7.2).
 - **SQL is never concatenated**: every store statement is prepared with bound parameters, so player-supplied text is data and never syntax (§9.3).
 - **The database file is not served**: `data/` sits outside the `clientPath` given to `SocketIOTransport`, and the containment check in §7.2 refuses any path that resolves outside it.
-- **Identity is a username and nothing more** (§9.6). `player:join` resumes a stored player on the name alone, so anyone who types a name gets that player. That is the chosen model for this version, not an oversight, and it bounds where the engine belongs: trusted or local play. A public server needs the credential that authentication brings (§13.5).
+- **Identity is a username and nothing more** (§9.6). `player:join` resumes a stored player on the name alone, so anyone who types a name gets that player. That is the chosen model for this version, not an oversight, and it bounds where the engine belongs: trusted or local play. A public server needs the credential that authentication brings (§13.5), or an engine that stores no player at all (`forgetPlayersOnLeave`, §6.6), which is how the demo runs by default.
 - **World-authored code is contained at both entry points**: `runHook` for the seven lifecycle hooks and `runCommand` for every `ICommandDef.execute` (§8.1). Both catch a synchronous throw and a rejected promise, so a creator's mistake costs one command rather than the process.
 - **Output is plain text** (§6.3). `GameOutput.content` is never interpreted as markup, which is what keeps a username out of an injection site; formatting arrives as structured fields, not as tags inside the string.
 - **The web transport refuses a stale client before a join ever reaches the session** (§6.3, §7.2), so a cached bundle from before a deploy fails loudly at join instead of quietly at every field it does not know about.
@@ -1996,7 +2004,7 @@ Everything in this list is intent and none of it is built, except where an item 
 - Authentication: a credential on the `players` table, an `accounts` row above it for several characters per person, and a login handshake ahead of `player:join`. Today a username is the whole of a player's identity (§9.6).
 - Running more than one process: a session index shared across processes, which nothing builds today (§13.4). One process is one world.
 - Containers — a third `holder_kind`, for a world that wants a place to keep things other than a room or a pack. The demo's shop does not need one (§6.5).
-- **A different database engine.** This is the one future item the code is already shaped for rather than merely waiting on: it is a new `storage/` implementing the thirteen methods of §9.3, passing the contract suite of §9.9, and `app/main.ts` calling a different factory. Nothing in `GameEngine`, `IEngineAPI`, `game/` or the dependency list of `@mudloom/server` changes. Neither queries nor schema carry across — dialects differ on types SQLite lacks natively (boolean, timestamp, uuid) — which is precisely why no ORM was spent trying (§9.1).
+- **A different database engine.** This is the one future item the code is already shaped for rather than merely waiting on: it is a new `storage/` implementing the fourteen methods of §9.3, passing the contract suite of §9.9, and `app/main.ts` calling a different factory. Nothing in `GameEngine`, `IEngineAPI`, `game/` or the dependency list of `@mudloom/server` changes. Neither queries nor schema carry across — dialects differ on types SQLite lacks natively (boolean, timestamp, uuid) — which is precisely why no ORM was spent trying (§9.1).
 - Package versioning, npm publication and a scaffolding CLI. Nothing is published today.
 - Plugin system via EventBus.
 

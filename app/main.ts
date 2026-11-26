@@ -45,13 +45,27 @@ function envPort(name: string, fallback: number): number {
 // not its to take — so the decision is made once, in the file that runs.
 const logger = consoleLogger;
 
+// Where players are kept, if anywhere. Left unset, the game keeps nothing: the
+// database lives in memory, and each player is forgotten the moment their
+// session ends — their character, items and values with them — so a public
+// demo carries nobody's progress, grows with nobody who has left, and leaves no
+// character behind for someone else to claim by typing its name. Set to a file
+// path, players are stored there and resume where they left off, across
+// reconnections and restarts. Read verbatim, so a relative path is relative to
+// the working directory.
+const DB_PATH = envText('MUD_DB_PATH', '');
+const KEEP_PLAYERS = DB_PATH !== '';
+
 // How many pulses a session is held after its connection drops. At the
 // engine's default rate of four a second, 120 is thirty seconds: long enough to
 // survive a page reload or a network change, and short enough that a character
 // nobody came back for does not linger. Because it is counted in pulses, it
 // scales if the rate changes. Not the GRACE_MS further down, which is how long
 // the process gets to shut down and has nothing to do with a player's session.
-const RECONNECT_GRACE_PULSES = 120;
+//
+// Only when players are kept. A game that forgets them on leave has nothing to
+// hold a session for: a dropped connection is the end of that character.
+const RECONNECT_GRACE_PULSES = KEEP_PLAYERS ? 120 : 0;
 
 // How many commands a session may send per window of pulses. At the engine's
 // default rate of four pulses a second, 8 is two seconds, so 20 per window is
@@ -72,14 +86,14 @@ const engine = new GameEngine({
   logger,
   reconnectGracePulses: RECONNECT_GRACE_PULSES,
   commandLimit: COMMAND_LIMIT,
+  forgetPlayersOnLeave: !KEEP_PLAYERS,
   // Built here and handed over already open and already migrated, which is what
-  // lets loadWorld() read it below. The path gets the same treatment as the port
-  // — an environment variable with the repository's own default behind it — so a
-  // deployment that keeps its data on a mounted volume needs no edit to source.
-  // Anchored to this module like every other path here, and defaulting under
-  // data/, which .gitignore already ignores.
+  // lets loadWorld() read it below. ':memory:' is SQLite's own name for a
+  // database with no file behind it, gone when the process ends; a deployment
+  // that keeps its data on a mounted volume points MUD_DB_PATH there instead,
+  // with no edit to source.
   stores: makeSqliteStores({
-    dbPath: envText('MUD_DB_PATH', join(root, 'data', 'mudloom.db')),
+    dbPath: KEEP_PLAYERS ? DB_PATH : ':memory:',
     logger,
   }),
   transports: [
