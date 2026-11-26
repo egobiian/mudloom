@@ -58,7 +58,7 @@ Scope: packages/server/src/, game/, storage/ and app/.
 - Reconciling an edited world is normal operation, not broken-world. broken-world means the files contradict themselves — an exit naming a room that does not exist — and is reported as the mistake it is.
 - Schema changes are append-only migrations: a new SQL entry at the end of storage/src/migrations.ts, applied on open with PRAGMA user_version tracking how many have run. Never edit an entry that has shipped; append another. Review the SQL like the code it is: SQLite expresses many alterations as a table rebuild, which is where a column loses its data silently.
 - Anything that boots an engine outside production passes stores built with dbPath: ':memory:'. A smoke script or a test that writes to the real database is a bug.
-- Store methods are async, all thirteen of them, even though node:sqlite hands back a resolved promise. That signature is the seam a different database engine is swapped at; making one synchronous because it happens to be today closes it.
+- Store methods are async, all fourteen of them, even though node:sqlite hands back a resolved promise. That signature is the seam a different database engine is swapped at; making one synchronous because it happens to be today closes it.
 
 ## Security and paths
 

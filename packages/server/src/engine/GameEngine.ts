@@ -141,6 +141,16 @@ export interface GameEngineConfig {
   // asks them to type. Counted in pulses like every other rhythm here. Left out,
   // there is no limit at all, and every line a session sends is handed on.
   commandLimit?: CommandLimit;
+  // Whether a player exists only for as long as their session does. When true,
+  // a session's end — a quit, a drop with no hold, or a hold running out —
+  // deletes the player: their stored row and values go, and every item they
+  // carry is destroyed. The next join under that name is a new player in the
+  // start room. Meant for a game nobody's progress should outlive, such as a
+  // public demo, where it also keeps the store from growing with every name
+  // anybody ever typed and leaves no offline character for somebody else to
+  // claim by typing its name. Left out, it is false: players are kept, and a
+  // returning name resumes where it left off.
+  forgetPlayersOnLeave?: boolean;
 }
 
 // A move a hook asked for, waiting for the pulse that will carry it out. The
@@ -181,6 +191,7 @@ export class GameEngine implements IEngineAPI {
   // A frozen copy and never the caller's object, which stays theirs to change
   // after the constructor has checked it.
   private readonly commandLimit: CommandLimit | undefined;
+  private readonly forgetPlayersOnLeave: boolean;
   // The caller's objects, held for the life of the engine rather than for the
   // length of a run: they were chosen and built before this engine existed, and
   // a run is only what start() and stop() do to them. Possibly none, which is an
@@ -330,6 +341,7 @@ export class GameEngine implements IEngineAPI {
       this.name,
     );
     this.commandLimit = resolveCommandLimit(config.commandLimit, this.name);
+    this.forgetPlayersOnLeave = resolveForgetPlayersOnLeave(config.forgetPlayersOnLeave, this.name);
     this.parser = new CommandParser(this.commands, this.logger);
 
     // Here and not in loadWorld(), so the engine's three are in before anything
@@ -834,6 +846,9 @@ export class GameEngine implements IEngineAPI {
       flushPlayerValues: (playerId) => {
         this.flushPlayerValues(playerId);
       },
+      // Only when the creator asked for it: undefined is the handler's sign to
+      // keep the player, which is the default.
+      forgetPlayer: this.forgetPlayersOnLeave ? (player) => this.forgetPlayer(player) : undefined,
       // Closed over getGroup, the same reader the world calls, so what follows a
       // welcome is the group the world would be told about. null for undefined,
       // because on the wire null is the contract's word for "in no group".
@@ -2247,6 +2262,43 @@ export class GameEngine implements IEngineAPI {
 
   // Moves one player's dirty pairs into the queue. With no queue they stay
   // marked, since consuming them would be losing the record that they are unsaved.
+  // Everything the engine holds about a player whose session has ended, let go
+  // at once, for an engine that forgets players on leave. Called after the
+  // leave hooks, which still read the inventory and the values on the way out.
+  //
+  // Each carried item goes the way destroyItem sends one: off the player, its
+  // pending write cancelled by the destroyed mark, its row deleted in turn. The
+  // values go from memory, which is enough for any of their writes still in
+  // the queue — each reads the latest value when its turn comes and finds
+  // none. The row and the stored values go last, behind every write already
+  // queued for this player, so nothing queued earlier can write one back.
+  //
+  // The promise is that last delete, and it never rejects: a join under the
+  // same name waits on it (ConnectionHandler.admit), so it creates a new
+  // player rather than finding the old row before the queue reached it.
+  private forgetPlayer(player: Player): Promise<void> {
+    const writes = this.writes;
+
+    for (const item of player.getItems()) {
+      player.removeItem(item.id);
+      this.dirtyItems.delete(item.id);
+      this.destroyedItems.add(item);
+      writes?.enqueue('items.delete', { item: item.id, prototype: item.protoId }, async () => {
+        await this.stores.items.delete(item.id);
+      });
+    }
+
+    this.playerValues.delete(player.id);
+    this.dirtyValues.delete(player.id);
+
+    if (writes === undefined) {
+      return Promise.resolve();
+    }
+    return writes.enqueue('players.delete', { player: player.id }, async () => {
+      await this.stores.players.delete(player.id);
+    });
+  }
+
   private flushPlayerValues(playerId: string): void {
     if (this.writes === undefined) {
       return;
@@ -2859,6 +2911,21 @@ function resolveReconnectGracePulses(configured: number | undefined, name: strin
 // something that is not an object at all is a mistake to refuse rather than a
 // property read to throw from. One message whichever part is wrong, carrying the
 // value as written and the range each number has to fall in.
+// The creator's source runs type-stripped, so a value such as the string
+// 'false' — truthy, and the opposite of what it says — would reach here
+// unchecked. Refused at construction like every other bad option, rather than
+// read as true and deleting players nobody meant to delete.
+function resolveForgetPlayersOnLeave(configured: boolean | undefined, name: string): boolean {
+  const value: unknown = configured ?? false;
+  if (typeof value !== 'boolean') {
+    throw new Error(
+      `Engine '${name}' was given a forgetPlayersOnLeave of ${String(value)}, which is not ` +
+        `true or false. Give it a boolean, or leave it out to keep players.`,
+    );
+  }
+  return value;
+}
+
 function resolveCommandLimit(
   configured: CommandLimit | undefined,
   name: string,

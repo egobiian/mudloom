@@ -144,6 +144,13 @@ export interface IPlayerStore {
   // write states what is true now, so the caller never has to learn what was
   // there first. Nothing is answered, for the reason setRoom answers nothing.
   setValue(playerId: string, key: string, value: JsonValue): Promise<void>;
+
+  // Removes the player and every value stored for them, so their name finds
+  // nobody afterwards and the next join under it creates a new player. The
+  // items they carried are not this method's: the engine deletes those itself,
+  // one by one, as it does any item it destroys. An id that matches nobody
+  // removes nothing, for the reason setRoom answers nothing.
+  delete(playerId: string): Promise<void>;
 }
 
 export interface IItemStore {

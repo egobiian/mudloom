@@ -319,6 +319,73 @@ export function runStoreContractSuite(config: StoreContractConfig): void {
 
         await stores.close();
       });
+
+      it('delete removes the row: findByUsername, in any case of the name, and listAll no longer return it', async () => {
+        const stores = config.createStore();
+        const ada = await stores.players.create({ username: 'Ada', roomId: 'start' });
+
+        await stores.players.delete(ada.id);
+
+        await expect(stores.players.findByUsername('Ada')).resolves.toBeUndefined();
+        await expect(stores.players.findByUsername('ADA')).resolves.toBeUndefined();
+        await expect(stores.players.findByUsername('ada')).resolves.toBeUndefined();
+        await expect(stores.players.listAll()).resolves.toEqual([]);
+
+        await stores.close();
+      });
+
+      it("delete removes that player's values and leaves other players' rows and values untouched", async () => {
+        const stores = config.createStore();
+        const gone = await stores.players.create({ username: 'Gone', roomId: 'start' });
+        const kept = await stores.players.create({ username: 'Kept', roomId: 'start' });
+        await stores.players.setValue(gone.id, 'title', 'knight');
+        await stores.players.setValue(gone.id, 'gold', 5);
+        await stores.players.setValue(kept.id, 'title', 'bard');
+
+        await stores.players.delete(gone.id);
+
+        const rows = await stores.players.listValues();
+        expect(rows.filter((row) => row.playerId === gone.id)).toEqual([]);
+        expect(rows).toHaveLength(1);
+        expect(rows[0]?.playerId).toBe(kept.id);
+        expect(rows[0]?.key).toBe('title');
+        expect(rows[0]?.value).toBe('bard');
+        const players = await stores.players.listAll();
+        expect(players.map((player) => player.id)).toEqual([kept.id]);
+        await expect(stores.players.findByUsername('Kept')).resolves.toBeDefined();
+
+        await stores.close();
+      });
+
+      it('delete against an id nothing stores answers with no error and removes nothing', async () => {
+        const stores = config.createStore();
+        const ada = await stores.players.create({ username: 'Ada', roomId: 'start' });
+        await stores.players.setValue(ada.id, 'title', 'knight');
+
+        await expect(stores.players.delete('no-such-id')).resolves.toBeUndefined();
+
+        await expect(stores.players.listAll()).resolves.toHaveLength(1);
+        await expect(stores.players.listValues()).resolves.toHaveLength(1);
+
+        await stores.close();
+      });
+
+      it('a name can be created again after its player is deleted, as a new player with a new id', async () => {
+        const stores = config.createStore();
+        const first = await stores.players.create({ username: 'Ada', roomId: 'start' });
+        await stores.players.setValue(first.id, 'title', 'knight');
+
+        await stores.players.delete(first.id);
+        const second = await stores.players.create({ username: 'ADA', roomId: 'elsewhere' });
+
+        expect(second.id).not.toBe(first.id);
+        const found = await stores.players.findByUsername('ada');
+        expect(found?.id).toBe(second.id);
+        expect(found?.roomId).toBe('elsewhere');
+        await expect(stores.players.listValues()).resolves.toEqual([]);
+
+        await stores.close();
+      });
     });
 
     describe('items', () => {

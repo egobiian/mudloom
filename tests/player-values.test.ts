@@ -227,6 +227,7 @@ async function buildHarness(options: HarnessOptions = {}): Promise<Harness> {
       }
       await rawStores.players.setValue(playerId, key, value);
     },
+    delete: (playerId) => rawStores.players.delete(playerId),
   };
   const stores: IStores = {
     players,

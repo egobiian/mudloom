@@ -187,6 +187,7 @@ function withTouchLog(stores: IStores, touched: string[]): IStores {
     },
     listValues: () => stores.players.listValues(),
     setValue: (playerId, key, value) => stores.players.setValue(playerId, key, value),
+    delete: (playerId) => stores.players.delete(playerId),
   };
 
   return {
@@ -987,6 +988,7 @@ export default {
       touch: (playerId) => inner.players.touch(playerId),
       listValues: () => inner.players.listValues(),
       setValue: (playerId, key, value) => inner.players.setValue(playerId, key, value),
+      delete: (playerId) => inner.players.delete(playerId),
     };
     const transport = new ThrowingTransport();
     const engine = new GameEngine({
@@ -1301,6 +1303,7 @@ describe('a stop that leaves a connection unreported', () => {
         },
         listValues: () => inner.players.listValues(),
         setValue: (playerId, key, value) => inner.players.setValue(playerId, key, value),
+        delete: (playerId) => inner.players.delete(playerId),
       },
       items: inner.items,
       open: () => inner.open(),

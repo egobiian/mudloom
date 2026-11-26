@@ -352,6 +352,7 @@ describe('character values: persistence', () => {
           writes += 1;
           return raw.players.setValue(playerId, key, value);
         },
+        delete: (playerId) => raw.players.delete(playerId),
       },
       items: raw.items,
       open: () => raw.open(),

@@ -967,6 +967,7 @@ describe('the pulse hooks while the world is still loading', () => {
         return raw.players.listValues();
       },
       setValue: (playerId, key, value) => raw.players.setValue(playerId, key, value),
+      delete: (playerId) => raw.players.delete(playerId),
     };
     const transport = new MemoryTransport();
     const engine = new GameEngine({

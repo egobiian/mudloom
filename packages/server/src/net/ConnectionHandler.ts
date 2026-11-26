@@ -134,6 +134,12 @@ export interface ConnectionHandlerOptions {
   // into a half-loaded world could have its player values cleared by the load
   // still running, or meet a room whose characters are not in it yet.
   worldReady: () => boolean;
+  // The engine letting go of a player whose session has ended, when it was
+  // built to forget players on leave; undefined keeps them, which is the
+  // default. A callback for the reason the inventory ones are: what is let go
+  // lives on the engine. The promise settles once the stored row is gone and
+  // never rejects.
+  forgetPlayer: ((player: Player) => Promise<void>) | undefined;
 }
 
 // The session lifecycle: who is connected, who they are, and where they stand.
@@ -160,6 +166,7 @@ export class ConnectionHandler {
   private readonly currentPulse: () => number;
   private readonly commandLimit: CommandLimit | undefined;
   private readonly worldReady: () => boolean;
+  private readonly forgetPlayer: ((player: Player) => Promise<void>) | undefined;
   // Three views of the players in the world, each answering a question the
   // others cannot. The connection is the teardown key, player.id is what the
   // engine sends to, and the folded name is what answers `name-taken` and what
@@ -199,6 +206,11 @@ export class ConnectionHandler {
   // neither can outlive the attempt it belongs to.
   private readonly joiningConnections = new Set<IPlayerConnection>();
   private readonly diedJoining = new Set<IPlayerConnection>();
+  // The names whose player has just been forgotten, with the delete still in
+  // the write queue. A join under one of them waits for it, so it creates a new
+  // player instead of finding the row that is about to go. Folded, like every
+  // name index here.
+  private readonly forgetting = new Map<string, Promise<void>>();
   // The sessions waiting for their player to come back, by player id, with the
   // pulse at which the wait is over. A number rather than a countdown, so that a
   // pulse costs one comparison per entry and writes nothing. A player is in here
@@ -254,6 +266,7 @@ export class ConnectionHandler {
     this.currentPulse = options.currentPulse;
     this.commandLimit = options.commandLimit;
     this.worldReady = options.worldReady;
+    this.forgetPlayer = options.forgetPlayer;
   }
 
   // One of the two doors a transport knocks on, and everything a client can say
@@ -564,6 +577,13 @@ export class ConnectionHandler {
   clear(): void {
     for (const player of this.byPlayerId.values()) {
       this.roomOf(player)?.removePlayer(player.id);
+      // A player this engine forgets is forgotten here too: whoever a
+      // transport failed to report is leaving with the run, and keeping them
+      // would leave behind exactly what the option exists not to.
+      if (this.forgetPlayer !== undefined) {
+        void this.forgetPlayer(player);
+        continue;
+      }
       // The one piece of a session that outlives the run it belongs to: what
       // this player carries mirrors rows that still name them, so it survives
       // the stop the way the rooms' floors do — in the engine's keeping,
@@ -589,6 +609,7 @@ export class ConnectionHandler {
     this.joining.clear();
     this.joiningConnections.clear();
     this.diedJoining.clear();
+    this.forgetting.clear();
   }
 
   // Asynchronous because the answer is in the store: whether this name has ever
@@ -697,6 +718,15 @@ export class ConnectionHandler {
     // with nowhere to begin throws here rather than after a row has been
     // created for somebody who was never let in.
     const startRoom = this.world.getStartRoom();
+
+    // A player forgotten a moment ago under this name may still have their row
+    // in the store, with the delete waiting its turn in the queue. Found now, it
+    // would bring back a character whose items and values are already gone, so
+    // the join waits for the delete and then finds nobody.
+    const forgotten = this.forgetting.get(folded);
+    if (forgotten !== undefined) {
+      await forgotten;
+    }
 
     const found = await this.players.findByUsername(username);
 
@@ -1232,6 +1262,23 @@ export class ConnectionHandler {
     this.byConnection.delete(connection);
     this.byPlayerId.delete(player.id);
     this.byFoldedName.delete(player.username.toLowerCase());
+
+    // An engine that forgets players lets this one go here, after both leave
+    // hooks and every index, in place of all three steps below: there is no
+    // inventory to keep, no value worth saving and no row left to touch. The
+    // pending delete is recorded under the name so a join for it waits.
+    if (this.forgetPlayer !== undefined) {
+      const folded = player.username.toLowerCase();
+      const forgotten = this.forgetPlayer(player);
+      this.forgetting.set(folded, forgotten);
+      void forgotten.then(() => {
+        if (this.forgetting.get(folded) === forgotten) {
+          this.forgetting.delete(folded);
+        }
+      });
+      this.logger.info('Player left and was forgotten', { player: player.username });
+      return;
+    }
 
     // After the leave hooks above, which still read a carried inventory, and
     // before the Player object goes out of reach with the indexes: the items

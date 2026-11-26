@@ -6,10 +6,10 @@ import type { ILogger } from '../logging/logger.js';
 //
 // It lives on the engine's side of the store seam and not in the implementation,
 // because the engine is what knows which calls happen inside a synchronous
-// method — a store sees thirteen method calls and cannot tell one call site from
+// method — a store sees fourteen method calls and cannot tell one call site from
 // another. On the far side it would be rebuilt by every implementation, and it
 // would make the interface lie: an async method that returned before it had even
-// attempted its write. So an implementation writes thirteen honest methods, and this
+// attempted its write. So an implementation writes fourteen honest methods, and this
 // is where the engine decides which of them it waits for.
 //
 // What that buys is commands that stay synchronous, and what it costs is a
@@ -50,10 +50,14 @@ export class WriteQueue {
     this.logger = logger;
   }
 
-  // Takes the write and returns. Nothing is awaited here and nothing is answered:
-  // the caller is halfway through a synchronous method and has already told the
-  // player what happened.
-  enqueue(operation: string, args: Record<string, unknown>, run: () => Promise<void>): void {
+  // Takes the write and returns. Nothing is awaited here: the caller is halfway
+  // through a synchronous method and has already told the player what happened.
+  //
+  // What comes back settles once this write has had its turn, whether it
+  // succeeded, failed or was dropped by a stopped queue, and it never rejects —
+  // so the one caller that needs to know a write is behind it can wait on it,
+  // and every other caller can leave it unread without an unhandled rejection.
+  enqueue(operation: string, args: Record<string, unknown>, run: () => Promise<void>): Promise<void> {
     if (this.stopped) {
       // Reported at error, not dropped in silence and not thrown. A write
       // arriving after the drain has begun is one this queue cannot honour —
@@ -61,7 +65,7 @@ export class WriteQueue {
       // is owed the operation and the arguments, since the change it describes
       // is already in memory and will be gone at the next start.
       this.logger.error('Dropped a write on a stopped queue', { operation, args });
-      return;
+      return Promise.resolve();
     }
 
     this.tail = this.tail.then(async () => {
@@ -78,6 +82,7 @@ export class WriteQueue {
         });
       }
     });
+    return this.tail;
   }
 
   // Resolves once everything already handed over has been attempted. Called
