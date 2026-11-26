@@ -21,6 +21,19 @@ const MAX_USERNAME_LENGTH = 20;
 // or a client that is not one.
 const MAX_COMMAND_LENGTH = 2048;
 
+// The Unicode controls that force a direction on the text around them: the
+// embeddings and overrides, U+202A to U+202E, and the isolates, U+2066 to
+// U+2069. They are invisible, and one typed into a line of chat makes the line
+// read as something its author never wrote — a sentence reversed, or another
+// player's name in front of words that are not theirs — in a browser as much
+// as on a terminal. Taken out of every line before it is parsed, so no command
+// the world authored is ever handed one, whatever transport carried it.
+//
+// Only these nine. Text that runs right to left needs none of them: the letters
+// carry their own direction, and the marks that nudge it (U+200E, U+200F,
+// U+061C) are left alone, since they reorder nothing they are not next to.
+const DIRECTION_CONTROLS = /[\u202a-\u202e\u2066-\u2069]/g;
+
 // What a username may be made of: the ASCII letters and digits, nothing else.
 // A list of what is allowed rather than of what is not, because the dangerous
 // characters are the ones nobody thinks to list — a zero-width space, a
@@ -1071,10 +1084,14 @@ export class ConnectionHandler {
       return;
     }
 
-    // Handed over as typed, whitespace and all. The parser already reads a blank
-    // line as a player pressing Enter and answers nothing; a second rule about
-    // it here is the one that goes stale when that one changes.
-    this.onCommand(player.id, input);
+    // Handed over as typed, whitespace and all, less the direction controls.
+    // Those are taken out rather than refused: they are invisible, so the line
+    // without them is the line the player saw themselves type, and nothing they
+    // meant is cut. After the length check, which measures what arrived. The
+    // parser already reads a blank line as a player pressing Enter and answers
+    // nothing; a second rule about it here is the one that goes stale when that
+    // one changes.
+    this.onCommand(player.id, input.replace(DIRECTION_CONTROLS, ''));
   }
 
   // Whether this line falls inside the session's allowance, counting it if it
