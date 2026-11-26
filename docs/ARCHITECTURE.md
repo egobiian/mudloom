@@ -909,7 +909,8 @@ export type JoinRejection =
   | { reason: 'name-taken' }
   | { reason: 'invalid-name'; detail: string }
   | { reason: 'stale-client'; expected: number }
-  | { reason: 'not-ready' };                       // the world has not finished loading
+  | { reason: 'not-ready' }                        // the world has not finished loading
+  | { reason: 'full' };                            // the game holds as many players as it was built to (§6.6)
 
 // ── Event Maps (socket.io typed events) ─────────────
 
@@ -1230,7 +1231,7 @@ Each is checked rather than believed when read: the files run type-stripped, so 
 
 ### 6.6 Creator Entry Point (`app/main.ts`)
 
-`app/main.ts` is the creator's file rather than the engine's. The sketch below is its core, abridged, in its default mode, which stores players in a file: the real file also reads `MUD_NAME`, `PORT` and `MUD_DB_PATH` from the environment, switches the three lines marked below when `MUD_DB_PATH` is `:memory:`, hands one logger to both the engine and the stores, and installs the shutdown handlers described below.
+`app/main.ts` is the creator's file rather than the engine's. The sketch below is its core, abridged, in its default mode, which stores players in a file: the real file also reads `MUD_NAME`, `PORT`, `MUD_DB_PATH` and `MUD_MAX_PLAYERS` from the environment, switches the three lines marked below when `MUD_DB_PATH` is `:memory:`, hands one logger to both the engine and the stores, and installs the shutdown handlers described below.
 
 ```typescript
 import { join } from 'node:path';
@@ -1257,6 +1258,7 @@ const engine = new GameEngine({
   reconnectGracePulses: 120, // MUD_DB_PATH=:memory: 0
   forgetPlayersOnLeave: false, // MUD_DB_PATH=:memory: true
   commandLimit: { commands: 20, perPulses: 8 },
+  maxPlayers: 100, // MUD_MAX_PLAYERS
 });
 
 await engine.loadWorld();
@@ -1275,8 +1277,9 @@ await engine.start();
 | `reconnectGracePulses` | `0` | How many pulses a session is held after its connection drops, before it is ended (§8.1). `0` holds nothing: a dropped connection ends its session at once. A whole number from 0 up; anything else throws at construction. |
 | `forgetPlayersOnLeave` | `false` | Whether a player exists only as long as their session. When `true`, a session's end — `quit`, a drop with no hold, a hold running out — runs `onLeave` and `onPlayerLeave` as usual, then destroys every item the player carries, drops their values from memory and deletes their stored row and values; the next join under that name is a new player with a new id, in the start room, carrying nothing (§9.6). A value that is not a boolean throws at construction. |
 | `commandLimit` | none | The most command lines one session may send, as `{ commands, perPulses }` (§13.3). Absent means no limit. Both fields are whole numbers from 1 up; anything else throws at construction. The `CommandLimit` type is exported from `@mudloom/server`. |
+| `maxPlayers` | none | The most players the game holds at once (§9.6). Absent means no limit. A safe whole number from 1 up; anything else throws at construction. A join over it is answered `game:rejected` with `full` (§6.3). |
 
-**Configuration comes from the environment, paths from the module.** `MUD_NAME`, `PORT` and `MUD_DB_PATH` are read from `process.env`, falling back to `Mudloom`, `3000` and `data/mudloom.db`; an empty variable counts as absent, and a `PORT` that is not a number from 0 to 65535 is reported and replaced by the fallback. `PORT` is handed to `SocketIOTransport`, the same way it would be handed to whichever transport a creator chose instead. `PORT` keeps the unprefixed name every PaaS already sets; what belongs to this project rather than to convention takes `MUD_`. The paths stay anchored to `import.meta.dirname`: they describe the repository's shape, not its configuration.
+**Configuration comes from the environment, paths from the module.** `MUD_NAME`, `PORT`, `MUD_DB_PATH` and `MUD_MAX_PLAYERS` are read from `process.env`, falling back to `Mudloom`, `3000`, `data/mudloom.db` and `100`; an empty variable counts as absent, a `PORT` that is not a number from 0 to 65535 is reported and replaced by the fallback, and so is a `MUD_MAX_PLAYERS` that is not a whole number of at least 1. `PORT` is handed to `SocketIOTransport`, the same way it would be handed to whichever transport a creator chose instead. `PORT` keeps the unprefixed name every PaaS already sets; what belongs to this project rather than to convention takes `MUD_`. The paths stay anchored to `import.meta.dirname`: they describe the repository's shape, not its configuration.
 
 **Shutdown is the creator's to wire, and the template wires it.** `main.ts` handles `SIGTERM` and `SIGINT` by calling `engine.stop()` and exiting — once, so a second signal does not start a second teardown, and behind a grace timer after which it exits anyway. The process in production is stopped by a signal from Docker, systemd or an orchestrator; without a handler a deploy kills the queued writes §9.3 promises to drain and leaves the WAL unclosed.
 
@@ -1295,6 +1298,8 @@ await engine.start();
 **`reconnectGracePulses` is counted in pulses, so it scales with `pulseMs`.** The template passes `120` from `app/main.ts` unless `MUD_DB_PATH` is `:memory:` — thirty seconds at the default rate — and `0` in that mode, since a game that forgets its players has nothing to hold. The engine's own default is `0`, which holds nothing.
 
 **`commandLimit` is counted in pulses too, so it scales with `pulseMs`.** The template passes `{ commands: 20, perPulses: 8 }` from `app/main.ts` — two seconds at the default rate, ten commands a second sustained. The engine's own default is no limit.
+
+**`maxPlayers` counts the players seated plus the joins still waiting on the store**, so joins arriving in the same turn cannot all slip under the cap. A player held for reconnection still counts. The template passes `100` from `app/main.ts`; the engine's own default is no limit.
 
 **`gamePath` is expected to be absolute**; a relative value resolves against the process working directory, which is not the same under every launch mode. Anchoring to `import.meta.dirname` is what keeps one expression correct in development and in production: `app/main.ts` runs as authored in every mode (§10), so the module's own location never moves. The `clientPath` passed to `SocketIOTransport` follows the same rule; the default `dbPath`, `data/mudloom.db`, is anchored the same way, and only a path given in `MUD_DB_PATH` is taken verbatim.
 
@@ -1757,6 +1762,7 @@ The join flow follows from that:
 | fails validation | `game:rejected` with `invalid-name` (§13.3). |
 | arrives from a client on the wrong protocol | `game:rejected` with `stale-client` (§6.3). |
 | arrives before `loadWorld()` has finished | `game:rejected` with `not-ready`, before the name is judged; the same join sent once the load is over is seated. The transports may already be listening, since `start()` before `loadWorld()` is a supported order, and a player seated into a half-loaded world could have their values cleared by the load still running. The flag is the one `/healthz` reports as `ready`. |
+| arrives when the game already holds `maxPlayers` players (§6.6) | `game:rejected` with `full`. The check runs after the name has been judged and after a held session has been taken over, so an invalid name is still `invalid-name`, a name in use is still `name-taken`, and returning to a held session is never refused as full. Nothing about the join was wrong: the same one is seated once somebody has left. |
 
 `name-taken` means *that player is already playing*, not *that name is in use by somebody connected right now*.
 
@@ -1975,11 +1981,13 @@ The criterion for creating a new agent is that a task repeats with the same inst
 - **World-authored code is contained at both entry points**: `runHook` for the seven lifecycle hooks and `runCommand` for every `ICommandDef.execute` (§8.1). Both catch a synchronous throw and a rejected promise, so a creator's mistake costs one command rather than the process.
 - **Output is plain text** (§6.3). `GameOutput.content` is never interpreted as markup, which is what keeps a username out of an injection site; formatting arrives as structured fields, not as tags inside the string.
 - **The web transport refuses a stale client before a join ever reaches the session** (§6.3, §7.2), so a cached bundle from before a deploy fails loudly at join instead of quietly at every field it does not know about.
-- **Command input is bounded in size and in rate, per session.** Both limits live in `ConnectionHandler`, so they hold for every transport.
+- **Command input is bounded in size and in rate, per session, and stripped of direction controls.** All of it lives in `ConnectionHandler`, so they hold for every transport.
   - **Length.** A line from a joined session over `MAX_COMMAND_LENGTH` — 2048 UTF-16 code units — is refused, not truncated, and nothing runs: the player is sent a `game:output` error, `That command is too long. A command is at most 2048 characters.`, and the parser and every world-authored command are never handed a longer line. The session is the one place this holds for every transport, and a transport may stop a line sooner: `TelnetTransport` closes a connection whose unfinished line passes 4096 bytes (§7.3), which a line of multi-byte characters reaches before 2048 code units.
   - **Rate.** `GameEngineConfig.commandLimit` (§6.6) is `{ commands, perPulses }`, validated at construction, with no limit when absent. The window is fixed and counted in pulses, with no second clock: one opens on the first line after the previous one ran out and lets the first `commands` lines through. The line that goes over is dropped and answered with one error, `You are sending commands too fast. What you send is ignored for a moment.`; every further line in that window is dropped silently, and one `warn` is logged per window that went over. The check runs before the length check, and every line counts, blank and over-long ones included. The state is kept per `Player`, so a takeover within the reconnect grace does not reset it and one player's flood never spends another's allowance. In-process commands a world dispatches are not counted.
   - **Frame size.** `SocketIOTransport` passes `maxHttpBufferSize` of 16 KiB to socket.io, whose default is 1 MB. Over a websocket an oversized frame makes `ws` close the connection with 1009 before the payload is buffered or parsed, and the engine sees an ordinary drop, held like any other when `reconnectGracePulses` is above `0`. Over long-polling the POST is answered 413. The size leaves room for the largest command the session allows: 2048 code units each JSON-escaped as six bytes is about 12 KiB, plus the event envelope.
-  - **Not covered.** The limit is per session, so nothing bounds join attempts or the number of connections from one address. It caps what each session costs, not what a room costs: with every one of *n* players in a room at the limit, `broadcastToRoom` is still O(n) per command and the room's traffic O(n²).
+  - **Direction controls.** Before a line is parsed, the Unicode direction controls are removed from it: the embeddings and overrides U+202A to U+202E and the isolates U+2066 to U+2069. They are removed rather than refused because they are invisible, and without it one player's chat could reorder how a line reads for another, in a browser as on a terminal. The direction marks (U+200E, U+200F, U+061C) and right-to-left letters are left alone. The length limit is measured on the line as it arrived, before the removal. C0 and C1 control characters are not touched here; only `TelnetTransport` neutralises them, on the way out (§7.3).
+  - **Players.** `GameEngineConfig.maxPlayers` (§6.6) caps the players in the game; a join over it is answered `full` (§9.6). Left out, there is no cap.
+  - **Not covered.** The limit is per session, so nothing bounds join attempts or the number of connections from one address; that is left to whatever proxy stands in front of the server. It caps what each session costs, not what a room costs: with every one of *n* players in a room at the limit, `broadcastToRoom` is still O(n) per command and the room's traffic O(n²).
 - **`/healthz` carries counts and uptime, nothing else** (§7.2): no names, no paths, no configuration. It is unauthenticated because an orchestrator has to reach it before anything else is up.
 
 ### 13.4 Performance
@@ -2016,7 +2024,7 @@ Everything in this list is intent and none of it is built, except where an item 
 |---|---|
 | Workspace | npm workspaces with `@mudloom/shared`, `@mudloom/server` and `@mudloom/client`; the creator's side (`game/`, `app/`, `transports/`, `storage/`) runs as authored under type stripping |
 | Engine | World loading with its consistency checks; the command parser, registry and loader, with `help`, `who` and `quit` built in; `movePlayer` and `movePlayerTo`; room and world lifecycle hooks behind one containment; the pulse, with moves a hook orders deferred to the next beat |
-| Sessions | Username validation, case-folded uniqueness, the protocol handshake, takeover, the reconnect hold, per-session command length and rate limits |
+| Sessions | Username validation, case-folded uniqueness, the protocol handshake, takeover, the reconnect hold, per-session command length and rate limits, the stripping of direction controls, the cap on players |
 | Characters | NPCs and enemies, `count`, runtime values, stats, removal and placement, `interact` |
 | Items | Prototypes and instances, `take`, `drop`, `createItem`, `destroyItem`, item values |
 | Players | Stored identity, room and inventory; player values saved by autosave; player stats |
