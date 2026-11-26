@@ -118,5 +118,5 @@ The header is not the problem — the commit is. A change that cannot be summari
 - Never amend or rebase existing commits unless asked.
 - Never `--no-verify`. It skips every hook in the repository, not just the one that rejected you. If a hook rejects the commit, fix the cause.
 - If the user asks for a body, footer, trailer, scope, or `!` marker: explain that this project keeps commits header-only, offer to put it in the PR description instead, and note that the hook will reject it.
-- If a commit fails because a `Co-Authored-By:` trailer was added automatically, the fix is `includeCoAuthoredBy: false` in Claude Code settings — not `--no-verify`.
+- If a commit fails because a `Co-Authored-By:` trailer was added automatically, the fix is an empty `attribution.commit` in Claude Code settings (`.claude/settings.json` already sets it) — not `--no-verify`.
 - If nothing is staged and the user asked for a commit, ask what they want staged rather than guessing.

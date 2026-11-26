@@ -36,8 +36,8 @@ export function step(playerId: string, direction: string, engine: IEngineAPI): M
 // What a step reads like when it did not happen, written once for every command
 // that can produce one.
 //
-// The engine owns the move — validating the exit, updating both rooms, moving
-// the socket between broadcast groups, pushing the new state — and stops at
+// The engine owns the move — validating the exit, updating both rooms, telling
+// whoever is in each, pushing the new state — and stops at
 // handing back a MoveResult. Which words reach it, and what a player is told
 // when it refuses, is the world's, so a world that would rather say `sail` and
 // `dock` rewrites game/commands/ and never touches the engine.

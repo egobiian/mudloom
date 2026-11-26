@@ -62,10 +62,11 @@ export interface ConnectionHandlerOptions {
   // The record behind a name, which is the session's own business: this class
   // is what decides whether somebody may come in, and with persistence that
   // question is answered by a row rather than by an index in memory. The store
-  // and not the engine that holds it — four of the seven methods are called
+  // and not the engine that holds it — four of the eight methods are called
   // from here: findByUsername, create, touch, and setRoom for a stored room the
-  // world has lost. The other three belong to the moments the engine owns, a
-  // load and a value being written, as a move is when it calls setRoom too.
+  // world has lost. The other four belong to the moments the engine owns — a
+  // load, a value being written and a player forgotten on leaving — as a move
+  // is when it calls setRoom too.
   players: IPlayerStore;
   // Where a write goes when there is no promise for the caller to await. The
   // teardown below is one of those: whether a transport's disconnected() or the

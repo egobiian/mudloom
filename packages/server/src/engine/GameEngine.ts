@@ -788,11 +788,11 @@ export class GameEngine implements IEngineAPI {
       worldName: this.name,
       // The store itself and not a call taken off it, unlike everything below:
       // deciding who may come in is the session's whole subject, and with
-      // persistence that decision reads a row. Four of the seven methods are
+      // persistence that decision reads a row. Four of the eight methods are
       // called from there: findByUsername, create, touch, and setRoom for a
-      // stored room the world has lost. The other three belong to a load and to
-      // a value being written, which are this engine's own moments, as a move
-      // is when it calls setRoom too.
+      // stored room the world has lost. The other four belong to a load, a
+      // value being written and a player forgotten on leaving, which are this
+      // engine's own moments, as a move is when it calls setRoom too.
       players: this.stores.players,
       // The local and not the field, which would be `WriteQueue | undefined`
       // for the length of a run in which it is never undefined. Per run, like

@@ -20,7 +20,7 @@ import type { ItemPlace, JsonObject, JsonValue } from '@mudloom/shared';
 // implementation beside game/ waits for nothing — its driver is synchronous, so
 // the promise is already resolved when it is handed back — and making one method
 // synchronous because today's driver happens to be would shut the door on the
-// one with a network in the middle. Thirteen asynchronous methods is what the
+// one with a network in the middle. Sixteen asynchronous methods is what the
 // swap costs, and it is what lets IEngineAPI stay synchronous through a change
 // of database engine.
 
