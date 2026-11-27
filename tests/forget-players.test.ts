@@ -11,7 +11,7 @@ import type { ILogger } from '../packages/server/src/logging/logger.ts';
 import type { ServerMessage } from '../packages/server/src/net/transport.ts';
 import type { IStores } from '../packages/server/src/persistence/stores.ts';
 // Every engine here is in memory: nothing reaches the project's own data/.
-import { makeSqliteStores } from '../storage/src/index.ts';
+import { makeSqliteStores } from '../packages/storage-sqlite/src/index.ts';
 import { MemoryTransport } from '../transports/memory/index.ts';
 import type { IMemoryClient } from '../transports/memory/index.ts';
 

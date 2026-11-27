@@ -18,7 +18,7 @@ import type {
 // Every engine here gets an in-memory database: isolation with nothing on
 // disk, the same way port: 0 gets an isolated port. Nothing here ever reaches
 // the project's own data/.
-import { makeSqliteStores } from '../storage/src/index.ts';
+import { makeSqliteStores } from '../packages/storage-sqlite/src/index.ts';
 import { MemoryTransport } from '../transports/memory/index.ts';
 import type { IMemoryClient } from '../transports/memory/index.ts';
 

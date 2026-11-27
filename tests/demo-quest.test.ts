@@ -14,7 +14,7 @@ import type { IStores } from '../packages/server/src/persistence/stores.ts';
 import { startFight } from '../game/behaviour/combat.ts';
 import { ROUND_PULSES } from '../game/behaviour/rhythm.ts';
 import world from '../game/world.ts';
-import { makeSqliteStores } from '../storage/src/index.ts';
+import { makeSqliteStores } from '../packages/storage-sqlite/src/index.ts';
 import { MemoryTransport } from '../transports/memory/index.ts';
 import type { IMemoryClient } from '../transports/memory/index.ts';
 

@@ -22,7 +22,7 @@ import type { ServerMessage } from '../packages/server/src/net/transport.ts';
 import { completesPeriod, TICK_PULSES } from '../game/behaviour/rhythm.ts';
 import { HEALTH_PER_TICK } from '../game/behaviour/vitals.ts';
 import world from '../game/world.ts';
-import { makeSqliteStores } from '../storage/src/index.ts';
+import { makeSqliteStores } from '../packages/storage-sqlite/src/index.ts';
 import { MemoryTransport } from '../transports/memory/index.ts';
 import type { IMemoryClient } from '../transports/memory/index.ts';
 import { createStubEngine } from './engine-stub.ts';

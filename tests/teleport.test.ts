@@ -15,7 +15,7 @@ import { io as ioClient } from 'socket.io-client';
 import { GameEngine } from '../packages/server/src/engine/GameEngine.ts';
 import type { ILogger } from '../packages/server/src/logging/logger.ts';
 import type { ServerMessage } from '../packages/server/src/net/transport.ts';
-import { makeSqliteStores } from '../storage/src/index.ts';
+import { makeSqliteStores } from '../packages/storage-sqlite/src/index.ts';
 import type { ITransport } from '../packages/server/src/net/transport.ts';
 import { MemoryTransport } from '../transports/memory/index.ts';
 import type { IMemoryClient } from '../transports/memory/index.ts';

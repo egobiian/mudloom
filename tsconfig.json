@@ -3,6 +3,7 @@
   "references": [
     { "path": "./packages/shared" },
     { "path": "./packages/server" },
+    { "path": "./packages/storage-sqlite" },
     { "path": "./packages/client" },
     { "path": "./packages/client/tsconfig.node.json" },
     { "path": "./game" }

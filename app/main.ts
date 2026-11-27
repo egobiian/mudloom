@@ -2,8 +2,8 @@ import { join } from 'node:path';
 
 import { consoleLogger, GameEngine } from '@mudloom/server';
 import type { CommandLimit } from '@mudloom/server';
+import { makeSqliteStores } from '@mudloom/storage-sqlite';
 
-import { makeSqliteStores } from '../storage/src/index.ts';
 import { SocketIOTransport } from '../transports/socketio/index.ts';
 
 // Anchored to the module, not the working directory: the latter changes with

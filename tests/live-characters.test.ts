@@ -24,7 +24,7 @@ import { MAX_JSON_BYTES } from '../packages/server/src/persistence/json-value.ts
 // with nothing on disk. The one test that restarts points both engines at a
 // file in its own temporary directory. Nothing here ever reaches the project's
 // own data/.
-import { makeSqliteStores } from '../storage/src/index.ts';
+import { makeSqliteStores } from '../packages/storage-sqlite/src/index.ts';
 import { MemoryTransport } from '../transports/memory/index.ts';
 import { SocketIOTransport } from '../transports/socketio/index.ts';
 import { TelnetTransport } from '../transports/telnet/index.ts';

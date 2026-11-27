@@ -22,7 +22,7 @@ import type { IPlayerStore, IStores } from '../packages/server/src/persistence/s
 // Every engine here gets an in-memory database unless it has to be restarted:
 // an in-memory database dies with the connection that opened it. Nothing here
 // ever reaches the project's own data/.
-import { makeSqliteStores } from '../storage/src/index.ts';
+import { makeSqliteStores } from '../packages/storage-sqlite/src/index.ts';
 import { MemoryTransport } from '../transports/memory/index.ts';
 import type { IMemoryClient } from '../transports/memory/index.ts';
 

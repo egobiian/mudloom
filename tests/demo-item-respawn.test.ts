@@ -14,7 +14,7 @@ import type { ServerMessage } from '../packages/server/src/net/transport.ts';
 import { RESTOCK_PULSES, respawnPulsesOf } from '../game/behaviour/item-respawn.ts';
 import rustySword from '../game/items/rusty-sword.ts';
 import world from '../game/world.ts';
-import { makeSqliteStores } from '../storage/src/index.ts';
+import { makeSqliteStores } from '../packages/storage-sqlite/src/index.ts';
 import { MemoryTransport } from '../transports/memory/index.ts';
 import type { IMemoryClient } from '../transports/memory/index.ts';
 

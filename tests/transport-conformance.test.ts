@@ -32,7 +32,7 @@ import type {
   ITransportHost,
   ServerMessage,
 } from '../packages/server/src/net/transport.ts';
-import { makeSqliteStores } from '../storage/src/index.ts';
+import { makeSqliteStores } from '../packages/storage-sqlite/src/index.ts';
 // The three implementations under test, each imported by its real .ts
 // extension for the same reason as every relative import above: this file
 // runs as authored, and tests/tsconfig.json allows the extension.

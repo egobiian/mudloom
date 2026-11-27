@@ -30,7 +30,7 @@ import type { ILogger } from '../packages/server/src/logging/logger.ts';
 // nothing on disk, no shared state between test files and no cleanup step, the
 // same way port: 0 gets an isolated port. Nothing here ever reaches the
 // project's own data/.
-import { makeSqliteStores } from '../storage/src/index.ts';
+import { makeSqliteStores } from '../packages/storage-sqlite/src/index.ts';
 
 // The transport this suite's "say over the wire" block opens sockets
 // through. Imported by its real .ts extension, the same reasoning as every

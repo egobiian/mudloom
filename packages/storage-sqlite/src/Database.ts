@@ -5,7 +5,7 @@ import type { StatementSync } from 'node:sqlite';
 
 import type { ILogger } from '@mudloom/server';
 
-import { MIGRATIONS } from './migrations.ts';
+import { MIGRATIONS } from './migrations.js';
 
 // The path that means no file at all: a database that lives as long as the
 // connection and touches no disk.

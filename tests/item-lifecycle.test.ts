@@ -15,7 +15,7 @@ import type { ServerMessage } from '../packages/server/src/net/transport.ts';
 import type { IItemStore, IStoredItem, IStores } from '../packages/server/src/persistence/stores.ts';
 // In-memory by default; the restart and seeding tests use a file in a temp
 // directory instead. Nothing here ever reaches the project's own data/.
-import { makeSqliteStores } from '../storage/src/index.ts';
+import { makeSqliteStores } from '../packages/storage-sqlite/src/index.ts';
 import { MemoryTransport } from '../transports/memory/index.ts';
 import type { IMemoryClient } from '../transports/memory/index.ts';
 

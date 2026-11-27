@@ -20,7 +20,7 @@ import type { IPlayerStore } from '../packages/server/src/persistence/stores.ts'
 import { WorldManager } from '../packages/server/src/world/WorldManager.ts';
 // The stores every engine below is handed. Nothing here ever reaches the
 // project's own data/.
-import { makeSqliteStores } from '../storage/src/index.ts';
+import { makeSqliteStores } from '../packages/storage-sqlite/src/index.ts';
 // The transport the one describe block below that opens a socket needs.
 // Imported by its real .ts extension, the same reasoning as every relative
 // import above: this file runs as authored, and tests/tsconfig.json allows

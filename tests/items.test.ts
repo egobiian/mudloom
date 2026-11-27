@@ -20,7 +20,7 @@ import type { IStoredItem } from '../packages/server/src/persistence/stores.ts';
 // restart tests below, which need a file to survive the second GameEngine
 // they build — the one exception the isolation rule itself names. Nothing
 // here ever reaches the project's own data/.
-import { makeSqliteStores } from '../storage/src/index.ts';
+import { makeSqliteStores } from '../packages/storage-sqlite/src/index.ts';
 
 // The one transport this file drives, the same reasoning
 // tests/memory-transport-session.test.ts gives for its own import: connect()

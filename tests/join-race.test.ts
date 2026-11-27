@@ -19,7 +19,7 @@ import type { IPlayerStore, IStores } from '../packages/server/src/persistence/s
 // nothing on disk, no shared state between test files and no cleanup step, the
 // same way port: 0 gets an isolated port. Nothing here ever reaches the
 // project's own data/.
-import { makeSqliteStores } from '../storage/src/index.ts';
+import { makeSqliteStores } from '../packages/storage-sqlite/src/index.ts';
 
 // The one transport this file drives, the same reasoning
 // tests/memory-transport-session.test.ts gives for its own import: connect()

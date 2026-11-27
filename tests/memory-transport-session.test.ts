@@ -23,7 +23,7 @@ import type { ServerMessage } from '../packages/server/src/net/transport.ts';
 // nothing on disk, no shared state between test files and no cleanup step, the
 // same way port: 0 gets an isolated port. Nothing here ever reaches the
 // project's own data/.
-import { makeSqliteStores } from '../storage/src/index.ts';
+import { makeSqliteStores } from '../packages/storage-sqlite/src/index.ts';
 
 // The one transport this file drives, and the only thing it has in common
 // with the suites beside it that open a real one: the interface. connect()
