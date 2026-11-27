@@ -9,6 +9,7 @@
     { "path": "./packages/transport-telnet" },
     { "path": "./packages/client" },
     { "path": "./packages/client/tsconfig.node.json" },
+    { "path": "./packages/client/tsconfig.lib.json" },
     { "path": "./game" }
   ]
 }
