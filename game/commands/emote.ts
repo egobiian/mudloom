@@ -6,6 +6,7 @@ const emote: ICommandDef = {
   name: 'emote',
   description: 'Act out something in your own words, for the room to see.',
   usage: 'emote <action>',
+  category: 'Social',
   execute(playerId, args, engine) {
     const player = engine.getPlayer(playerId);
 

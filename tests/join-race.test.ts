@@ -120,6 +120,7 @@ function withGatedFindByUsername(stores: IStores, gate: Deferred): IStores {
     touch: (playerId) => stores.players.touch(playerId),
     listValues: () => stores.players.listValues(),
     setValue: (playerId, key, value) => stores.players.setValue(playerId, key, value),
+    delete: (playerId) => stores.players.delete(playerId),
   };
 
   return {

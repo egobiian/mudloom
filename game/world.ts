@@ -12,7 +12,15 @@ import {
   runDueReturns,
   settleRecoveries,
 } from './behaviour/combat.ts';
+import { settleGold } from './behaviour/economy.ts';
+import { restockFloors } from './behaviour/item-respawn.ts';
 import { sweepExpiredLoot } from './behaviour/loot.ts';
+import {
+  freshVitals,
+  levelFor,
+  publishStats,
+  settleExperience,
+} from './behaviour/progression.ts';
 import {
   announceDeparture,
   forgetInvitations,
@@ -21,14 +29,7 @@ import {
   sweepLapsedInvitations,
 } from './behaviour/party.ts';
 import { completesPeriod, ROUND_PULSES, TICK_PULSES } from './behaviour/rhythm.ts';
-import {
-  HEALTH_PER_TICK,
-  publishVitals,
-  readVitals,
-  STARTING_HEALTH,
-  STARTING_MAX_HEALTH,
-  writeVitals,
-} from './behaviour/vitals.ts';
+import { HEALTH_PER_TICK, readVitals, writeVitals } from './behaviour/vitals.ts';
 import type { Vitals } from './behaviour/vitals.ts';
 
 // What this world does about its people as a whole, as opposed to what one room
@@ -93,7 +94,7 @@ function stepAfterPublish(playerId: string, result: SetStatsResult): VitalsStep 
       // the two have drifted apart, which is a mistake in this world's code.
       return {
         status: 'faulty',
-        message: `Could not publish vitals for ${playerId}: ${result.status}`,
+        message: `Could not publish stats for ${playerId}: ${result.status}`,
       };
 
     default: {
@@ -107,20 +108,82 @@ function stepAfterPublish(playerId: string, result: SetStatsResult): VitalsStep 
   }
 }
 
+// What this player has earned on entering, and whether finding out cost them an
+// unreadable record, or undefined if they left first. A fault is thrown, as
+// settleVitals throws one, since a join has one player and nothing to hold it for.
+function enterExperience(
+  playerId: string,
+  engine: IEngineAPI,
+): { experience: number; replaced: boolean } | undefined {
+  const result = settleExperience(playerId, engine);
+
+  switch (result.status) {
+    case 'settled':
+      return { experience: result.experience, replaced: false };
+
+    case 'replaced':
+      return { experience: result.experience, replaced: true };
+
+    case 'gone':
+      return undefined;
+
+    case 'faulty':
+      throw new Error(result.message);
+
+    default: {
+      const unreported: never = result;
+      throw new Error(`Unhandled experience result: ${JSON.stringify(unreported)}`);
+    }
+  }
+}
+
+// The gold this player enters with, in enterExperience's shape and for its
+// reasons: whether settling it cost them an unreadable record, or undefined if
+// they left first, with a fault thrown at once.
+function enterGold(
+  playerId: string,
+  engine: IEngineAPI,
+): { gold: number; replaced: boolean } | undefined {
+  const result = settleGold(playerId, engine);
+
+  switch (result.status) {
+    case 'settled':
+      return { gold: result.gold, replaced: false };
+
+    case 'replaced':
+      return { gold: result.gold, replaced: true };
+
+    case 'gone':
+      return undefined;
+
+    case 'faulty':
+      throw new Error(result.message);
+
+    default: {
+      const unreported: never = result;
+      throw new Error(`Unhandled gold result: ${JSON.stringify(unreported)}`);
+    }
+  }
+}
+
 // The vitals this player enters with, or undefined if they left before any could
 // be settled. A returning player keeps what is stored, wounds included, because
-// logging out is not a way to heal. Anything else gets the starting values: a
-// newcomer has nothing stored, and a value the guard refuses is no use to anyone,
-// so replacing it is what lets that player carry on instead of having no health
-// for as long as the bad row survives.
-function settleVitals(playerId: string, engine: IEngineAPI): Vitals | undefined {
+// logging out is not a way to heal. Anything else gets a fresh body: a newcomer
+// has nothing stored, and a value the guard refuses is no use to anyone, so
+// replacing it is what lets that player carry on instead of having no health for
+// as long as the bad row survives.
+//
+// Fresh at the level they have earned, which for a newcomer is the starting
+// values. A replaced body is the one place a ceiling is set without a level-up
+// to raise it, so it is set to what the level-ups so far would have made it.
+function settleVitals(playerId: string, level: number, engine: IEngineAPI): Vitals | undefined {
   const stored = readVitals(playerId, engine);
 
   if (stored !== undefined) {
     return stored;
   }
 
-  const fresh: Vitals = { health: STARTING_HEALTH, maxHealth: STARTING_MAX_HEALTH };
+  const fresh = freshVitals(level);
   const step = stepAfterWrite(playerId, writeVitals(playerId, fresh, engine));
 
   if (step.status === 'faulty') {
@@ -159,7 +222,7 @@ function regenerate(playerId: string, engine: IEngineAPI): VitalsStep {
     return written;
   }
 
-  return stepAfterPublish(playerId, publishVitals(playerId, healed, engine));
+  return stepAfterPublish(playerId, publishStats(playerId, engine));
 }
 
 // Silent: the health bar moving is the whole of what a player needs to see,
@@ -204,19 +267,49 @@ const world: IWorldDef = {
     // it already, but a stopping engine can clear a session without running one.
     endFight(playerId, engine);
 
-    const vitals = settleVitals(playerId, engine);
+    // Experience before the body, because a body made fresh is made at the level
+    // the experience says.
+    const earned = enterExperience(playerId, engine);
+
+    if (earned === undefined) {
+      return;
+    }
+
+    const vitals = settleVitals(playerId, levelFor(earned.experience), engine);
 
     if (vitals === undefined) {
       return;
     }
 
-    const step = stepAfterPublish(playerId, publishVitals(playerId, vitals, engine));
+    // Before the publish, so the list a player first sees carries a purse that
+    // has been settled.
+    const purse = enterGold(playerId, engine);
+
+    if (purse === undefined) {
+      return;
+    }
+
+    const step = stepAfterPublish(playerId, publishStats(playerId, engine));
 
     if (step.status === 'faulty') {
       throw new Error(step.message);
     }
 
     resumeRecovery(playerId, engine);
+
+    // Raised last, once the player is wholly set up, so a replaced record costs
+    // them nothing more than the record and the engine's hook containment still
+    // logs it with the hook's name. A body replaced at the join goes unreported
+    // because a body mends; experience and gold lost do not come back by
+    // themselves. Both in the one throw, so losing one hides nothing of the other.
+    const replaced = [
+      ...(earned.replaced ? [`Replaced unreadable experience for ${playerId} with 0`] : []),
+      ...(purse.replaced ? [`Replaced unreadable gold for ${playerId} with 0`] : []),
+    ];
+
+    if (replaced.length > 0) {
+      throw new Error(replaced.join('; '));
+    }
   },
 
   // The session is over, so whatever it was fighting stops being fought by it,
@@ -279,6 +372,16 @@ const world: IWorldDef = {
 
     if (returnFailure !== undefined) {
       failures.push(returnFailure);
+    }
+
+    // Every pulse as well, for the same reason, and its own attempt so a floor
+    // that fails to restock costs no creature its return. Where it falls against
+    // the loot sweep makes no difference: the sweep never touches what this puts
+    // down, and what the sweep clears is loot, which this never counts.
+    const restockFailure = attempt(() => restockFloors(pulse, engine));
+
+    if (restockFailure !== undefined) {
+      failures.push(restockFailure);
     }
 
     // Healing before blows, so that somebody defeated on a beat both periods

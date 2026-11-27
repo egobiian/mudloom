@@ -21,9 +21,26 @@ const MAX_USERNAME_LENGTH = 20;
 // or a client that is not one.
 const MAX_COMMAND_LENGTH = 2048;
 
-// Unicode's own definition of a control character — C0, C1 and DEL. Spelling the
-// ranges out by hand is how one of them gets missed.
-const CONTROL_CHARACTERS = /\p{Cc}/u;
+// The Unicode controls that force a direction on the text around them: the
+// embeddings and overrides, U+202A to U+202E, and the isolates, U+2066 to
+// U+2069. They are invisible, and one typed into a line of chat makes the line
+// read as something its author never wrote — a sentence reversed, or another
+// player's name in front of words that are not theirs — in a browser as much
+// as on a terminal. Taken out of every line before it is parsed, so no command
+// the world authored is ever handed one, whatever transport carried it.
+//
+// Only these nine. Text that runs right to left needs none of them: the letters
+// carry their own direction, and the marks that nudge it (U+200E, U+200F,
+// U+061C) are left alone, since they reorder nothing they are not next to.
+const DIRECTION_CONTROLS = /[\u202a-\u202e\u2066-\u2069]/g;
+
+// What a username may be made of: the ASCII letters and digits, nothing else.
+// A list of what is allowed rather than of what is not, because the dangerous
+// characters are the ones nobody thinks to list — a zero-width space, a
+// right-to-left override, a Cyrillic letter drawn exactly like a Latin one —
+// and each of them lets one name pass for another on everybody's screen. No
+// spaces either, so a name is always one word wherever a command reads one.
+const USERNAME_CHARACTERS = /^[A-Za-z0-9]+$/;
 
 // How many command lines one session may send in how many pulses. Server-owned,
 // so it stays out of @mudloom/shared: a client is told it is going too fast, not
@@ -45,10 +62,11 @@ export interface ConnectionHandlerOptions {
   // The record behind a name, which is the session's own business: this class
   // is what decides whether somebody may come in, and with persistence that
   // question is answered by a row rather than by an index in memory. The store
-  // and not the engine that holds it — four of the seven methods are called
+  // and not the engine that holds it — four of the eight methods are called
   // from here: findByUsername, create, touch, and setRoom for a stored room the
-  // world has lost. The other three belong to the moments the engine owns, a
-  // load and a value being written, as a move is when it calls setRoom too.
+  // world has lost. The other four belong to the moments the engine owns — a
+  // load, a value being written and a player forgotten on leaving — as a move
+  // is when it calls setRoom too.
   players: IPlayerStore;
   // Where a write goes when there is no promise for the caller to await. The
   // teardown below is one of those: whether a transport's disconnected() or the
@@ -125,6 +143,21 @@ export interface ConnectionHandlerOptions {
   // to say "no limit" rather than forget to pass one: undefined is no limit at
   // all, and every line goes through.
   commandLimit: CommandLimit | undefined;
+  // The most players the game holds at once, already validated by the engine
+  // that owns the option. Required and possibly undefined for the reason the
+  // command limit is: undefined is no limit, said rather than forgotten.
+  maxPlayers: number | undefined;
+  // Whether loadWorld() has finished. The transports may be listening before it
+  // has — start() before loadWorld() is a supported order — and a join seated
+  // into a half-loaded world could have its player values cleared by the load
+  // still running, or meet a room whose characters are not in it yet.
+  worldReady: () => boolean;
+  // The engine letting go of a player whose session has ended, when it was
+  // built to forget players on leave; undefined keeps them, which is the
+  // default. A callback for the reason the inventory ones are: what is let go
+  // lives on the engine. The promise settles once the stored row is gone and
+  // never rejects.
+  forgetPlayer: ((player: Player) => Promise<void>) | undefined;
 }
 
 // The session lifecycle: who is connected, who they are, and where they stand.
@@ -150,6 +183,9 @@ export class ConnectionHandler {
   private readonly reconnectGracePulses: number;
   private readonly currentPulse: () => number;
   private readonly commandLimit: CommandLimit | undefined;
+  private readonly maxPlayers: number | undefined;
+  private readonly worldReady: () => boolean;
+  private readonly forgetPlayer: ((player: Player) => Promise<void>) | undefined;
   // Three views of the players in the world, each answering a question the
   // others cannot. The connection is the teardown key, player.id is what the
   // engine sends to, and the folded name is what answers `name-taken` and what
@@ -189,6 +225,11 @@ export class ConnectionHandler {
   // neither can outlive the attempt it belongs to.
   private readonly joiningConnections = new Set<IPlayerConnection>();
   private readonly diedJoining = new Set<IPlayerConnection>();
+  // The names whose player has just been forgotten, with the delete still in
+  // the write queue. A join under one of them waits for it, so it creates a new
+  // player instead of finding the row that is about to go. Folded, like every
+  // name index here.
+  private readonly forgetting = new Map<string, Promise<void>>();
   // The sessions waiting for their player to come back, by player id, with the
   // pulse at which the wait is over. A number rather than a countdown, so that a
   // pulse costs one comparison per entry and writes nothing. A player is in here
@@ -243,6 +284,9 @@ export class ConnectionHandler {
     this.reconnectGracePulses = options.reconnectGracePulses;
     this.currentPulse = options.currentPulse;
     this.commandLimit = options.commandLimit;
+    this.maxPlayers = options.maxPlayers;
+    this.worldReady = options.worldReady;
+    this.forgetPlayer = options.forgetPlayer;
   }
 
   // One of the two doors a transport knocks on, and everything a client can say
@@ -263,7 +307,7 @@ export class ConnectionHandler {
         // try/catch to do: an async method whose body throws before its first
         // await rejects the promise rather than throwing out of the call, so
         // both failures arrive here.
-        void this.join(connection, message.username, message.resumeId).catch((error: unknown) => {
+        void this.join(connection, message.username).catch((error: unknown) => {
           this.logger.error('Join failed', {
             connection: connection.id,
             error: messageOf(error),
@@ -553,6 +597,13 @@ export class ConnectionHandler {
   clear(): void {
     for (const player of this.byPlayerId.values()) {
       this.roomOf(player)?.removePlayer(player.id);
+      // A player this engine forgets is forgotten here too: whoever a
+      // transport failed to report is leaving with the run, and keeping them
+      // would leave behind exactly what the option exists not to.
+      if (this.forgetPlayer !== undefined) {
+        void this.forgetPlayer(player);
+        continue;
+      }
       // The one piece of a session that outlives the run it belongs to: what
       // this player carries mirrors rows that still name them, so it survives
       // the stop the way the rooms' floors do — in the engine's keeping,
@@ -578,6 +629,7 @@ export class ConnectionHandler {
     this.joining.clear();
     this.joiningConnections.clear();
     this.diedJoining.clear();
+    this.forgetting.clear();
   }
 
   // Asynchronous because the answer is in the store: whether this name has ever
@@ -594,11 +646,7 @@ export class ConnectionHandler {
   // it first, and afterwards to whoever types it. Authentication is what adds a
   // credential, alongside the account row that would let one person own several
   // characters.
-  private async join(
-    connection: IPlayerConnection,
-    raw: string,
-    resumeId: string | undefined,
-  ): Promise<void> {
+  private async join(connection: IPlayerConnection, raw: string): Promise<void> {
     // A second join on one connection would leave the first player indexed and
     // unreachable. There is no rejection reason for it and none should be
     // invented: JoinRejection is for what a player can act on, and this is a
@@ -609,6 +657,15 @@ export class ConnectionHandler {
     // slipping through the gap would seat two players behind one socket.
     if (this.byConnection.has(connection) || this.joiningConnections.has(connection)) {
       this.logger.warn('Ignoring a second join on one connection', { connection: connection.id });
+      return;
+    }
+
+    // Before the name is even read: until the world has loaded there is no
+    // answer about a name worth giving, and the same join a moment later is
+    // the one that will be judged. Refused rather than queued, so a load that
+    // never finishes leaves no join waiting on it forever.
+    if (!this.worldReady()) {
+      this.reject(connection, { reason: 'not-ready' });
       return;
     }
 
@@ -623,22 +680,21 @@ export class ConnectionHandler {
     const folded = username.toLowerCase();
     const holder = this.byFoldedName.get(folded);
     if (holder !== undefined) {
-      // Two ways back into a session. A matching resumeId reclaims one whose old
-      // connection may not have died yet. A hold needs no id at all, because a
-      // page reload loses it and telnet never sends one. That grants nothing
-      // new: identity is the username alone, and typing a name already claims
-      // that player whenever they are offline, which is what a held player is
-      // about to be.
-      if (resumeId === holder.id || this.held.has(holder.id)) {
+      // One way back into a session: a hold, which has no connection left to
+      // collide with. That grants nothing new: identity is the username alone,
+      // and typing a name already claims that player whenever they are offline,
+      // which is what a held player is about to be.
+      if (this.held.has(holder.id)) {
         this.takeOver(holder, connection);
         return;
       }
 
-      // name-taken, and what it now means is that this player is already
-      // playing on a live connection and this join did not present their id —
-      // not that somebody else is using the name. One session per player: the
-      // second one would be the same character in two places, each walking out
-      // from under the other.
+      // name-taken for a session that is still connected, whoever is asking.
+      // The engine cannot tell the same person reconnecting from anybody else
+      // who typed the name, and nothing a client sends can prove it, so a live
+      // session is never displaced: it ends when its own connection does. One
+      // session per player besides: the second would be the same character in
+      // two places, each walking out from under the other.
       this.reject(connection, { reason: 'name-taken' });
       return;
     }
@@ -651,6 +707,22 @@ export class ConnectionHandler {
     // of being told plainly that it is already playing.
     if (this.joining.has(folded)) {
       this.reject(connection, { reason: 'name-taken' });
+      return;
+    }
+
+    // After every answer about the name, so a name in use is told so even in a
+    // full game, and after the hold above, since coming back to a session takes
+    // no new place: a held player is already counted here. The joins still
+    // waiting on the store are counted with the players already seated, or as
+    // many of them as arrived in one turn would all read the same count and
+    // all be let in. One of those that fails gives its place back in the
+    // finally below, having refused nobody but the joins that arrived while it
+    // was pending.
+    if (
+      this.maxPlayers !== undefined &&
+      this.byPlayerId.size + this.joining.size >= this.maxPlayers
+    ) {
+      this.reject(connection, { reason: 'full' });
       return;
     }
 
@@ -682,6 +754,15 @@ export class ConnectionHandler {
     // with nowhere to begin throws here rather than after a row has been
     // created for somebody who was never let in.
     const startRoom = this.world.getStartRoom();
+
+    // A player forgotten a moment ago under this name may still have their row
+    // in the store, with the delete waiting its turn in the queue. Found now, it
+    // would bring back a character whose items and values are already gone, so
+    // the join waits for the delete and then finds nobody.
+    const forgotten = this.forgetting.get(folded);
+    if (forgotten !== undefined) {
+      await forgotten;
+    }
 
     const found = await this.players.findByUsername(username);
 
@@ -904,10 +985,10 @@ export class ConnectionHandler {
       return undefined;
     }
 
-    if (CONTROL_CHARACTERS.test(username)) {
+    if (!USERNAME_CHARACTERS.test(username)) {
       this.reject(connection, {
         reason: 'invalid-name',
-        detail: 'A username cannot contain control characters.',
+        detail: 'A username can only use the letters A to Z and the digits 0 to 9, with no spaces.',
       });
       return undefined;
     }
@@ -915,47 +996,20 @@ export class ConnectionHandler {
     return username;
   }
 
-  // A reconnecting player reclaiming their own session, whether its old
-  // connection is still open or it was being held after losing one. For the room
-  // nothing happened, so it is told nothing: no room:playerLeft, no
-  // room:playerJoined and no onLeave either — a player who never left is not one
-  // the room says goodbye to.
+  // A player reclaiming a session that was being held after its connection
+  // dropped. For the room nothing happened, so it is told nothing: no
+  // room:playerLeft, no room:playerJoined and no onLeave either — a player who
+  // never left is not one the room says goodbye to.
   private takeOver(player: Player, connection: IPlayerConnection): void {
-    // Both before anything can fail or re-enter. The hold is over because the
-    // player is back. The mark goes too because a transport may report a close
-    // on a later turn: a reconnection landing after `quit` has rescued this
-    // session, and a mark left on it would end it at its next network failure
-    // instead of holding it.
-    const wasHeld = this.held.delete(player.id);
-    this.ending.delete(player);
+    // Before anything can fail or re-enter: the hold is over because the player
+    // is back.
+    this.held.delete(player.id);
 
-    const previous = player.connection;
-
-    // Dropped from the connection index before the old one is closed, and that
-    // order is the whole trick: disconnected() keys off this index, so once the
-    // entry is gone the teardown it would otherwise run finds nothing.
-    // Reversed, the reconnection tears down the session it came to rescue.
-    this.byConnection.delete(previous);
-
-    // Not for a held player, whose old connection has already reported its death
-    // and has nothing left to close. The reconnection may have arrived over the
-    // very wire that connection used, and closing it could cut the session this
-    // call is in the middle of rescuing.
-    if (!wasHeld) {
-      // Contained, because the player has already left the connection index: a
-      // throw here would strand them with no connection and no hold, so nothing
-      // could ever end the session and the name would stay taken.
-      try {
-        previous.close();
-      } catch (error) {
-        this.logger.error('The previous connection could not be closed on a takeover', {
-          player: player.username,
-          connection: previous.id,
-          error: messageOf(error),
-        });
-      }
-    }
-
+    // The old connection is left alone. It already reported its death, which is
+    // what started the hold, and it left the connection index then, so there is
+    // nothing to close and no teardown it could still trigger. The reconnection
+    // may even have arrived over the very wire it used, and closing it could
+    // cut the session this call is rescuing.
     player.attach(connection);
     this.byConnection.set(connection, player);
 
@@ -1053,10 +1107,14 @@ export class ConnectionHandler {
       return;
     }
 
-    // Handed over as typed, whitespace and all. The parser already reads a blank
-    // line as a player pressing Enter and answers nothing; a second rule about
-    // it here is the one that goes stale when that one changes.
-    this.onCommand(player.id, input);
+    // Handed over as typed, whitespace and all, less the direction controls.
+    // Those are taken out rather than refused: they are invisible, so the line
+    // without them is the line the player saw themselves type, and nothing they
+    // meant is cut. After the length check, which measures what arrived. The
+    // parser already reads a blank line as a player pressing Enter and answers
+    // nothing; a second rule about it here is the one that goes stale when that
+    // one changes.
+    this.onCommand(player.id, input.replace(DIRECTION_CONTROLS, ''));
   }
 
   // Whether this line falls inside the session's allowance, counting it if it
@@ -1244,6 +1302,23 @@ export class ConnectionHandler {
     this.byConnection.delete(connection);
     this.byPlayerId.delete(player.id);
     this.byFoldedName.delete(player.username.toLowerCase());
+
+    // An engine that forgets players lets this one go here, after both leave
+    // hooks and every index, in place of all three steps below: there is no
+    // inventory to keep, no value worth saving and no row left to touch. The
+    // pending delete is recorded under the name so a join for it waits.
+    if (this.forgetPlayer !== undefined) {
+      const folded = player.username.toLowerCase();
+      const forgotten = this.forgetPlayer(player);
+      this.forgetting.set(folded, forgotten);
+      void forgotten.then(() => {
+        if (this.forgetting.get(folded) === forgotten) {
+          this.forgetting.delete(folded);
+        }
+      });
+      this.logger.info('Player left and was forgotten', { player: player.username });
+      return;
+    }
 
     // After the leave hooks above, which still read a carried inventory, and
     // before the Player object goes out of reach with the indexes: the items

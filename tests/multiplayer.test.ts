@@ -353,6 +353,34 @@ describe('multiplayer', () => {
       expect(rejection.reason).toBe('invalid-name');
     });
 
+    // Every character outside A-Z, a-z and 0-9 is refused, and these are the
+    // ones the rule exists for: each lets one name pass for another on screen.
+    // Built from code points rather than typed, so the source carries no
+    // invisible or look-alike character of its own.
+    it.each([
+      ['a space', 'Pell Marsh'],
+      ['a zero-width space', `Ana${String.fromCodePoint(0x200b)}`],
+      ['a right-to-left override', `${String.fromCodePoint(0x202e)}anA`],
+      ['a Cyrillic letter drawn like a Latin one', `${String.fromCodePoint(0x0410)}na`],
+      ['an accented letter', `In${String.fromCodePoint(0x00ed)}go`],
+      ['punctuation', 'O_Brien'],
+    ])('rejects a username containing %s with invalid-name, naming the rule', async (_label, username) => {
+      const socket = await openClient();
+      const rejection = await joinAndExpectRejection(socket, { username, protocol: PROTOCOL_VERSION });
+
+      expect(rejection).toEqual({
+        reason: 'invalid-name',
+        detail: 'A username can only use the letters A to Z and the digits 0 to 9, with no spaces.',
+      });
+    });
+
+    it('accepts ASCII letters and digits, trimming the space around them', async () => {
+      const socket = await openClient();
+      const welcome = await joinAndExpectWelcome(socket, { username: '  Ada42  ', protocol: PROTOCOL_VERSION });
+
+      expect(welcome.room.players.map((player) => player.username)).toContain('Ada42');
+    });
+
     it('rejects a username that is not a string at all with invalid-name', async () => {
       const socket = await openClient();
       const rejection = await joinAndExpectRejection(socket, {
@@ -422,10 +450,10 @@ describe('multiplayer', () => {
   });
 
   describe('session takeover', () => {
-    it('a correct resumeId takes over the session: same playerId, old socket closed, room told nothing', async () => {
+    it('answers name-taken to a join for a live name, even one carrying the holder\'s player id, and leaves the session undisturbed', async () => {
       const original = await openClient();
       const originalWelcome = await joinAndExpectWelcome(original, {
-        username: 'Resumer',
+        username: 'Holder',
         protocol: PROTOCOL_VERSION,
       });
 
@@ -437,85 +465,56 @@ describe('multiplayer', () => {
 
       // Recorded rather than asserted against a single expected count,
       // because the room already holds occupants from earlier tests in
-      // this file: what matters is that a takeover adds nothing to it.
+      // this file: what matters is that a refused join adds nothing to it.
       const bystanderEvents: string[] = [];
       bystander.on('room:playerJoined', () => bystanderEvents.push('room:playerJoined'));
       bystander.on('room:playerLeft', () => bystanderEvents.push('room:playerLeft'));
 
-      const originalClosed = new Promise<void>((resolve) => {
-        original.once('disconnect', () => resolve());
+      let originalDisconnected = false;
+      original.once('disconnect', () => {
+        originalDisconnected = true;
       });
+      const originalOutputs: string[] = [];
+      original.on('game:output', (payload: { content: string }) => originalOutputs.push(payload.content));
 
-      const resumer = await openClient();
-      const resumeWelcome = await joinAndExpectWelcome(resumer, {
-        username: 'Resumer',
+      // An extra field the contract no longer has: the id is public, and it
+      // must buy nothing. The transport drops it, and the name is simply taken.
+      const impostor = await openClient();
+      const rejection = await joinAndExpectRejection(impostor, {
+        username: 'Holder',
         protocol: PROTOCOL_VERSION,
         resumeId: originalWelcome.playerId,
       });
-      await originalClosed;
-
-      expect(resumeWelcome.playerId).toBe(originalWelcome.playerId);
-      expect(original.connected).toBe(false);
+      expect(rejection.reason).toBe('name-taken');
 
       // The flush: once the bystander has seen the event this join must
-      // produce, any event the takeover itself should have produced — and
-      // did not — has already failed to arrive. That turns "still zero
-      // recorded events" into a fact instead of a race against a timeout.
+      // produce, any event the refused join itself should have produced — and
+      // did not — has already failed to arrive.
       const sawFlush = new Promise<void>((resolve) => {
         bystander.on('room:playerJoined', (payload: PlayerNotification) => {
-          if (payload.player.username === 'TakeoverFlush') {
+          if (payload.player.username === 'RefusalFlush') {
             resolve();
           }
         });
       });
       const flusher = await openClient();
       await joinAndExpectWelcome(flusher, {
-        username: 'TakeoverFlush',
+        username: 'RefusalFlush',
         protocol: PROTOCOL_VERSION,
       });
       await sawFlush;
 
       expect(bystanderEvents).toEqual(['room:playerJoined']);
-    });
+      expect(original.connected).toBe(true);
+      expect(originalDisconnected).toBe(false);
 
-    it('ignores a resumeId that belongs to a different player, still answering name-taken', async () => {
-      const holder = await openClient();
-      await joinAndExpectWelcome(holder, {
-        username: 'ResumeHolderA',
-        protocol: PROTOCOL_VERSION,
+      // The same socket still reaches its player.
+      const heard = new Promise<void>((resolve) => {
+        original.on('game:output', () => resolve());
       });
-
-      const other = await openClient();
-      const otherWelcome = await joinAndExpectWelcome(other, {
-        username: 'ResumeOtherA',
-        protocol: PROTOCOL_VERSION,
-      });
-
-      const impostor = await openClient();
-      const rejection = await joinAndExpectRejection(impostor, {
-        username: 'ResumeHolderA',
-        protocol: PROTOCOL_VERSION,
-        resumeId: otherWelcome.playerId,
-      });
-
-      expect(rejection.reason).toBe('name-taken');
-    });
-
-    it('ignores a resumeId that matches no player at all, still answering name-taken', async () => {
-      const holder = await openClient();
-      await joinAndExpectWelcome(holder, {
-        username: 'ResumeHolderB',
-        protocol: PROTOCOL_VERSION,
-      });
-
-      const impostor = await openClient();
-      const rejection = await joinAndExpectRejection(impostor, {
-        username: 'ResumeHolderB',
-        protocol: PROTOCOL_VERSION,
-        resumeId: 'no-such-player-id',
-      });
-
-      expect(rejection.reason).toBe('name-taken');
+      original.emit('player:command', { input: 'look' });
+      await heard;
+      expect(originalOutputs.length).toBeGreaterThan(0);
     });
   });
 

@@ -177,15 +177,15 @@ describe('tell', () => {
     expect(beaSees()).toEqual([{ type: 'dialogue', content: 'Ada tells you: hi there' }]);
   });
 
-  it('reaches a username with a space by its first word', async () => {
+  it('reaches a player by a unique start of their name', async () => {
     const running = await start();
     const ada = await running.join('Ada');
-    const pell = await running.join('Pell Marsh');
+    const pell = await running.join('Pellmarsh');
     const pellSees = watch(pell);
 
     const sent = await answerTo(ada, 'tell pell hello');
 
-    expect(sent).toEqual([{ type: 'dialogue', content: 'You tell Pell Marsh: hello' }]);
+    expect(sent).toEqual([{ type: 'dialogue', content: 'You tell Pellmarsh: hello' }]);
     expect(pellSees()).toEqual([{ type: 'dialogue', content: 'Ada tells you: hello' }]);
   });
 

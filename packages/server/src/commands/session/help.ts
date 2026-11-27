@@ -45,46 +45,122 @@ export function createHelp(registry: CommandRegistry): ICommandDef {
   };
 }
 
-// One output, two groups, one grammar. The player is not being told which hand
-// wrote a verb — they cannot act on that and it is not theirs to care about. The grouping is orientation only, which is why both
-// groups print the identical line and share one name column: lined up, the two
-// halves read as one list with a heading in the middle rather than as two kinds
-// of command.
+// A text table, one section per category, so it reads the same in a monospace
+// log and over telnet: no markup, nothing but spaces and line breaks.
+//
+// The engine's own commands are always the first section, "Session". Then the
+// world's categories, each placed where its first command sits in the
+// registry's world order. Then whatever the world left uncategorised, under
+// "Other". Every section prints the identical row — usage, then description —
+// and they share one usage column, so the descriptions start in the same column
+// from the first heading to the last and the table reads as one list cut by
+// headings rather than as several lists of different kinds.
+//
+// Provenance decides the first section and a declared category decides the
+// rest, and the two never merge. A world category that happens to be called
+// 'Session' is still the world's own section: folding it into the engine's
+// would let a field the world sets reach into the half of the listing it does
+// not own, which is the claim the registry exists to disbelieve.
 function listing(registry: CommandRegistry): string {
-  const session = registry.getSession();
-  const world = registry.getWorld();
-  const width = nameWidth([...session, ...world]);
+  const sections = sectionsOf(registry);
+  const usageWidth = widest(sections.flatMap((section) => section.commands.map(usageOf)));
+
+  // Two spaces of indent and two between the columns, and no wrapping: a line
+  // broken at some guessed width would break again at the client's real one,
+  // and a description continued under its own usage column reads as a row.
+  const tables = sections.map((section) => ({
+    heading: section.title.toUpperCase(),
+    rows: section.commands.map(
+      (command) => `  ${usageOf(command).padEnd(usageWidth)}  ${command.description}`,
+    ),
+  }));
+
+  // As wide as the widest line in the table, heading or row, and the same
+  // under every heading: a rule that stopped short of its own rows would read
+  // as a heading over part of a section.
+  const ruleWidth = widest(tables.flatMap((table) => [table.heading, ...table.rows]));
   const lines: string[] = [];
 
-  // Registration order within a group, which is the order the registry already
-  // holds: the engine's three as the constructor names them, the world's as the
-  // loader read them, sorted by filename. Re-sorting here would put a world's
-  // commands in an order its own directory does not have.
-  for (const group of [
-    { title: 'Session', commands: session },
-    { title: 'World', commands: world },
-  ]) {
-    // A world that has authored nothing yet gets no empty heading. Both groups
-    // cannot be empty at once: this command is in one of them, or a world
-    // command replaced it and this code is not the one running.
-    if (group.commands.length === 0) {
-      continue;
-    }
-
+  for (const table of tables) {
     if (lines.length > 0) {
       lines.push('');
     }
 
-    lines.push(`${group.title}:`);
-
-    for (const command of group.commands) {
-      lines.push(`  ${command.name.padEnd(width)}  ${command.description}`);
-    }
+    lines.push(table.heading, RULE.repeat(ruleWidth), ...table.rows);
   }
 
   lines.push('', 'Type help <command> for the detail of one.');
 
   return lines.join('\n');
+}
+
+interface ISection {
+  title: string;
+  commands: readonly ICommandDef[];
+}
+
+// Registration order within a section, which is the order the registry already
+// holds: the engine's three as the constructor names them, the world's as the
+// loader read them, sorted by filename. Re-sorting here would put a world's
+// commands in an order its own directory does not have.
+//
+// No section is ever printed empty. A world that categorised everything gets
+// no "Other" heading over nothing, and the session section is skipped only in
+// the case where nothing is in it — which cannot be the case while this code
+// runs, because this command is in it, or a world command replaced it and this
+// code is not the one running.
+function sectionsOf(registry: CommandRegistry): ISection[] {
+  const sections: ISection[] = [];
+  const session = registry.getSession();
+
+  if (session.length > 0) {
+    sections.push({ title: SESSION_TITLE, commands: session });
+  }
+
+  // Keyed by the category exactly as declared. Two spellings are two
+  // categories: the contract says a category is shown as the world wrote it, so
+  // a world with both 'Combat' and 'combat' sees both, and fixes its own files.
+  const byCategory = new Map<string, ICommandDef[]>();
+  const uncategorised: ICommandDef[] = [];
+
+  for (const command of registry.getWorld()) {
+    if (command.category === undefined) {
+      uncategorised.push(command);
+      continue;
+    }
+
+    const commands = byCategory.get(command.category);
+    if (commands === undefined) {
+      byCategory.set(command.category, [command]);
+    } else {
+      commands.push(command);
+    }
+  }
+
+  for (const [title, commands] of byCategory) {
+    sections.push({ title, commands });
+  }
+
+  if (uncategorised.length > 0) {
+    sections.push({ title: OTHER_TITLE, commands: uncategorised });
+  }
+
+  return sections;
+}
+
+const SESSION_TITLE = 'Session';
+const OTHER_TITLE = 'Other';
+// U+2500, BOX DRAWINGS LIGHT HORIZONTAL: one character per column in a
+// monospace font, which a run of hyphens also is, but this one reads as a rule
+// rather than as text.
+const RULE = '\u2500';
+
+// Through String() because the loader leaves usage unchecked on purpose — a
+// non-string where prose belongs is meant to print as itself, which the creator
+// sees the first time they type help. padEnd on a number would instead throw,
+// and take the whole listing down for every player over one file's mistake.
+function usageOf(command: ICommandDef): string {
+  return String(command.usage);
 }
 
 // What one command is, in the three things ICommandDef knows about itself. The
@@ -103,13 +179,13 @@ function detail(command: ICommandDef): string {
   return lines.join('\n');
 }
 
-// Measured across both groups at once, so the descriptions start in the same
-// column above and below the heading.
-function nameWidth(commands: readonly ICommandDef[]): number {
+// The longest of a set of lines, measured once across the whole table so every
+// section pads to the same column.
+function widest(lines: readonly string[]): number {
   let width = 0;
 
-  for (const command of commands) {
-    width = Math.max(width, command.name.length);
+  for (const line of lines) {
+    width = Math.max(width, line.length);
   }
 
   return width;

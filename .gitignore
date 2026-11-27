@@ -147,6 +147,8 @@ vite.config.ts.timestamp-*
 
 # Custom
 .tasks
+# Local tool binaries and their config, which can hold credentials.
+.tools/
 # Personal Claude Code overrides. The shared .claude/settings.json IS versioned:
 # it carries project policy (commit and PR attribution), not local preference.
 .claude/settings.local.json

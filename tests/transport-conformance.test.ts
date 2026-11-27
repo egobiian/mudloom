@@ -98,11 +98,7 @@ type TestSocket = Socket;
 function sendOverSocketIO(socket: TestSocket, message: ClientMessage): void {
   switch (message.type) {
     case 'player:join': {
-      const payload =
-        message.resumeId === undefined
-          ? { username: message.username, protocol: PROTOCOL_VERSION }
-          : { username: message.username, protocol: PROTOCOL_VERSION, resumeId: message.resumeId };
-      socket.emit('player:join', payload);
+      socket.emit('player:join', { username: message.username, protocol: PROTOCOL_VERSION });
       return;
     }
 
@@ -328,6 +324,11 @@ class RawSocketIOWire {
     this.ws.send(`42${JSON.stringify(['player:join', { username, protocol: PROTOCOL_VERSION }])}`);
   }
 
+  // A player:join carrying whatever the caller puts in the payload.
+  joinWith(payload: Record<string, unknown>): void {
+    this.ws.send(`42${JSON.stringify(['player:join', payload])}`);
+  }
+
   isOpen(): boolean {
     return this.ws.readyState === WebSocket.OPEN;
   }
@@ -451,6 +452,26 @@ describe('SocketIOTransport: a client that leaves its namespace and keeps the wi
     expect(wire.isOpen()).toBe(true);
     expect(wire.framesContaining('PRIVATE-FROM-ONLEAVE')).toEqual([]);
     expect(wire.framesContaining('PRIVATE-FROM-PLAYERLEAVE')).toEqual([]);
+  });
+
+  it('forwards only the username of a join, ignoring an extra resumeId a client sends', async () => {
+    const transport = new SocketIOTransport({ port: 0 });
+    const messages: ClientMessage[] = [];
+    const host = makeStubHost();
+    await transport.start({
+      ...host,
+      received(connection, message) {
+        messages.push(message);
+        host.received(connection, message);
+      },
+    });
+    cleanups.push(() => transport.stop());
+    const wire = await openWire(requireBoundPort(transport));
+
+    wire.joinWith({ username: 'Ada', protocol: PROTOCOL_VERSION, resumeId: 'some-player-id' });
+    await until(() => messages.length === 1, 'join delivered');
+
+    expect(messages).toEqual([{ type: 'player:join', username: 'Ada' }]);
   });
 
   it('neither throws nor writes when send() is called after the host heard of the disconnect', async () => {

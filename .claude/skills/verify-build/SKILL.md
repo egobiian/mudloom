@@ -18,10 +18,9 @@ npm run typecheck
 
 Covers every project in the root solution, then each project that sits outside
 it in its own `tsc -p` invocation. Read the script rather than assuming the list:
-a project outside the solution is only checked if the script names it. Today that
-is `app/`; `storage/` and `tests/` join it when those directories arrive, `tests/`
-because it resolves `@mudloom/shared` to source rather than to built
-declarations.
+a project outside the solution is only checked if the script names it. Today
+those are `app/`, `storage/`, `transports/` and `tests/` — `tests/` because it
+resolves `@mudloom/shared` to source rather than to built declarations.
 
 `tsc --noEmit` is not a substitute, and not because TypeScript refuses it —
 it does not. It is not a substitute because the root `tsconfig.json` is a
@@ -40,23 +39,16 @@ visiting it — a green light that verified nothing.
 npm test
 ```
 
-Read the summary. Once `tests/` exists, a run reporting "no tests found" is a
-failure, not a pass: it means the runner is looking somewhere the tests are not,
-and every assertion in the suite is silently absent.
-
-**Before `tests/` exists**, that same message is the correct answer, and the
-script passes `--passWithNoTests` so the exit code says so too. That flag is
-there to keep the gate composable — a gate whose exit code has to be excused by
-hand is one a pipeline cannot include, and one a reader learns to ignore. So the
-gate is the message plus a zero: confirm the run reports no test files, rather
-than erroring on a missing config or a bad path. The moment a test file lands
-the rule above takes over, the flag stops having anything to forgive, and there
-is no going back to this one. Never skip the gate on the grounds that there is
-nothing to test; run it and read what it says.
+Read the summary, not only the exit code. A run reporting "no tests found" is a
+failure, not a pass, even though the script's `--passWithNoTests` makes it exit
+0: it means the runner is looking somewhere the tests are not, and every
+assertion in the suite is silently absent. Compare the file and test counts with
+the last green run; a drop nobody intended is a failure too.
 
 ## Gate 3 — Boot and exercise the server
 
-Skip only when the commit leaves `packages/server/` and `game/` untouched.
+Skip only when the commit leaves `packages/server/`, `game/`, `storage/`,
+`transports/` and `app/` untouched.
 
 Typecheck and tests both run against modules in isolation. Neither one proves
 the server starts: a bad relative import, a wrong extension on a relative
@@ -67,9 +59,10 @@ So boot the real engine and drive the change end to end. Write a throwaway
 script in the scratchpad directory and run it with `node`. The script sits
 outside the repository, so nothing resolves relative to it: repo modules are
 imported by absolute path — the engine from `dist/` (fresh, because Gate 1's
-`tsc --build` just emitted it), storage from source, which Node type-strips —
-and bare specifiers like `socket.io-client` through a `createRequire` anchored
-inside the repo, since the scratchpad has no `node_modules` above it:
+`tsc --build` just emitted it), storage and transports from source, which Node
+type-strips — and bare specifiers like `socket.io-client` through a
+`createRequire` anchored inside the repo, since the scratchpad has no
+`node_modules` above it. Build the engine the way `app/main.ts` does:
 
 ```typescript
 // scratchpad/smoke.ts — REPO is the absolute path to the repository root
@@ -77,46 +70,41 @@ import { createRequire } from 'node:module';
 const require = createRequire(`${REPO}/package.json`);
 const { io } = require('socket.io-client');
 
-const { GameEngine } = await import(`${REPO}/packages/server/dist/index.js`);
+const { consoleLogger, GameEngine } = await import(`${REPO}/packages/server/dist/index.js`);
 const { makeSqliteStores } = await import(`${REPO}/storage/src/index.ts`);
+const { SocketIOTransport } = await import(`${REPO}/transports/socketio/index.ts`);
 
+const transport = new SocketIOTransport({ port: 0 });
 const engine = new GameEngine({
   name: 'Smoke',
-  port: 0,
-  gamePath: /* absolute */,
-  stores: makeSqliteStores({ dbPath: ':memory:' }),
+  gamePath: `${REPO}/game`,
+  logger: consoleLogger,
+  stores: makeSqliteStores({ dbPath: ':memory:', logger: consoleLogger }),
+  transports: [transport],
 });
 await engine.loadWorld();
 await engine.start();
 
-const client = io(`http://localhost:${engine.getPort()}`);
+const client = io(`http://localhost:${transport.getPort()}`);
 // ...join, emit whatever the change touches, assert on what comes back...
 
-await engine.stop();
 client.close();
+await engine.stop();
 ```
 
 Port `0` asks the OS for a free port, so the smoke run never collides with a dev
-server the user has running. `dbPath: ':memory:'` does the same for storage: a
-smoke script that opens the real database writes a throwaway player into it and
-can move or destroy whatever the user was playing. Never point a smoke script at
-the project's `data/`.
+server the user has running; the port is read back from the transport, which is
+what bound it. `dbPath: ':memory:'` does the same for storage: a smoke script
+that opens the real database writes a throwaway player into it and can move or
+destroy whatever the user was playing. Never point a smoke script at the
+project's `data/`.
 
-The engine takes `stores` rather than a path, so a smoke script builds them and
-hands them over. There is no default — an engine constructed without `stores`
-does not typecheck, which is the intended answer rather than an obstacle: the
-one thing this gate exists to catch is a wiring that compiles and does not run.
-
-**Before persistence exists**, the two storage lines above have nothing to name:
-there is no `storage/` to import and `GameEngineConfig` declares no `stores`, so
-including them makes the script die with `ERR_MODULE_NOT_FOUND` before the engine
-is ever constructed. Drop both lines and build the engine from the options that
-exist. The rest of the gate is unchanged and still applies — boot it, drive the
-path the commit touched, read all the output, and always `await engine.stop()`.
-The moment `stores` is a required option the rule above takes over, and an engine
-built without it stops typechecking, which is the signal to put the lines back.
-As with Gate 2, this carve-out is a description of what the gate checks today,
-never a licence to skip it.
+The engine takes `stores` and `transports` rather than a path and a port, so a
+smoke script builds them and hands them over. Neither has a default, and the
+stores require a logger of their own, the same one the engine is given. Built
+without any of them, the script does not typecheck, which is the intended
+answer rather than an obstacle: the one thing this gate exists to catch is a
+wiring that compiles and does not run.
 
 Rules for this gate:
 
@@ -154,7 +142,8 @@ module's own location and a bundle nobody can fetch is not a working client:
 
 ```typescript
 // scratchpad/serve-check.ts — boot the engine, then fetch the built page
-const res = await fetch(`http://localhost:${engine.getPort()}/`);
+// the transport is built with clientPath: `${REPO}/packages/client/dist`
+const res = await fetch(`http://localhost:${transport.getPort()}/`);
 const html = await res.text();          // expect 200 and the <div id="root">
 // then fetch each /assets/... URL referenced by that html and expect 200
 ```

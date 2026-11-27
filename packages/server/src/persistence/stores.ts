@@ -20,7 +20,7 @@ import type { ItemPlace, JsonObject, JsonValue } from '@mudloom/shared';
 // implementation beside game/ waits for nothing — its driver is synchronous, so
 // the promise is already resolved when it is handed back — and making one method
 // synchronous because today's driver happens to be would shut the door on the
-// one with a network in the middle. Thirteen asynchronous methods is what the
+// one with a network in the middle. Sixteen asynchronous methods is what the
 // swap costs, and it is what lets IEngineAPI stay synchronous through a change
 // of database engine.
 
@@ -144,6 +144,13 @@ export interface IPlayerStore {
   // write states what is true now, so the caller never has to learn what was
   // there first. Nothing is answered, for the reason setRoom answers nothing.
   setValue(playerId: string, key: string, value: JsonValue): Promise<void>;
+
+  // Removes the player and every value stored for them, so their name finds
+  // nobody afterwards and the next join under it creates a new player. The
+  // items they carried are not this method's: the engine deletes those itself,
+  // one by one, as it does any item it destroys. An id that matches nobody
+  // removes nothing, for the reason setRoom answers nothing.
+  delete(playerId: string): Promise<void>;
 }
 
 export interface IItemStore {

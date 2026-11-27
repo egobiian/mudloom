@@ -11,6 +11,7 @@ const look: ICommandDef = {
   aliases: ['l'],
   description: 'Look around the room you are standing in.',
   usage: 'look',
+  category: 'World & movement',
   execute(playerId, _args, engine) {
     const roomId = engine.getPlayerRoomId(playerId);
     const room = roomId === undefined ? undefined : engine.getRoom(roomId);
@@ -42,8 +43,8 @@ const look: ICommandDef = {
     // instances of one prototype share theirs, so a list of names repeats a
     // word where a list of descriptions would repeat a paragraph on every
     // glance. The prose above is where this world spends its sentences; the
-    // closer reading a description exists for wants a verb of its own, and
-    // this world has not written one yet.
+    // closer reading a description exists for is `consider`, which takes one
+    // of these names and reads that one thing back.
 
     // Other occupants means other: whoever typed this already knows they are
     // standing here, and a heading over an empty list says nothing at all.

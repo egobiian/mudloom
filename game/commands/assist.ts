@@ -16,6 +16,7 @@ const assist: ICommandDef = {
   // is the engine's and means something else entirely.
   description: 'Join a member of your party in the fight they are in.',
   usage: 'assist [name]',
+  category: 'Party',
   execute(playerId, args, engine) {
     const player = engine.getPlayer(playerId);
     const roomId = engine.getPlayerRoomId(playerId);

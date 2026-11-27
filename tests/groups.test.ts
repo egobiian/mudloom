@@ -145,14 +145,11 @@ function hasWelcome(client: IMemoryClient): boolean {
 async function joinGame(
   running: Running,
   username: string,
-  resumeId?: string,
 ): Promise<IMemoryClient> {
   const client = running.transport.connect();
   clients.push(client);
   client.send(
-    resumeId === undefined
-      ? { type: 'player:join', username }
-      : { type: 'player:join', username, resumeId },
+    { type: 'player:join', username },
   );
   await until(() => hasWelcome(client));
   return client;
@@ -772,7 +769,7 @@ describe('a group and a reconnect grace', () => {
     const before = ada.received.length;
 
     ben.close();
-    const resumed = await joinGame(running, 'Ben', benId);
+    const resumed = await joinGame(running, 'Ben');
     await settle();
 
     const whole = expectedGroup(groupId, ada, [

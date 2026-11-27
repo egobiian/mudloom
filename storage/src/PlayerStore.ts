@@ -6,8 +6,8 @@ import type { JsonValue } from '@mudloom/shared';
 
 import type { Database } from './Database.ts';
 
-// The engine's IPlayerStore over SQLite. Seven methods, each one prepared
-// statement with every value bound: a name a player typed reaches the database
+// The engine's IPlayerStore over SQLite. Eight methods, each one or two prepared
+// statements with every value bound: a name a player typed reaches the database
 // as a parameter and never as part of the SQL, which is the whole of what stands
 // between this file and an injection.
 //
@@ -40,6 +40,10 @@ const LIST_VALUES = 'SELECT player_id, key, value FROM player_values';
 const SET_VALUE =
   'INSERT INTO player_values (player_id, key, value) VALUES (?, ?, ?) ' +
   'ON CONFLICT (player_id, key) DO UPDATE SET value = excluded.value';
+
+const DELETE_VALUES = 'DELETE FROM player_values WHERE player_id = ?';
+
+const DELETE = 'DELETE FROM players WHERE id = ?';
 
 export class PlayerStore implements IPlayerStore {
   private readonly database: Database;
@@ -115,6 +119,15 @@ export class PlayerStore implements IPlayerStore {
   // why). Knowing the player exists is the caller's side of this call.
   async setValue(playerId: string, key: string, value: JsonValue): Promise<void> {
     this.database.prepare(SET_VALUE).run(playerId, key, JSON.stringify(value));
+  }
+
+  // Values first, then the row. player_values has no foreign key to cascade
+  // from players (migrations.ts says why), so the two are deleted by hand, and
+  // in this order a failure between them leaves a player with no values, never
+  // values whose player row is gone and that nothing would ever load again.
+  async delete(playerId: string): Promise<void> {
+    this.database.prepare(DELETE_VALUES).run(playerId);
+    this.database.prepare(DELETE).run(playerId);
   }
 }
 

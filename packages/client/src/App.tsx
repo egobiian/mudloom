@@ -18,11 +18,13 @@ import type {
 import { PROTOCOL_VERSION } from '@mudloom/shared';
 
 import { CharacterPanel } from './components/CharacterPanel.js';
-import { ChatLog, arrivalEntry, chatEntry, departureEntry, outputEntry } from './components/ChatLog.js';
+import { ChatLog, arrivalEntry, chatEntry, departureEntry, locationEntry, outputEntry } from './components/ChatLog.js';
 import type { LogEntry } from './components/ChatLog.js';
 import { CommandInput } from './components/CommandInput.js';
 import { GameLayout } from './components/GameLayout.js';
+import { GroupPanel } from './components/GroupPanel.js';
 import { Header } from './components/Header.js';
+import { Inventory } from './components/Inventory.js';
 import { describeRejection, LoginScreen } from './components/LoginScreen.js';
 import { directionOf, Minimap, placeRoom } from './components/Minimap.js';
 import type { VisitedRoom } from './components/Minimap.js';
@@ -71,9 +73,10 @@ export default function App() {
   const [visited, setVisited] = useState<ReadonlyMap<string, VisitedRoom>>(new Map());
   const [rejection, setRejection] = useState<string | undefined>(undefined);
 
-  // What a reconnection needs to reclaim the player's own character. A ref and
-  // not state: it is read inside socket handlers to decide what to emit, and it
-  // never decides what renders.
+  // The name a reconnection sends again, and the id the welcome behind it is
+  // checked against to tell the same character from a new one. A ref and not
+  // state: it is read inside socket handlers to decide what to do, and it never
+  // decides what renders.
   const sessionRef = useRef<{ username: string; playerId: string } | undefined>(undefined);
   // Set by game:ended and read by the disconnect that follows it, since the
   // server closes the socket right after sending that event. socket.io still
@@ -89,6 +92,12 @@ export default function App() {
   // a stale direction would place the next room in the wrong square.
   const pendingDirectionRef = useRef<string | undefined>(undefined);
   const currentRoomIdRef = useRef<string | undefined>(undefined);
+  // The name of the room just arrived in, held only until the next
+  // game:output. The engine sends a walked move's room:update and then, right
+  // behind it on the same connection, the destination's name as a plain
+  // narrative line; this is what lets handleOutput tell that one line from
+  // any other narrative.
+  const arrivedAtRef = useRef<string | undefined>(undefined);
   // The exits of the room the player is currently standing in, so sendCommand
   // can read a direction the way the engine does — against those names first —
   // without depending on room and being rebuilt on every arrival.
@@ -96,6 +105,12 @@ export default function App() {
 
   const append = useCallback((entry: LogEntry): void => {
     setEntries((previous) => [...previous, entry]);
+  }, []);
+
+  // Local only: it empties what is on screen and tells the server nothing.
+  // Room, inventory, stats, group and the map are not part of the log.
+  const clearLog = useCallback((): void => {
+    setEntries([]);
   }, []);
 
   const sendCommand = useCallback(
@@ -127,12 +142,50 @@ export default function App() {
       const from = currentRoomIdRef.current;
       const direction = pendingDirectionRef.current;
       pendingDirectionRef.current = undefined;
+      // Only a change of room arms the waypoint check in handleOutput: a
+      // room:update for the room already held, or a reconnection resuming in
+      // it, must not.
+      if (next.id !== from) {
+        arrivedAtRef.current = next.name;
+      }
       currentRoomIdRef.current = next.id;
       currentExitsRef.current = next.exits;
       setVisited((previous) => placeRoom(previous, next, from, direction));
     };
 
+    // Everything that described a session, dropped at once: when the server
+    // ends it, when a reconnection is refused, and when the character that
+    // comes back is not the one that was on screen. sessionRef above all: left
+    // behind, the next reconnection would quietly sign the player back in and
+    // the Disconnect button would do nothing.
+    const resetSession = (): void => {
+      sessionRef.current = undefined;
+      pendingNameRef.current = undefined;
+      pendingDirectionRef.current = undefined;
+      currentRoomIdRef.current = undefined;
+      arrivedAtRef.current = undefined;
+      currentExitsRef.current = [];
+      setPlayerId(undefined);
+      setRoom(undefined);
+      setInventory([]);
+      setStats([]);
+      setGroup(null);
+      setEntries([]);
+      setVisited(new Map());
+      setRejection(undefined);
+    };
+
     const handleWelcome = (payload: WelcomePayload): void => {
+      // A reconnection that came back as a different player: the previous
+      // session ended while the socket was away, so this is a new character
+      // under the same name, and the log and map of the old one are not its.
+      const previous = sessionRef.current;
+      if (previous !== undefined && previous.playerId !== payload.playerId) {
+        const pending = pendingNameRef.current;
+        resetSession();
+        pendingNameRef.current = pending;
+      }
+
       const name = pendingNameRef.current;
       if (name !== undefined) {
         sessionRef.current = { username: name, playerId: payload.playerId };
@@ -145,26 +198,35 @@ export default function App() {
       append(outputEntry({ type: 'system', content: payload.message }));
     };
 
+    // A refusal while a session is on screen can only answer the automatic
+    // join behind a reconnection, and leaving the game screen up would strand
+    // the player in front of a session that is no longer theirs. So it goes
+    // back to the login screen, with the refusal said there.
     const handleRejected = (data: JoinRejection): void => {
-      setRejection(describeRejection(data));
+      const rejoining = sessionRef.current !== undefined;
+      if (rejoining) {
+        resetSession();
+      }
+      setRejection(
+        rejoining && data.reason === 'name-taken'
+          ? 'The connection dropped, and the server has not seen the old one close yet. Try again in a moment.'
+          : describeRejection(data),
+      );
     };
 
     // socket.io fires this for the first connection and for every reconnection
-    // after it, and the two are told apart by whether a session exists. A phone
-    // moving from wifi to mobile data comes back before its old socket has
-    // timed out; without resending the name and the resumeId here the server
-    // would answer name-taken and lock the player out of their own character.
+    // after it, and the two are told apart by whether a session exists. On a
+    // reconnection the name is sent again: a server holding the dropped session
+    // gives it back, one that already ended it starts a new character under the
+    // name (handleWelcome), and one that has not yet seen the old connection
+    // close answers name-taken (handleRejected).
     const handleConnect = (): void => {
       const session = sessionRef.current;
       if (session === undefined) {
         return;
       }
       pendingNameRef.current = session.username;
-      socket.emit('player:join', {
-        username: session.username,
-        protocol: PROTOCOL_VERSION,
-        resumeId: session.playerId,
-      });
+      socket.emit('player:join', { username: session.username, protocol: PROTOCOL_VERSION });
     };
 
     // The server sends this and only then closes the socket, in that order and
@@ -174,23 +236,7 @@ export default function App() {
     // itself.
     const handleEnded = (): void => {
       endedRef.current = true;
-
-      // The session is over, so everything that described it goes. sessionRef
-      // above all: left behind, the reconnection below would quietly sign the
-      // player straight back in and the Disconnect button would do nothing.
-      sessionRef.current = undefined;
-      pendingNameRef.current = undefined;
-      pendingDirectionRef.current = undefined;
-      currentRoomIdRef.current = undefined;
-      currentExitsRef.current = [];
-      setPlayerId(undefined);
-      setRoom(undefined);
-      setInventory([]);
-      setStats([]);
-      setGroup(null);
-      setEntries([]);
-      setVisited(new Map());
-      setRejection(undefined);
+      resetSession();
     };
 
     // This fires for a dropped network exactly as it does for the close that
@@ -219,7 +265,24 @@ export default function App() {
       socket.connect();
     };
 
+    // Only the output immediately after an arrival can be the engine's
+    // announcement of the room, so the pending name is spent on the first one
+    // whether it matches or not. That leaves a teleport's own text, and a later
+    // `look` that merely starts with the room's name, as ordinary narrative.
+    // This is an inference from state and order, not a parse of what the
+    // server said.
     const handleOutput = (output: GameOutput): void => {
+      const arrivedAt = arrivedAtRef.current;
+      arrivedAtRef.current = undefined;
+      if (
+        arrivedAt !== undefined &&
+        output.type === 'narrative' &&
+        output.from === undefined &&
+        output.content === arrivedAt
+      ) {
+        append(locationEntry(arrivedAt));
+        return;
+      }
       append(outputEntry(output));
     };
 
@@ -355,34 +418,32 @@ export default function App() {
 
   return (
     <GameLayout
-      header={<Header onCommand={sendCommand} />}
+      header={<Header onCommand={sendCommand} connected={connected} />}
       left={
         <>
           <CharacterPanel player={me} stats={stats} />
+          <GroupPanel group={group} playerId={playerId} />
+          <Inventory items={inventory} onCommand={sendCommand} />
+        </>
+      }
+      centre={
+        <>
           <RoomPanel room={room} onCommand={sendCommand} />
+          <ChatLog entries={entries} roomName={room.name} onClear={clearLog} />
+          <CommandInput onCommand={sendCommand} disabled={!connected} />
+        </>
+      }
+      right={
+        <>
           <Minimap
             visited={visited}
             currentRoomId={room.id}
             currentExits={room.exits}
             onCommand={sendCommand}
           />
+          <Sidebar room={room} playerId={playerId} onCommand={sendCommand} />
         </>
       }
-      centre={
-        <>
-          <ChatLog entries={entries} roomName={room.name} />
-          <CommandInput onCommand={sendCommand} disabled={!connected} />
-        </>
-      }
-      right={(
-        <Sidebar
-          room={room}
-          inventory={inventory}
-          group={group}
-          playerId={playerId}
-          onCommand={sendCommand}
-        />
-      )}
     />
   );
 }

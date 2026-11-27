@@ -122,7 +122,7 @@ afterEach(async () => {
 
 interface IRunning {
   readonly engine: GameEngine;
-  join(username: string, resumeId?: string): Promise<IMemoryClient>;
+  join(username: string): Promise<IMemoryClient>;
 }
 
 interface IStartOptions {
@@ -153,13 +153,11 @@ async function start(options: IStartOptions = {}): Promise<IRunning> {
 
   return {
     engine,
-    async join(username, resumeId) {
+    async join(username) {
       const client = transport.connect();
       clients.push(client);
       client.send(
-        resumeId === undefined
-          ? { type: 'player:join', username }
-          : { type: 'player:join', username, resumeId },
+        { type: 'player:join', username },
       );
       await settle();
       return client;
@@ -204,6 +202,21 @@ function goblinStatLists(client: IMemoryClient): IStat[][] {
 function playerStatLists(client: IMemoryClient): IStat[][] {
   return client.received.flatMap((message: ServerMessage) =>
     message.type === 'player:stats' ? [message.data] : [],
+  );
+}
+
+// The health stat of a client's latest list. Picked by id, because the list also
+// carries the level and the experience and a test about health says nothing of them.
+function latestHealth(client: IMemoryClient): IStat | undefined {
+  return playerStatLists(client)
+    .at(-1)
+    ?.find((stat) => stat.id === 'health');
+}
+
+// Every value the health stat has ever been published at, in order.
+function healthValues(client: IMemoryClient): number[] {
+  return playerStatLists(client).flatMap((list) =>
+    list.filter((stat) => stat.id === 'health').map((stat) => stat.value),
   );
 }
 
@@ -436,9 +449,7 @@ describe('hit points', () => {
 
     round(running.engine);
 
-    expect(playerStatLists(client).at(-1)).toEqual([
-      { id: 'health', label: 'Health', value: 94, max: 100 },
-    ]);
+    expect(latestHealth(client)).toEqual({ id: 'health', label: 'Health', value: 94, max: 100 });
     expect(running.engine.getPlayerValue(id, 'vitals')).toEqual({ health: 94, maxHealth: 100 });
   });
 
@@ -478,7 +489,13 @@ describe('the order of a round', () => {
     expect(spy.calls()).toBe(2);
     expect(goblinHealth(running.engine)).toBe(0);
     expect(playerHealth(running.engine, id)).toBe(FULL_HEALTH);
-    expect(lastOutput(client).content).toBe('You bring the Goblin down.');
+    // The rewards are the last words of the kill, after the line that says it:
+    // experience first, then gold.
+    expect(outputs(client).slice(-3).map((output) => output.content)).toEqual([
+      'You bring the Goblin down.',
+      'You gain 20 experience.',
+      'You gain 5 gold.',
+    ]);
     expect(goblinStatLists(client).at(-1)).toEqual([
       { id: 'health', label: 'Health', value: 0, max: 20 },
     ]);
@@ -743,10 +760,8 @@ describe('a player brought to zero', () => {
       maxHealth: FULL_HEALTH,
     });
     expect(running.engine.getPlayerRoomId(id)).toBe(RECOVERY_ROOM);
-    expect(playerStatLists(client).at(-1)).toEqual([
-      { id: 'health', label: 'Health', value: RESTORED_HEALTH, max: FULL_HEALTH },
-    ]);
-    expect(playerStatLists(client).flat().map((stat) => stat.value)).not.toContain(0);
+    expect(latestHealth(client)).toEqual({ id: 'health', label: 'Health', value: RESTORED_HEALTH, max: FULL_HEALTH });
+    expect(healthValues(client)).not.toContain(0);
     expect(stored.mock.calls.map((call) => call[2])).not.toContainEqual({
       health: 0,
       maxHealth: FULL_HEALTH,
@@ -814,12 +829,9 @@ describe('a player brought to zero', () => {
     expect(running.engine.getPulseCount()).toBeGreaterThan(ROUND_PULSES);
     // Straight from 100 to the restored 50, with nothing taken in between.
     expect(
-      playerStatLists(client)
-        .flat()
-        .map((stat) => stat.value)
-        .slice(0, 2),
+      healthValues(client).slice(0, 2),
     ).toEqual([FULL_HEALTH, RESTORED_HEALTH]);
-    expect(playerStatLists(client).flat().map((stat) => stat.value)).not.toContain(0);
+    expect(healthValues(client)).not.toContain(0);
   });
 
   it('is heard by the room as the shorter line, and read by the player as their own', async () => {
@@ -887,13 +899,11 @@ describe('a player brought to zero', () => {
     expect(running.engine.getPlayerRoomId(id)).toBe(RECOVERY_ROOM);
     expect(playerHealth(running.engine, id)).toBe(RESTORED_HEALTH);
 
-    const returned = await running.join('Zora', id);
+    const returned = await running.join('Zora');
 
     expect(welcomeId(returned)).toBe(id);
     expect(running.engine.getPlayerRoomId(id)).toBe(RECOVERY_ROOM);
-    expect(playerStatLists(returned).at(-1)).toEqual([
-      { id: 'health', label: 'Health', value: RESTORED_HEALTH, max: FULL_HEALTH },
-    ]);
+    expect(latestHealth(returned)).toEqual({ id: 'health', label: 'Health', value: RESTORED_HEALTH, max: FULL_HEALTH });
     expect(playerHealth(running.engine, id)).toBe(RESTORED_HEALTH);
   });
 
@@ -908,10 +918,8 @@ describe('a player brought to zero', () => {
 
     expect(running.engine.getPlayerValue(id, 'vitals')).toEqual({ health: 1, maxHealth: 1 });
     expect(running.engine.getPlayerRoomId(id)).toBe(RECOVERY_ROOM);
-    expect(playerStatLists(client).at(-1)).toEqual([
-      { id: 'health', label: 'Health', value: 1, max: 1 },
-    ]);
-    expect(playerStatLists(client).flat().map((stat) => stat.value)).not.toContain(0);
+    expect(latestHealth(client)).toEqual({ id: 'health', label: 'Health', value: 1, max: 1 });
+    expect(healthValues(client)).not.toContain(0);
   });
 
   it('keeps the restored health and the town square across the autosave and a rejoin', async () => {
@@ -972,9 +980,7 @@ describe('a player brought to zero', () => {
       health: RESTORED_HEALTH,
       maxHealth: FULL_HEALTH,
     });
-    expect(playerStatLists(back).at(-1)).toEqual([
-      { id: 'health', label: 'Health', value: RESTORED_HEALTH, max: FULL_HEALTH },
-    ]);
+    expect(latestHealth(back)).toEqual({ id: 'health', label: 'Health', value: RESTORED_HEALTH, max: FULL_HEALTH });
   });
 });
 
@@ -1182,12 +1188,10 @@ describe('a link-dead player', () => {
     expect(playerHealth(running.engine, id)).toBe(FULL_HEALTH - 3);
     expect(goblinHealth(running.engine)).toBe(GOBLIN_HEALTH - 4);
 
-    const returned = await running.join('Finn', id);
+    const returned = await running.join('Finn');
 
     expect(welcomeId(returned)).toBe(id);
-    expect(playerStatLists(returned).at(-1)).toEqual([
-      { id: 'health', label: 'Health', value: 97, max: 100 },
-    ]);
+    expect(latestHealth(returned)).toEqual({ id: 'health', label: 'Health', value: 97, max: 100 });
 
     round(running.engine);
 
@@ -1732,7 +1736,7 @@ describe('the pulse between a defeat and the move landing', () => {
     pulses(1);
 
     expect(running.engine.getPlayerRoomId(id)).toBe(RECOVERY_ROOM);
-    const returned = await running.join('Held', id);
+    const returned = await running.join('Held');
     expect(welcomeId(returned)).toBe(id);
     pulses(3);
     expect(running.engine.getPlayerRoomId(id)).toBe(RECOVERY_ROOM);

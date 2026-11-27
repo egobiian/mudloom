@@ -64,7 +64,7 @@ afterEach(async () => {
 
 interface IRunning {
   readonly engine: GameEngine;
-  join(username: string, resumeId?: string): Promise<IMemoryClient>;
+  join(username: string): Promise<IMemoryClient>;
 }
 
 async function start(stores?: IStores): Promise<IRunning> {
@@ -83,13 +83,11 @@ async function start(stores?: IStores): Promise<IRunning> {
 
   return {
     engine,
-    async join(username, resumeId) {
+    async join(username) {
       const client = transport.connect();
       clients.push(client);
       client.send(
-        resumeId === undefined
-          ? { type: 'player:join', username }
-          : { type: 'player:join', username, resumeId },
+        { type: 'player:join', username },
       );
       await settle();
       return client;
@@ -340,9 +338,12 @@ describe('use: drinking the draught', () => {
       },
     ]);
     expect(storedVitals(running.engine, id)).toEqual({ health: 85, maxHealth: 100 });
-    expect(playerStatLists(client).at(-1)).toEqual([
-      { id: 'health', label: 'Health', value: 85, max: 100 },
-    ]);
+    expect(playerStatLists(client).at(-1)?.find((stat) => stat.id === 'health')).toEqual({
+      id: 'health',
+      label: 'Health',
+      value: 85,
+      max: 100,
+    });
     expect(running.engine.getInventory(id)).toEqual([]);
     expect(running.engine.getInventory(id)?.map((item) => item.id)).not.toContain(draught.id);
     expect(inventoryUpdates(client)).toBeGreaterThan(updates);

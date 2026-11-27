@@ -1,40 +1,28 @@
 import type { ReactNode } from 'react';
 
-import type { IEnemyPublic, IGroupPublic, IItemPublic, INPCPublic, IPlayerPublic, IRoomState, IStat } from '@mudloom/shared';
+import type { IEnemyPublic, INPCPublic, IPlayerPublic, IRoomState, IStat } from '@mudloom/shared';
 
-import { GroupPanel } from './GroupPanel.js';
-import { Inventory } from './Inventory.js';
+import { ActionIcon } from './ActionIcon.js';
+import { groupByProto } from './item-groups.js';
 import { StatBar } from './StatBar.js';
 
 export interface SidebarProps {
   room: IRoomState;
-  // The player's own inventory, separate from the room: IRoomState carries
-  // what a room holds, and inventory:update carries what the player holds,
-  // two lists the server never merges into one.
-  inventory: IItemPublic[];
-  // The player's group as group:update last sent it, null when ungrouped. It
-  // is its own prop for the same reason: a group follows the player from room
-  // to room, so it is no part of what a room holds.
-  group: IGroupPublic | null;
-  // Lets the group mark the player's own entry.
+  // Only used to mark the player's own entry; nothing is decided from it.
   playerId: string;
   onCommand: (input: string) => void;
 }
 
-// Who else is in the room, plus what the player is carrying and who they are
-// grouped with, as the right column shows it: the group first, since it is the
-// one panel that is about people rather than the room, then Inventory, then
-// three sibling presence panels, each with its count and its own accent.
+// Everything in the room besides the room itself, as the right column shows
+// it: players, NPCs, enemies and what lies on the floor, each with its count
+// and its own accent. The player's own panels are in the left column. Text is
+// primary; the only decoration is a small geometric marker per kind.
 //
-// Not collapsible. The design has them always open, and a section that already
-// disappears when it is empty gains nothing from also being foldable — the fold
-// would only ever hide something the player asked to see.
-export function Sidebar({ room, inventory, group, playerId, onCommand }: SidebarProps) {
+// Not collapsible: a section that already disappears when it is empty gains
+// nothing from also being foldable.
+export function Sidebar({ room, playerId, onCommand }: SidebarProps) {
   return (
     <>
-      <GroupPanel group={group} playerId={playerId} />
-      <Inventory items={inventory} onCommand={onCommand} />
-
       {/* Players are listed and not clickable. `interact` searches characters —
           NPCs and enemies — so a click here would always come back "there is
           nobody called that", which is the control that is visible, pressable
@@ -43,25 +31,64 @@ export function Sidebar({ room, inventory, group, playerId, onCommand }: Sidebar
       <Presence title="Players" accent="players" count={room.players.length}>
         {room.players.map((player: IPlayerPublic) => (
           <div key={player.id} className="presence-row">
-            <span className="presence-name">{player.username}</span>
+            <span className="presence-marker presence-marker-dot" aria-hidden="true">●</span>
+            <div className="presence-body">
+              <span className="presence-name">
+                {player.username}
+                {player.id === playerId && <span className="presence-self">{' (you)'}</span>}
+              </span>
+            </div>
           </div>
         ))}
       </Presence>
 
-      {/* Both of these are hidden rather than shown with a zero when a room
-          has none: a heading over nothing would describe the engine's
-          roster, not the room the player is standing in. game/npcs/ and
-          game/enemies/ are populated now, so this is a per-room emptiness,
-          not a permanent one. */}
+      {/* Held apart, in their own section each, because IRoomState carries them
+          apart: that separation is the entire reason IEnemyPublic exists as a
+          sibling type rather than a flag on INPCPublic, so a shopkeeper and a
+          thing that attacks you cannot render alike. A section with nothing in
+          it is hidden rather than shown with a zero. */}
       <Presence title="NPCs" accent="npcs" count={room.npcs.length}>
-        {room.npcs.map((npc: INPCPublic) => (
-          <InteractRow key={npc.id} name={npc.name} {...statsProp(npc.stats)} onCommand={onCommand} />
+        {withOrdinals(room.npcs).map((entry) => (
+          <CharacterRow key={entry.character.id} marker="◇" action="talk" entry={entry} onCommand={onCommand} />
         ))}
       </Presence>
 
       <Presence title="Enemies" accent="enemies" count={room.enemies.length}>
-        {room.enemies.map((enemy: IEnemyPublic) => (
-          <InteractRow key={enemy.id} name={enemy.name} {...statsProp(enemy.stats)} onCommand={onCommand} />
+        {withOrdinals(room.enemies).map((entry) => (
+          <CharacterRow key={entry.character.id} marker="◆" action="attack" entry={entry} onCommand={onCommand} />
+        ))}
+      </Presence>
+
+      {/* Grouped by prototype rather than listed once per instance. The name
+          is a button: clicking it sends `consider <name>`, the exact word a
+          player could have typed, and the take button beside it sends `take`. The count renders only past one, so a lone rusty
+          sword still reads as "Rusty Sword" and not "Rusty Sword ×1". */}
+      <Presence title="Items on the floor" accent="items" count={room.items.length}>
+        {groupByProto(room.items).map((group) => (
+          <div key={group.protoId} className="presence-row">
+            <span className="presence-marker" aria-hidden="true">▪</span>
+            <div className="presence-body">
+              <button
+                type="button"
+                className="presence-name presence-interact"
+                aria-label={`Look at ${group.name}`}
+                title={`Look at ${group.name}`}
+                onClick={() => onCommand(`consider ${group.name}`)}
+              >
+                {group.name}
+                {group.count > 1 ? ` ×${group.count}` : ''}
+              </button>
+            </div>
+            {/* A hint for drawing, not a rule: a fixed item gets no button, and
+                the server still decides what `take` does. */}
+            {group.portable !== false && (
+              <ActionIcon
+                kind="take"
+                label={`Take ${group.name}`}
+                onClick={() => onCommand(`take ${group.name}`)}
+              />
+            )}
+          </div>
         ))}
       </Presence>
     </>
@@ -91,36 +118,90 @@ function Presence({ title, accent, count, children }: PresenceProps) {
   );
 }
 
-// Stats are optional on a character and exactOptionalPropertyTypes forbids
-// passing undefined to an optional prop, so the prop is spread in only when
-// there is something to show.
-function statsProp(stats: IStat[] | undefined): { stats?: readonly IStat[] } {
-  return stats !== undefined ? { stats } : {};
+interface CharacterEntry {
+  character: INPCPublic | IEnemyPublic;
+  // "#01", "#02"… in list order, only when the name is shared within the list.
+  ordinal?: string;
 }
 
-interface InteractRowProps {
-  name: string;
-  stats?: readonly IStat[];
+// Characters that share a name are told apart by an ordinal, in the order the
+// server sent them. Every one stays its own row — each has its own stats and
+// its own id — and the click still sends the bare name either way, so this is
+// presentation and never merges or reorders anything.
+function withOrdinals(characters: readonly (INPCPublic | IEnemyPublic)[]): CharacterEntry[] {
+  const totals = new Map<string, number>();
+  for (const character of characters) {
+    totals.set(character.name, (totals.get(character.name) ?? 0) + 1);
+  }
+
+  const seen = new Map<string, number>();
+  return characters.map((character) => {
+    const index = (seen.get(character.name) ?? 0) + 1;
+    seen.set(character.name, index);
+    const shared = (totals.get(character.name) ?? 0) > 1;
+    return {
+      character,
+      ...(shared ? { ordinal: `#${String(index).padStart(2, '0')}` } : {}),
+    };
+  });
+}
+
+// Stats are optional on a character, so the list is checked before use.
+function hasStats(stats: IStat[] | undefined): stats is IStat[] {
+  return stats !== undefined && stats.length > 0;
+}
+
+interface CharacterRowProps {
+  entry: CharacterEntry;
+  marker: string;
+  // The button at the row's right: talk for an NPC, attack for an enemy.
+  action: 'talk' | 'attack';
   onCommand: (input: string) => void;
 }
 
-function InteractRow({ name, stats, onCommand }: InteractRowProps) {
+// One row per character, id-keyed above rather than name-keyed: the id is
+// stable across sessions and a display name is not what tells two occupants
+// apart. The name is a button and not a label, because clicking it has to
+// walk the same path a typed command would — it sends `consider <name>`,
+// which prints the character's description and stats in the log. Nothing is
+// described in the row itself: a description is read on demand.
+function CharacterRow({ entry, marker, action, onCommand }: CharacterRowProps) {
+  const { character } = entry;
   return (
     <div className="presence-row">
-      <button
-        type="button"
-        className="presence-name presence-interact"
-        onClick={() => onCommand(`interact ${name}`)}
-      >
-        {name}
-      </button>
-      {stats !== undefined && stats.length > 0 && (
-        <div className="presence-stats">
-          {stats.map((stat) => (
-            <StatBar key={stat.id} stat={stat} />
-          ))}
+      <span className="presence-marker" aria-hidden="true">{marker}</span>
+      <div className="presence-body">
+        <div className="presence-line">
+          <button
+            type="button"
+            className="presence-name presence-interact"
+            aria-label={`Look at ${character.name}`}
+            title={`Look at ${character.name}`}
+            onClick={() => onCommand(`consider ${character.name}`)}
+          >
+            {character.name}
+          </button>
+          {entry.ordinal !== undefined && <span className="presence-tag">{entry.ordinal}</span>}
         </div>
-      )}
+        {hasStats(character.stats) && (
+          <div className="presence-stats">
+            {character.stats.map((stat) => (
+              <StatBar key={stat.id} stat={stat} />
+            ))}
+          </div>
+        )}
+      </div>
+      {/* The verb the name click does not say: talk to an NPC, attack an enemy.
+          With
+          several of one name each row keeps its own button, and the server
+          takes the first match, as it does for interact. */}
+      <ActionIcon
+        kind={action}
+        label={action === 'attack' ? `Attack ${character.name}` : `Talk to ${character.name}`}
+        onClick={() =>
+          onCommand(action === 'attack' ? `attack ${character.name}` : `interact ${character.name}`)
+        }
+      />
     </div>
   );
 }

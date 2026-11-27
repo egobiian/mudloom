@@ -66,7 +66,7 @@ afterEach(async () => {
 
 interface IRunning {
   readonly engine: GameEngine;
-  join(username: string, resumeId?: string): Promise<IMemoryClient>;
+  join(username: string): Promise<IMemoryClient>;
 }
 
 async function start(stores?: IStores): Promise<IRunning> {
@@ -85,13 +85,11 @@ async function start(stores?: IStores): Promise<IRunning> {
 
   return {
     engine,
-    async join(username, resumeId) {
+    async join(username) {
       const client = transport.connect();
       clients.push(client);
       client.send(
-        resumeId === undefined
-          ? { type: 'player:join', username }
-          : { type: 'player:join', username, resumeId },
+        { type: 'player:join', username },
       );
       await settle();
       return client;
@@ -314,12 +312,12 @@ describe('score', () => {
 
     say(client, 'equip sword');
     expect(answerTo(client, 'score')).toEqual([
-      { type: 'narrative', content: 'Lena\nHealth: 100/100\nWielding: Rusty Sword' },
+      { type: 'narrative', content: 'Lena\nHealth: 100/100\nLevel: 1 (0/50 experience)\nGold: 0\nWielding: Rusty Sword' },
     ]);
 
     say(client, 'remove');
     expect(answerTo(client, 'score')).toEqual([
-      { type: 'narrative', content: 'Lena\nHealth: 100/100\nWielding: nothing' },
+      { type: 'narrative', content: 'Lena\nHealth: 100/100\nLevel: 1 (0/50 experience)\nGold: 0\nWielding: nothing' },
     ]);
   });
 });
@@ -338,7 +336,7 @@ describe('drop', () => {
     ]);
     expect(wielding(running.engine, id)).toBeNull();
     expect(answerTo(client, 'score')).toEqual([
-      { type: 'narrative', content: 'Mira\nHealth: 100/100\nWielding: nothing' },
+      { type: 'narrative', content: 'Mira\nHealth: 100/100\nLevel: 1 (0/50 experience)\nGold: 0\nWielding: nothing' },
     ]);
   });
 
@@ -370,7 +368,7 @@ describe('a stale or unreadable stored value', () => {
     const answer = answerTo(client, 'score');
 
     expect(answer).toEqual([
-      { type: 'narrative', content: 'Olga\nHealth: 100/100\nWielding: nothing' },
+      { type: 'narrative', content: 'Olga\nHealth: 100/100\nLevel: 1 (0/50 experience)\nGold: 0\nWielding: nothing' },
     ]);
     expect(outputs(client).some((output) => output.type === 'error')).toBe(false);
   });
@@ -382,7 +380,7 @@ describe('a stale or unreadable stored value', () => {
     expect(running.engine.setPlayerValue(id, 'wielding', 42)).toEqual({ status: 'set' });
 
     expect(answerTo(client, 'score')).toEqual([
-      { type: 'narrative', content: 'Pia\nHealth: 100/100\nWielding: nothing' },
+      { type: 'narrative', content: 'Pia\nHealth: 100/100\nLevel: 1 (0/50 experience)\nGold: 0\nWielding: nothing' },
     ]);
     expect(answerTo(client, 'remove')).toEqual([
       { type: 'error', content: 'You are not wielding anything.' },
@@ -448,7 +446,7 @@ describe('a restart', () => {
     expect(wielding(second.engine, id)).toBe(sword.id);
     expect(second.engine.getInventory(id)?.map((item) => item.id)).toContain(sword.id);
     expect(answerTo(returned, 'score')).toEqual([
-      { type: 'narrative', content: 'Tess\nHealth: 100/100\nWielding: Rusty Sword' },
+      { type: 'narrative', content: 'Tess\nHealth: 100/100\nLevel: 1 (0/50 experience)\nGold: 0\nWielding: Rusty Sword' },
     ]);
   });
 });

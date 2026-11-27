@@ -24,6 +24,11 @@ export class Item {
   // unset means yes — an item is a thing on a floor, and picking it up is the
   // ordinary case a creator opts out of.
   readonly portable: boolean;
+  // The command word the definition proposes to whoever holds this — equip,
+  // use. The engine gives it no meaning and runs nothing from it: it was
+  // checked as one word at load, and it is carried only so toPublic() can pass
+  // it on for a client to draw a button with. The command it names decides.
+  readonly verb?: string;
   // The world's own state for this instance, under the world's own keys — the
   // charges left in it, the moment it crumbles. Never in toPublic(), for the
   // reason a character's values never are: what a world keeps on something is
@@ -60,6 +65,9 @@ export class Item {
     if (proto.image !== undefined) {
       this.image = proto.image;
     }
+    if (proto.verb !== undefined) {
+      this.verb = proto.verb;
+    }
     this.portable = proto.portable ?? true;
     this.values = new Map(Object.entries(stored.data));
   }
@@ -85,16 +93,23 @@ export class Item {
   }
 
   // Built as a fresh literal rather than spread from `this`, the way every
-  // entity here builds its own projection. portable stays behind: it is what
-  // takeItem refuses, and the refusal already crosses the wire as its own
-  // answer — not-portable — so the client never needs the flag to render one.
+  // entity here builds its own projection. portable crosses only as false, and
+  // only as a hint for drawing — a client hiding a take button on something
+  // fixed in place. The rule stays here: takeItem still asks the entity, and a
+  // refusal still crosses the wire as its own answer, not-portable. The
+  // ordinary case sends no key at all, since absent already means portable.
+  // verb crosses as declared, and only when declared, on the same terms: a hint
+  // for a button, while the command it names still decides what happens.
   toPublic(): IItemPublic {
     const item: IItemPublic = {
       id: this.id,
       name: this.name,
       // What lets a client group interchangeable copies under the definition
-      // they came from, which is the whole of what IItemPublic adds.
+      // they came from.
       protoId: this.protoId,
+      // exactOptionalPropertyTypes: spread in rather than assigned, so a
+      // portable item carries no key instead of one set to undefined.
+      ...(this.portable ? {} : { portable: false }),
     };
 
     // This literal is the last place absence can still be decided: a key set to
@@ -104,6 +119,9 @@ export class Item {
     }
     if (this.image !== undefined) {
       item.image = this.image;
+    }
+    if (this.verb !== undefined) {
+      item.verb = this.verb;
     }
 
     return item;

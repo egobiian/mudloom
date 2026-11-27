@@ -11,8 +11,12 @@ import type {
 } from '@mudloom/shared';
 
 import healingDraught from '../items/healing-draught.ts';
+import thighboneClub from '../items/thighbone-club.ts';
+import bonePassage from '../rooms/bone-passage.ts';
 import darkCave from '../rooms/dark-cave.ts';
 import forestPath from '../rooms/forest-path.ts';
+import greatHollow from '../rooms/great-hollow.ts';
+import stillPool from '../rooms/still-pool.ts';
 import tavern from '../rooms/tavern.ts';
 import townSquare from '../rooms/town-square.ts';
 
@@ -40,8 +44,16 @@ import townSquare from '../rooms/town-square.ts';
 // its health and its damage, and travels with the creature after that. It has
 // to travel: by the time anything drops, the creature is out of the world and
 // in no room's list, which is the only place its protoId could be read again.
+//
+// Its gold is declared here beside its loot, because a creature's purse is part
+// of what it leaves. Unlike the loot it is never rolled and never lies on a
+// floor: it is a fixed amount, shared out by combat.ts the moment the creature
+// falls, between the same players and by the same rule as its experience. There
+// is no item for it, so there is nothing for anybody to pick up or for the sweep
+// below to clear.
 export interface ILootBearer extends IEnemyDef {
   loot: readonly ILootEntry[];
+  gold: number;
 }
 
 // One thing a creature may leave, rolled on its own each time one falls, so a
@@ -67,12 +79,17 @@ const LOOT_LIFETIME_MS = 5 * 60 * 1000;
 // for its reason: a second walk of game/items/ would be a loader to keep in step
 // with the engine's. A new item a creature should be able to leave goes here as
 // well as in its table, or the entry naming it is skipped.
-const drops: readonly IItemDef[] = [healingDraught];
+const drops: readonly IItemDef[] = [healingDraught, thighboneClub];
 
 // Only a prototype that declares no `spawn` can be loot. The engine seeds one
 // that does whenever it has no instance anywhere at boot, so a drop of it that
 // expired would be back in its spawn rooms on the next restart: a creature
 // would be restocking the world rather than leaving something behind.
+//
+// The set names prototypes, not where an instance came from, and the sweep
+// below treats every instance of one as loot once it lies on a floor. A draught
+// bought from the merchant is one of them, and set down it expires like one a
+// goblin left: nothing records who made an instance, and a floor is a floor.
 const droppable = new Set(drops.filter((def) => def.spawn === undefined).map((def) => def.id));
 
 // The floors expiry is enforced on, by import, as combat.ts lists its enemies
@@ -80,10 +97,20 @@ const droppable = new Set(drops.filter((def) => def.spawn === undefined).map((de
 // lies there for good.
 //
 // Floors only. A carried item is never swept, whatever it carries: what a player
-// picked up is theirs to keep. One put down again keeps the expiry it was
-// dropped with, since its values travel with it, so taking a drop and setting it
-// back down is not a way to wind its clock back.
-const floors: readonly IRoomDef[] = [darkCave, forestPath, tavern, townSquare];
+// picked up or paid for is theirs to keep for as long as they hold it. One put
+// down again keeps the expiry it was dropped with, since its values travel with
+// it, so taking a drop and setting it back down is not a way to wind its clock
+// back. One that never had an expiry, a bought draught, is given one by the
+// sweep the first time it finds it down here.
+const floors: readonly IRoomDef[] = [
+  darkCave,
+  forestPath,
+  tavern,
+  townSquare,
+  stillPool,
+  bonePassage,
+  greatHollow,
+];
 
 // Checked rather than believed, because a creature's file runs type-stripped:
 // an id that names no droppable item would answer no-prototype at every kill,
@@ -122,6 +149,16 @@ export function lootTableOf(enemy: IEnemyDef): readonly ILootEntry[] {
   return loot.flatMap((entry: unknown): ILootEntry[] =>
     isUsableEntry(entry) ? [{ item: entry.item, chance: entry.chance }] : [],
   );
+}
+
+// What one creature carries, read once at load by combat.ts with its loot and
+// checked as experienceOf checks experience: anything but a positive whole number
+// is no gold, so one mistake in a creature's file costs that creature its purse
+// and never a kill.
+export function goldOf(enemy: IEnemyDef): number {
+  const { gold } = enemy as Partial<ILootBearer>;
+
+  return gold !== undefined && Number.isSafeInteger(gold) && gold > 0 ? gold : 0;
 }
 
 // How a drop ended, for combat.ts to carry with the rest of a round. Never
@@ -330,16 +367,19 @@ function restamp(item: IItemPublic, roomId: string, engine: IEngineAPI): Step {
 //
 // Item values are stored by autosave while the instance itself is written at
 // once, so a crash in the interval after a drop can leave the drop on its floor
-// with no expiry. That is closed here rather than left to linger: every
-// instance of a droppable prototype came from dropLoot, since none declares
-// spawn and nothing else in this world makes one, so one without a readable
-// expiry can only be a drop whose value was lost, and it is given one now. A
-// world that starts handing these out some other road, a merchant selling
-// draughts, has to tell those apart from loot before it does, or anything it
-// sells that is set down on a floor goes the way of a drop.
+// with no expiry. That is closed here rather than left to linger: an instance
+// of a droppable prototype found on a floor without a readable expiry is given
+// a whole lifetime from now, whoever made it. Most are a drop whose value was
+// lost. The rest are draughts the merchant sold, which carry no expiry because
+// nothing sets one on a purchase, and the rule is the same for them on purpose:
+// a draught set down on a floor goes the way of loot, so a bought one is the
+// buyer's for as long as they carry it and no longer than any other once they
+// let it go. Telling the two apart would take a record of where each instance
+// came from, for a difference no player standing over one could see.
 //
 // Anything else with no expiry is not loot and is left where it is: the sword in
-// the cave and the fountain in the square are never touched. A fault is held to
+// the cave, an iron sword somebody bought and put down, and the fountain in the
+// square are never touched. A fault is held to
 // the end and raised once, as a tick holds its healing, so one floor that fails
 // costs no other floor its sweep.
 export function sweepExpiredLoot(engine: IEngineAPI): void {

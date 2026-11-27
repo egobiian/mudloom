@@ -16,6 +16,7 @@ const drop: ICommandDef = {
   // command has nowhere to offer but the floor under them.
   description: 'Put something you are carrying down in the room.',
   usage: 'drop <item>',
+  category: 'Combat & items',
   execute(playerId, args, engine) {
     // Joined rather than taken as the first word, for the reason `take` joins
     // one: a name is prose the creator wrote, and the parser has already split

@@ -39,11 +39,45 @@ function envPort(name: string, fallback: number): number {
   return Number(value);
 }
 
+function envCount(name: string, fallback: number): number {
+  const value = process.env[name]?.trim();
+  if (!value) return fallback;
+  // A count of players is a whole number from 1 up. Matching the digits, as
+  // envPort does, keeps `1e3` or `0x10` from becoming a number the operator
+  // never typed, and a zero is refused with them: a game that lets nobody in is
+  // a mistake rather than a setting.
+  if (!/^\d+$/.test(value) || Number(value) < 1 || !Number.isSafeInteger(Number(value))) {
+    console.warn(`${name}="${value}" is not a whole number of at least 1; using ${fallback}`);
+    return fallback;
+  }
+  return Number(value);
+}
+
 // One logger for the process, chosen here and handed to both the libraries that
 // have something to say. Neither the engine nor the store implementation picks
 // its own stream — a library that writes to stdout has taken a decision that was
 // not its to take — so the decision is made once, in the file that runs.
 const logger = consoleLogger;
+
+// SQLite's own name for a database with no file behind it, gone when the
+// process ends.
+const IN_MEMORY = ':memory:';
+
+// Where players are kept. Left unset, that is a SQLite file under data/, which
+// .gitignore already ignores: players are stored there and resume where they
+// left off, across reconnections and restarts. The default is anchored to this
+// module like every other path here; a path given in the variable is read
+// verbatim, so a relative one is relative to the working directory, and a
+// deployment that keeps its data on a mounted volume points it there with no
+// edit to source.
+//
+// Set to ':memory:', the game keeps nothing instead: no file is created, and
+// each player is forgotten the moment their session ends — their character,
+// items and values with them — so a public demo carries nobody's progress,
+// grows with nobody who has left, and leaves no character behind for someone
+// else to claim by typing its name.
+const DB_PATH = envText('MUD_DB_PATH', join(root, 'data', 'mudloom.db'));
+const KEEP_PLAYERS = DB_PATH !== IN_MEMORY;
 
 // How many pulses a session is held after its connection drops. At the
 // engine's default rate of four a second, 120 is thirty seconds: long enough to
@@ -51,7 +85,10 @@ const logger = consoleLogger;
 // nobody came back for does not linger. Because it is counted in pulses, it
 // scales if the rate changes. Not the GRACE_MS further down, which is how long
 // the process gets to shut down and has nothing to do with a player's session.
-const RECONNECT_GRACE_PULSES = 120;
+//
+// Only when players are kept. A game that forgets them on leave has nothing to
+// hold a session for: a dropped connection is the end of that character.
+const RECONNECT_GRACE_PULSES = KEEP_PLAYERS ? 120 : 0;
 
 // How many commands a session may send per window of pulses. At the engine's
 // default rate of four pulses a second, 8 is two seconds, so 20 per window is
@@ -60,6 +97,14 @@ const RECONNECT_GRACE_PULSES = 120;
 // a character, while a script flooding the server is cut off within a window.
 // Counted in pulses like the grace above, so it scales if the rate changes.
 const COMMAND_LIMIT: CommandLimit = { commands: 20, perPulses: 8 };
+
+// How many players the game holds at once; a join past it is told the game is
+// full. A hundred is far more than this world's seven rooms were written for
+// and far fewer than would trouble the process, so nobody playing meets it,
+// while a script opening sessions without end against a server strangers can
+// reach is stopped at a number. A deployment that wants another sets
+// MUD_MAX_PLAYERS, with no edit to source.
+const MAX_PLAYERS = envCount('MUD_MAX_PLAYERS', 100);
 
 // The one file in the repository that names both the engine and a protocol, and
 // now the engine and a database as well. That is the arrangement rather than an
@@ -72,14 +117,13 @@ const engine = new GameEngine({
   logger,
   reconnectGracePulses: RECONNECT_GRACE_PULSES,
   commandLimit: COMMAND_LIMIT,
+  maxPlayers: MAX_PLAYERS,
+  forgetPlayersOnLeave: !KEEP_PLAYERS,
   // Built here and handed over already open and already migrated, which is what
-  // lets loadWorld() read it below. The path gets the same treatment as the port
-  // — an environment variable with the repository's own default behind it — so a
-  // deployment that keeps its data on a mounted volume needs no edit to source.
-  // Anchored to this module like every other path here, and defaulting under
-  // data/, which .gitignore already ignores.
+  // lets loadWorld() read it below. The path is handed on as it was resolved
+  // above, ':memory:' included: that name is the store's own to understand.
   stores: makeSqliteStores({
-    dbPath: envText('MUD_DB_PATH', join(root, 'data', 'mudloom.db')),
+    dbPath: DB_PATH,
     logger,
   }),
   transports: [

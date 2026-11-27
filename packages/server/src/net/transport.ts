@@ -92,7 +92,7 @@ export type ServerMessage =
 // has nothing to check, so the check belongs to the implementation that has the
 // problem, which settles it before ever producing one of these.
 export type ClientMessage =
-  | { type: 'player:join'; username: string; resumeId?: string }
+  | { type: 'player:join'; username: string }
   | { type: 'player:command'; input: string };
 
 // One live connection, as the engine sees it: somewhere to send, and a way to

@@ -959,6 +959,28 @@ function assertItemDef(value: unknown, file: string): asserts value is IItemDef 
         'that can be picked up.',
     );
   }
+
+  // verb reaches every client as the word a button sends ahead of the item's
+  // name, so anything but one word breaks that line in silence: an empty one
+  // sends the bare name as a command, and one with a space in it sends two
+  // words the player never chose. The engine gives the word no other meaning,
+  // so the shape is the whole of what is checked — whether a command answers
+  // to it is the world's business, and a typo there fails at the click.
+  // A string is shown quoted through JSON, so the space or the empty string
+  // that made it wrong is visible in the message rather than read as 'a string'.
+  if (
+    'verb' in value &&
+    value.verb !== undefined &&
+    (typeof value.verb !== 'string' || !/^\S+$/.test(value.verb))
+  ) {
+    const shown =
+      typeof value.verb === 'string' ? JSON.stringify(value.verb) : describe(value.verb);
+    throw new Error(
+      `${file}: item '${id}' has verb set to ${shown}, not a single ` +
+        'word. verb is the one command word this item proposes to its holder, such as ' +
+        "'equip' or 'use', with no spaces; leave it out for an item that offers none.",
+    );
+  }
 }
 
 // Whether a world file is there, with ENOENT as the only answer that means no.

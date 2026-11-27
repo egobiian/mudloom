@@ -308,7 +308,11 @@ class TelnetConnection implements IPlayerConnection {
         this.write(
           rejection.reason === 'invalid-name'
             ? `${rejection.detail} Type another name.`
-            : `That name was refused (${rejection.reason}). Type another name.`,
+            : rejection.reason === 'not-ready'
+              ? 'The world is still loading. Type your name again in a moment.'
+              : rejection.reason === 'full'
+                ? 'The game is full. Type your name again in a little while.'
+                : `That name was refused (${rejection.reason}). Type another name.`,
         );
         return;
       }
@@ -522,10 +526,6 @@ class TelnetConnection implements IPlayerConnection {
       // Taken as the name whatever it says, including a blank line. What makes
       // a name acceptable is the session's to judge and it judges it — this
       // knows only that the protocol has nowhere else to put a first line.
-      //
-      // No resumeId: that exists for a client library reconnecting on a
-      // player's behalf, and nothing reconnects here. A person who dropped
-      // opens a new connection and types their name again.
       this.named = true;
       this.host.received(this, { type: 'player:join', username: line });
       return;

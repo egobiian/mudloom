@@ -6,6 +6,7 @@ const shout: ICommandDef = {
   name: 'shout',
   description: 'Shout to every player online, wherever they are.',
   usage: 'shout <words>',
+  category: 'Social',
   execute(playerId, args, engine) {
     const player = engine.getPlayer(playerId);
 
