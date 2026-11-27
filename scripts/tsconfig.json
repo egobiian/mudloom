@@ -1,0 +1,18 @@
+// The repository's own scripts, run as authored like app/: Node strips the
+// types, so nothing here is compiled. Outside the root solution, and checked by
+// its own `tsc -p` in the root `typecheck` script, against the packages' fresh
+// declarations. pack-fixture/ is included as well: it is the world a creator
+// would write, and it has to typecheck here before it is checked against the
+// tarballs.
+{
+  "extends": "../tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "allowImportingTsExtensions": true,
+    "types": ["node"],
+    "composite": false,
+    "declaration": false,
+    "declarationMap": false
+  },
+  "include": ["."]
+}
