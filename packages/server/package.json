@@ -1,6 +1,6 @@
 {
   "name": "@mudloom/server",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "description": "The Mudloom engine: loads a world written in TypeScript and runs it for many players at once.",
   "keywords": [
     "mud",
@@ -47,6 +47,6 @@
     "prepack": "tsc --build"
   },
   "dependencies": {
-    "@mudloom/shared": "*"
+    "@mudloom/shared": "^0.1.0"
   }
 }

@@ -1,6 +1,6 @@
 {
   "name": "@mudloom/shared",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "description": "The contract shared by the Mudloom engine and its clients: entity, event and engine API types.",
   "keywords": [
     "mud",

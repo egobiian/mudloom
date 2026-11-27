@@ -1,6 +1,6 @@
 {
   "name": "@mudloom/transport-telnet",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "description": "A telnet transport for the Mudloom engine.",
   "keywords": [
     "mud",
@@ -47,12 +47,12 @@
     "prepack": "tsc --build"
   },
   "peerDependencies": {
-    "@mudloom/server": "*"
+    "@mudloom/server": "^0.1.0"
   },
   "dependencies": {
-    "@mudloom/shared": "*"
+    "@mudloom/shared": "^0.1.0"
   },
   "devDependencies": {
-    "@mudloom/server": "*"
+    "@mudloom/server": "^0.1.0"
   }
 }

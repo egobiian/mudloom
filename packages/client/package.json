@@ -1,6 +1,6 @@
 {
   "name": "@mudloom/client",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "description": "The Mudloom web client, prebuilt, and the path a transport serves it from.",
   "keywords": [
     "mud",
@@ -50,7 +50,7 @@
     "prepack": "npm run build"
   },
   "devDependencies": {
-    "@mudloom/shared": "*",
+    "@mudloom/shared": "^0.1.0",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
     "@vitejs/plugin-react": "^4.0.0",

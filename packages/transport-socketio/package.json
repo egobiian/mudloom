@@ -1,6 +1,6 @@
 {
   "name": "@mudloom/transport-socketio",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "description": "A socket.io transport for the Mudloom engine that can also serve the web client.",
   "keywords": [
     "mud",
@@ -48,13 +48,13 @@
     "prepack": "tsc --build"
   },
   "peerDependencies": {
-    "@mudloom/server": "*"
+    "@mudloom/server": "^0.1.0"
   },
   "dependencies": {
-    "@mudloom/shared": "*",
+    "@mudloom/shared": "^0.1.0",
     "socket.io": "^4.8.0"
   },
   "devDependencies": {
-    "@mudloom/server": "*"
+    "@mudloom/server": "^0.1.0"
   }
 }
