@@ -2,6 +2,12 @@
 # time. Creating and pushing the tag is a release decision, so it is the
 # maintainer's and never a script's: nothing in this repository creates one.
 #
+# Run by hand from the Actions tab instead, it is a rehearsal: every step runs,
+# on the branch chosen there, and the last one publishes with --dry-run, so the
+# whole release is exercised and nothing reaches the registry. A manual run
+# never publishes; only a tag does. GitHub offers the button once this file is
+# on the default branch.
+#
 # Authentication: npm trusted publishing (OIDC) once each package has this
 # workflow configured as its trusted publisher on npmjs.com, which needs the
 # package to exist there. Until then, the first release authenticates with an
@@ -13,6 +19,7 @@ name: Publish
 on:
   push:
     tags: ['v*']
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -31,6 +38,8 @@ jobs:
     # A named environment, so the maintainer can require an approval before
     # anything reaches the registry, and scope the token to this job alone.
     environment: npm
+    env:
+      REHEARSAL: ${{ github.event_name == 'workflow_dispatch' }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -42,6 +51,8 @@ jobs:
           node-version: 26
           registry-url: https://registry.npmjs.org
 
+      # A rehearsal has no tag, so it checks the one the manifests would need:
+      # every package at one version, on main.
       - name: Check the tag names the version on main
         run: |
           git merge-base --is-ancestor "$GITHUB_SHA" origin/main || {
@@ -50,7 +61,9 @@ jobs:
           }
           node --input-type=module -e '
             import { readdirSync, readFileSync } from "node:fs";
-            const tag = process.env.GITHUB_REF_NAME;
+            const tag = process.env.REHEARSAL === "true"
+              ? `v${JSON.parse(readFileSync("packages/shared/package.json", "utf8")).version}`
+              : process.env.GITHUB_REF_NAME;
             const wrong = readdirSync("packages")
               .map((dir) => JSON.parse(readFileSync(`packages/${dir}/package.json`, "utf8")))
               .filter((manifest) => `v${manifest.version}` !== tag)
@@ -59,6 +72,7 @@ jobs:
               console.error(`::error::${tag} does not match: ${wrong.join(", ")}`);
               process.exit(1);
             }
+            console.log(`Releasing ${tag}`);
           '
 
       - run: npm ci
@@ -81,5 +95,9 @@ jobs:
               echo "@mudloom/$name@$version is already published; skipping"
               continue
             fi
-            npm publish --workspace "@mudloom/$name" --provenance --access public
+            if [ "$REHEARSAL" = true ]; then
+              npm publish --workspace "@mudloom/$name" --access public --dry-run
+            else
+              npm publish --workspace "@mudloom/$name" --provenance --access public
+            fi
           done
