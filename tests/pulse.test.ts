@@ -25,7 +25,7 @@ import { makeSqliteStores } from '../packages/storage-sqlite/src/index.ts';
 // Imported by its real .ts extension, the same reasoning as every relative
 // import above: this file runs as authored, and tests/tsconfig.json allows
 // the extension.
-import { MemoryTransport } from '../transports/memory/index.ts';
+import { MemoryTransport } from '../packages/transport-memory/src/index.ts';
 import { SocketIOTransport } from '../transports/socketio/index.ts';
 
 // This file owns the engine's heartbeat: pulseMs, the loop start() runs and

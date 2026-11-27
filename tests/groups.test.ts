@@ -20,8 +20,8 @@ import type {
 } from '../packages/server/src/net/transport.ts';
 // In-memory stores: isolation with nothing on disk, never the project's data/.
 import { makeSqliteStores } from '../packages/storage-sqlite/src/index.ts';
-import { MemoryTransport } from '../transports/memory/index.ts';
-import type { IMemoryClient } from '../transports/memory/index.ts';
+import { MemoryTransport } from '../packages/transport-memory/src/index.ts';
+import type { IMemoryClient } from '../packages/transport-memory/src/index.ts';
 import { TelnetTransport } from '../transports/telnet/index.ts';
 
 const HUB_SOURCE = `

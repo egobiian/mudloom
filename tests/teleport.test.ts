@@ -17,8 +17,8 @@ import type { ILogger } from '../packages/server/src/logging/logger.ts';
 import type { ServerMessage } from '../packages/server/src/net/transport.ts';
 import { makeSqliteStores } from '../packages/storage-sqlite/src/index.ts';
 import type { ITransport } from '../packages/server/src/net/transport.ts';
-import { MemoryTransport } from '../transports/memory/index.ts';
-import type { IMemoryClient } from '../transports/memory/index.ts';
+import { MemoryTransport } from '../packages/transport-memory/src/index.ts';
+import type { IMemoryClient } from '../packages/transport-memory/src/index.ts';
 import { SocketIOTransport } from '../transports/socketio/index.ts';
 import { TelnetTransport } from '../transports/telnet/index.ts';
 

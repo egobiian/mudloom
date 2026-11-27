@@ -25,10 +25,10 @@ import { MAX_JSON_BYTES } from '../packages/server/src/persistence/json-value.ts
 // file in its own temporary directory. Nothing here ever reaches the project's
 // own data/.
 import { makeSqliteStores } from '../packages/storage-sqlite/src/index.ts';
-import { MemoryTransport } from '../transports/memory/index.ts';
+import { MemoryTransport } from '../packages/transport-memory/src/index.ts';
 import { SocketIOTransport } from '../transports/socketio/index.ts';
 import { TelnetTransport } from '../transports/telnet/index.ts';
-import type { IMemoryClient } from '../transports/memory/index.ts';
+import type { IMemoryClient } from '../packages/transport-memory/src/index.ts';
 
 const silentLogger: ILogger = {
   debug: () => {},

@@ -36,8 +36,8 @@ import { makeSqliteStores } from '../packages/storage-sqlite/src/index.ts';
 // The three implementations under test, each imported by its real .ts
 // extension for the same reason as every relative import above: this file
 // runs as authored, and tests/tsconfig.json allows the extension.
-import { MemoryTransport } from '../transports/memory/index.ts';
-import type { IMemoryClient } from '../transports/memory/index.ts';
+import { MemoryTransport } from '../packages/transport-memory/src/index.ts';
+import type { IMemoryClient } from '../packages/transport-memory/src/index.ts';
 import { SocketIOTransport } from '../transports/socketio/index.ts';
 import { TelnetTransport } from '../transports/telnet/index.ts';
 

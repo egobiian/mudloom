@@ -12,8 +12,8 @@ import type { ServerMessage } from '../packages/server/src/net/transport.ts';
 import type { IStores } from '../packages/server/src/persistence/stores.ts';
 // Every engine here is in memory: nothing reaches the project's own data/.
 import { makeSqliteStores } from '../packages/storage-sqlite/src/index.ts';
-import { MemoryTransport } from '../transports/memory/index.ts';
-import type { IMemoryClient } from '../transports/memory/index.ts';
+import { MemoryTransport } from '../packages/transport-memory/src/index.ts';
+import type { IMemoryClient } from '../packages/transport-memory/src/index.ts';
 
 const PULSE_MS = 5;
 const LONG_GRACE = 40;

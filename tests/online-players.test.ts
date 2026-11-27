@@ -10,8 +10,8 @@ import type { ILogger } from '../packages/server/src/logging/logger.ts';
 import type { ServerMessage } from '../packages/server/src/net/transport.ts';
 // In-memory stores: isolation with nothing on disk, never the project's data/.
 import { makeSqliteStores } from '../packages/storage-sqlite/src/index.ts';
-import { MemoryTransport } from '../transports/memory/index.ts';
-import type { IMemoryClient } from '../transports/memory/index.ts';
+import { MemoryTransport } from '../packages/transport-memory/src/index.ts';
+import type { IMemoryClient } from '../packages/transport-memory/src/index.ts';
 
 const HUB_SOURCE = `
 export default { id: 'hub', name: 'Hub', start: true, exits: { east: 'annex' } };

@@ -26,8 +26,8 @@ import { makeSqliteStores } from '../packages/storage-sqlite/src/index.ts';
 // is a plain function call and send() is a synchronous array push, so what
 // this file is racing is ConnectionHandler.join() against a socket dying,
 // never against a wire.
-import { MemoryTransport } from '../transports/memory/index.ts';
-import type { IMemoryClient } from '../transports/memory/index.ts';
+import { MemoryTransport } from '../packages/transport-memory/src/index.ts';
+import type { IMemoryClient } from '../packages/transport-memory/src/index.ts';
 
 // This file exists for one race, and its own reason not to live inside
 // tests/multiplayer.test.ts or tests/persistence.test.ts beside every other

@@ -25,8 +25,8 @@ import { makeSqliteStores } from '../packages/storage-sqlite/src/index.ts';
 // tests/memory-transport-session.test.ts gives for its own import: connect()
 // is a plain function call and send() is a synchronous array push, so a
 // failure here is a bug in the engine or the world, never in a wire.
-import { MemoryTransport } from '../transports/memory/index.ts';
-import type { IMemoryClient } from '../transports/memory/index.ts';
+import { MemoryTransport } from '../packages/transport-memory/src/index.ts';
+import type { IMemoryClient } from '../packages/transport-memory/src/index.ts';
 
 import { createStubEngine } from './engine-stub.ts';
 

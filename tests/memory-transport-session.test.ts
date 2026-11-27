@@ -32,8 +32,8 @@ import { makeSqliteStores } from '../packages/storage-sqlite/src/index.ts';
 // returns — which is what lets every assertion below read a list rather
 // than wait on an event. A failure here is a bug in the engine, not in a
 // wire or in a loaded machine.
-import { MemoryTransport } from '../transports/memory/index.ts';
-import type { IMemoryClient } from '../transports/memory/index.ts';
+import { MemoryTransport } from '../packages/transport-memory/src/index.ts';
+import type { IMemoryClient } from '../packages/transport-memory/src/index.ts';
 
 // Injected so the suite never prints the engine's own output, the same
 // reasoning every other suite gives for its own copy.

@@ -23,8 +23,8 @@ import type { IPlayerStore, IStores } from '../packages/server/src/persistence/s
 // an in-memory database dies with the connection that opened it. Nothing here
 // ever reaches the project's own data/.
 import { makeSqliteStores } from '../packages/storage-sqlite/src/index.ts';
-import { MemoryTransport } from '../transports/memory/index.ts';
-import type { IMemoryClient } from '../transports/memory/index.ts';
+import { MemoryTransport } from '../packages/transport-memory/src/index.ts';
+import type { IMemoryClient } from '../packages/transport-memory/src/index.ts';
 
 // Short enough that a suite of waits stays quick, long enough that the timer
 // callback is not racing the test body on every turn.

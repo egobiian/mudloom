@@ -18,8 +18,8 @@ import { RETURN_PULSES } from '../game/behaviour/respawn.ts';
 import { ROUND_PULSES } from '../game/behaviour/rhythm.ts';
 import world from '../game/world.ts';
 import { makeSqliteStores } from '../packages/storage-sqlite/src/index.ts';
-import { MemoryTransport } from '../transports/memory/index.ts';
-import type { IMemoryClient } from '../transports/memory/index.ts';
+import { MemoryTransport } from '../packages/transport-memory/src/index.ts';
+import type { IMemoryClient } from '../packages/transport-memory/src/index.ts';
 
 // The engine's own pulse timer, made steppable on request. The engine calls
 // setInterval from node:timers, so this is where a test takes the beat in hand

@@ -14,8 +14,8 @@ import goblin from '../game/enemies/goblin.ts';
 import oldMerchant from '../game/npcs/old-merchant.ts';
 import world from '../game/world.ts';
 import { makeSqliteStores } from '../packages/storage-sqlite/src/index.ts';
-import { MemoryTransport } from '../transports/memory/index.ts';
-import type { IMemoryClient } from '../transports/memory/index.ts';
+import { MemoryTransport } from '../packages/transport-memory/src/index.ts';
+import type { IMemoryClient } from '../packages/transport-memory/src/index.ts';
 
 const silentLogger: ILogger = {
   debug: () => {},

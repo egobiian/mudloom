@@ -28,8 +28,8 @@ import { MIGRATIONS } from '../packages/storage-sqlite/src/migrations.ts';
 // send() is a synchronous array push, so a failure here is a bug in the
 // engine or the store, never in a wire — the same reasoning
 // tests/memory-transport-session.test.ts gives for its own import.
-import { MemoryTransport } from '../transports/memory/index.ts';
-import type { IMemoryClient } from '../transports/memory/index.ts';
+import { MemoryTransport } from '../packages/transport-memory/src/index.ts';
+import type { IMemoryClient } from '../packages/transport-memory/src/index.ts';
 
 import { runStoreContractSuite } from './store-contract.ts';
 
