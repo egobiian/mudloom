@@ -77,16 +77,21 @@ function tick(): Promise<void> {
   });
 }
 
-// Waits on the observed condition, not on a duration. The bound only turns a
-// condition that never holds into a failure instead of a hang.
+// Waits on the observed condition, not on a duration. The deadline only turns a
+// condition that never holds into a failure instead of a hang. It is a time and
+// not a count of turns of the loop: what a test waits on can cross a real
+// socket, and how many turns that takes depends on the machine — a bound of
+// turns that holds on a laptop runs out on a slower CI runner first.
+const UNTIL_MS = 5000;
+
 async function until(condition: () => boolean): Promise<void> {
-  for (let i = 0; i < 1000; i += 1) {
-    if (condition()) {
-      return;
+  const deadline = Date.now() + UNTIL_MS;
+  while (!condition()) {
+    if (Date.now() > deadline) {
+      throw new Error('Condition never held.');
     }
     await tick();
   }
-  throw new Error('Condition never held.');
 }
 
 // Enough turns for anything already in flight to have arrived, for asserting
