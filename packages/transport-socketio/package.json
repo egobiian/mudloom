@@ -1,21 +1,60 @@
 {
   "name": "@mudloom/transport-socketio",
   "version": "0.0.0",
+  "description": "A socket.io transport for the Mudloom engine that can also serve the web client.",
+  "keywords": [
+    "mud",
+    "multiplayer",
+    "text-game",
+    "game-engine",
+    "typescript",
+    "transport",
+    "socket.io",
+    "websocket"
+  ],
+  "homepage": "https://github.com/egobiian/mudloom/tree/main/packages/transport-socketio#readme",
+  "bugs": {
+    "url": "https://github.com/egobiian/mudloom/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/egobiian/mudloom.git",
+    "directory": "packages/transport-socketio"
+  },
+  "license": "MIT",
   "type": "module",
+  "engines": {
+    "node": ">=26"
+  },
+  "sideEffects": false,
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {
     ".": {
-      "import": "./dist/index.js",
-      "types": "./dist/index.d.ts"
-    }
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "src"
+  ],
+  "publishConfig": {
+    "access": "public"
   },
   "scripts": {
-    "build": "tsc"
+    "build": "tsc --build",
+    "prepack": "tsc --build"
+  },
+  "peerDependencies": {
+    "@mudloom/server": "*"
   },
   "dependencies": {
-    "@mudloom/server": "*",
     "@mudloom/shared": "*",
     "socket.io": "^4.8.0"
+  },
+  "devDependencies": {
+    "@mudloom/server": "*"
   }
 }
