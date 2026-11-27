@@ -22,7 +22,7 @@ import type {
 import { makeSqliteStores } from '../packages/storage-sqlite/src/index.ts';
 import { MemoryTransport } from '../packages/transport-memory/src/index.ts';
 import type { IMemoryClient } from '../packages/transport-memory/src/index.ts';
-import { TelnetTransport } from '../transports/telnet/index.ts';
+import { TelnetTransport } from '../packages/transport-telnet/src/index.ts';
 
 const HUB_SOURCE = `
 export default { id: 'hub', name: 'Hub', start: true, exits: { east: 'annex' } };
