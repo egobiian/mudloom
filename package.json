@@ -17,9 +17,6 @@
     "typecheck": "tsc --build && tsc -p app/tsconfig.json && tsc -p transports/tsconfig.json && tsc -p tests/tsconfig.json",
     "test": "vitest run --passWithNoTests"
   },
-  "dependencies": {
-    "socket.io": "^4.8.0"
-  },
   "devDependencies": {
     "@types/node": "^26.2.0",
     "socket.io-client": "^4.8.3",

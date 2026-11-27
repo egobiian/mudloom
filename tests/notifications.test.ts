@@ -32,7 +32,7 @@ import { makeSqliteStores } from '../packages/storage-sqlite/src/index.ts';
 // The transport both engines in this file open sockets through. Imported by
 // its real .ts extension, the same reasoning as every relative import above:
 // this file runs as authored, and tests/tsconfig.json allows the extension.
-import { SocketIOTransport } from '../transports/socketio/index.ts';
+import { SocketIOTransport } from '../packages/transport-socketio/src/index.ts';
 
 import { createStubEngine } from './engine-stub.ts';
 

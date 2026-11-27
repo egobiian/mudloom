@@ -38,7 +38,7 @@ import { makeSqliteStores } from '../packages/storage-sqlite/src/index.ts';
 // runs as authored, and tests/tsconfig.json allows the extension.
 import { MemoryTransport } from '../packages/transport-memory/src/index.ts';
 import type { IMemoryClient } from '../packages/transport-memory/src/index.ts';
-import { SocketIOTransport } from '../transports/socketio/index.ts';
+import { SocketIOTransport } from '../packages/transport-socketio/src/index.ts';
 import { TelnetTransport } from '../transports/telnet/index.ts';
 
 import { runTransportContractSuite } from './transport-contract.ts';

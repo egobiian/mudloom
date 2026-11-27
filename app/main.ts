@@ -3,8 +3,7 @@ import { join } from 'node:path';
 import { consoleLogger, GameEngine } from '@mudloom/server';
 import type { CommandLimit } from '@mudloom/server';
 import { makeSqliteStores } from '@mudloom/storage-sqlite';
-
-import { SocketIOTransport } from '../transports/socketio/index.ts';
+import { SocketIOTransport } from '@mudloom/transport-socketio';
 
 // Anchored to the module, not the working directory: the latter changes with
 // the launch mode. This file runs as authored in every mode, so its own

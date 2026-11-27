@@ -4,6 +4,7 @@
     { "path": "./packages/shared" },
     { "path": "./packages/server" },
     { "path": "./packages/storage-sqlite" },
+    { "path": "./packages/transport-socketio" },
     { "path": "./packages/transport-memory" },
     { "path": "./packages/client" },
     { "path": "./packages/client/tsconfig.node.json" },

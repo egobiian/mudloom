@@ -36,7 +36,7 @@ import { makeSqliteStores } from '../packages/storage-sqlite/src/index.ts';
 // through. Imported by its real .ts extension, the same reasoning as every
 // relative import above: this file runs as authored, and tests/tsconfig.json
 // allows the extension.
-import { SocketIOTransport } from '../transports/socketio/index.ts';
+import { SocketIOTransport } from '../packages/transport-socketio/src/index.ts';
 
 // Read-only: this file imports the world's own `look` the same way it would
 // import any other module, because that command is the one piece of shipped

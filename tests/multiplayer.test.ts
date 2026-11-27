@@ -25,7 +25,7 @@ import { makeSqliteStores } from '../packages/storage-sqlite/src/index.ts';
 // The transport this suite actually opens sockets through. Imported by its
 // real .ts extension, the same reasoning as every relative import above: this
 // file runs as authored, and tests/tsconfig.json allows the extension.
-import { SocketIOTransport } from '../transports/socketio/index.ts';
+import { SocketIOTransport } from '../packages/transport-socketio/src/index.ts';
 
 // Injected so the suite never prints the engine's own output — that the
 // engine can be silenced this way is itself part of the contract under test.
