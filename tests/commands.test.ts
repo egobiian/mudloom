@@ -30,13 +30,13 @@ import type { ILogger } from '../packages/server/src/logging/logger.ts';
 // nothing on disk, no shared state between test files and no cleanup step, the
 // same way port: 0 gets an isolated port. Nothing here ever reaches the
 // project's own data/.
-import { makeSqliteStores } from '../storage/src/index.ts';
+import { makeSqliteStores } from '../packages/storage-sqlite/src/index.ts';
 
 // The transport this suite's "say over the wire" block opens sockets
 // through. Imported by its real .ts extension, the same reasoning as every
 // relative import above: this file runs as authored, and tests/tsconfig.json
 // allows the extension.
-import { SocketIOTransport } from '../transports/socketio/index.ts';
+import { SocketIOTransport } from '../packages/transport-socketio/src/index.ts';
 
 // Read-only: this file imports the world's own `look` the same way it would
 // import any other module, because that command is the one piece of shipped

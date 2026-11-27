@@ -17,10 +17,10 @@ import type { ILogger } from '../packages/server/src/logging/logger.ts';
 import type { ServerMessage } from '../packages/server/src/net/transport.ts';
 // An in-memory database per engine: isolation with nothing on disk, the same
 // way port: 0 gets an isolated port. Nothing here touches the project's data/.
-import { makeSqliteStores } from '../storage/src/index.ts';
-import { MemoryTransport } from '../transports/memory/index.ts';
-import type { IMemoryClient } from '../transports/memory/index.ts';
-import { TelnetTransport } from '../transports/telnet/index.ts';
+import { makeSqliteStores } from '../packages/storage-sqlite/src/index.ts';
+import { MemoryTransport } from '../packages/transport-memory/src/index.ts';
+import type { IMemoryClient } from '../packages/transport-memory/src/index.ts';
+import { TelnetTransport } from '../packages/transport-telnet/src/index.ts';
 
 const silentLogger: ILogger = {
   debug: () => {},

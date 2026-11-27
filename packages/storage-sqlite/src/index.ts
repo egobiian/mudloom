@@ -1,19 +1,17 @@
 import type { ILogger, IStores } from '@mudloom/server';
 
-import { Database } from './Database.ts';
-import { ItemStore } from './ItemStore.ts';
-import { PlayerStore } from './PlayerStore.ts';
+import { Database } from './Database.js';
+import { ItemStore } from './ItemStore.js';
+import { PlayerStore } from './PlayerStore.js';
 
 // The entry point of this store implementation. Whoever wires a world to the
 // engine imports from here, exactly as they import a transport from
-// transports/socketio/: what the directory holds inside stays its own business,
-// and the engine is handed an IStores that names no database.
+// @mudloom/transport-socketio: what the package holds inside stays its own
+// business, and the engine is handed an IStores that names no database.
 //
-// The .ts extensions above are the real ones, because Node runs this side of the
-// repository as authored — it erases the types and never rewrites a specifier.
-// Nothing here imports an npm package: the driver is node:sqlite, which ships
-// with the Node this project already requires, which is what lets this directory
-// run as source with nothing installed for it.
+// Nothing here imports an npm package at runtime: the driver is node:sqlite,
+// which ships with the Node this project already requires, so installing this
+// package installs no database driver beside it.
 
 export interface SqliteStoresOptions {
   // A filesystem path, or ':memory:' for a database that lives as long as the

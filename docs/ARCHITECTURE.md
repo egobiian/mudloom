@@ -1,7 +1,7 @@
 # Technical Analysis — Mudloom: MUD Engine/Toolkit (TypeScript)
 
-> **Last updated:** 2026-11-26
-> **Status:** In development — this document describes the design and may run ahead of what is built. Where it does, the text says so in words: authentication, npm publication and running more than one process are future work (§13.5). §14 lists what exists today; to find out exactly what a piece does, read the code.
+> **Last updated:** 2026-11-27
+> **Status:** In development — this document describes the design and may run ahead of what is built. Where it does, the text says so in words: authentication, running more than one process and a scaffolding CLI are future work, and publishing the packages to npm is prepared but not done (§13.5). §14 lists what exists today; to find out exactly what a piece does, read the code.
 
 ## 1. Project Vision
 
@@ -9,7 +9,7 @@
 
 Requires **Node.js ≥ 26**. The floor is 26 because the two native features this design leans on hardest — `node:sqlite` and TypeScript type stripping — are both stable from that version. Native Node.js APIs — `node:http`, `node:crypto`, `node:sqlite` — cover what would otherwise be dependencies. Persistence included: it runs on SQLite through the built-in `node:sqlite` module (§9.1).
 
-Package versioning and npm publication, including a scaffolding CLI, are future work: nothing is published, and every package sits at `0.0.0` (§13.5).
+Everything a game needs to run is a package, and the packages are prepared for npm: all seven sit at version `0.1.0`, and a workflow publishes them. Nothing has been published yet, and a scaffolding CLI is future work (§13.5).
 
 ---
 
@@ -21,7 +21,7 @@ Package versioning and npm publication, including a scaffolding CLI, are future 
 | **End-to-end type safety** | Types shared between server and client. WebSocket events are typed on both ends. Game definitions (rooms, NPCs, enemies, items) are TypeScript interfaces. |
 | **Monorepo** | Native npm workspaces. |
 | **Native HTTP server** | `node:http` + a custom static file middleware (~30 lines), inside the web transport rather than the engine. |
-| **Transport with a seam** | The engine declares what it needs from a transport (§7) and is handed an implementation built outside it — `transports/socketio` today, `transports/memory` and `transports/telnet` beside it — without ever learning which protocol is running. |
+| **Transport with a seam** | The engine declares what it needs from a transport (§7) and is handed an implementation built outside it — `@mudloom/transport-socketio` today, `@mudloom/transport-memory` and `@mudloom/transport-telnet` beside it — without ever learning which protocol is running. |
 | **Persistence with a seam** | SQLite in one file, through `node:sqlite`, no server to run and nothing to install. The seam is the pair of store interfaces the engine declares (§9.3); an executable contract (§9.9) says what a replacement must do. |
 | **React client** | Vite + React. The client imports the same types as the server. |
 | **Minimal entities** | Game entity interfaces require only what the engine reads: `id` and `name` on every entity, plus `exits` on a room and `room` on a character. Everything else is optional and added as needed by the world creator. |
@@ -62,7 +62,7 @@ Package versioning and npm publication, including a scaffolding CLI, are future 
 └─────────────────────────────────────────────────────────────────────────┘
 ```
 
-The line marked "a transport" is the boundary the engine itself holds no socket behind. `@mudloom/server` declares the seam on the box's own edge instead — "Transport seam" above — and is handed an implementation built outside it; the diagram draws the one this repository runs, `SocketIOTransport`, which lives in `transports/` beside `game/` and `app/` rather than inside any package (§7).
+The line marked "a transport" is the boundary the engine itself holds no socket behind. `@mudloom/server` declares the seam on the box's own edge instead — "Transport seam" above — and is handed an implementation built outside it; the diagram draws the one this repository runs, `SocketIOTransport`, which lives in its own package, `@mudloom/transport-socketio`, rather than in `@mudloom/server` (§7).
 
 ### 3.1 Data Flow
 
@@ -72,8 +72,8 @@ The line marked "a transport" is the boundary the engine itself holds no socket 
      │  socket.io-client  (typed: ServerToClientEvents / ClientToServerEvents)
      ▼
 ┌────────────────┐
-│  node:http     │─── SocketIOTransport, in transports/ — serves the client
-│  + socket.io   │    build (static files) too
+│  node:http     │─── SocketIOTransport, from its own package — serves the
+│  + socket.io   │    client build (static files) too
 └───────┬────────┘
         │  ITransportHost.received()
         ▼
@@ -96,14 +96,16 @@ The registry holds three commands the engine ships — `help`, `who`, `quit` —
 
 ## 4. Technology Stack
 
-### Production (4 packages)
+### Runtime (4 packages)
+
+What runs when a game is played: on the server, or bundled into the page `@mudloom/client` ships. Only `socket.io` is installed by a game; the other three reach it already inside that page.
 
 | Package | Use | Installed by |
 |---|---|---|
-| `socket.io` | WebSocket server: the connection itself, and the automatic reconnection a dropped network needs, typed against the event maps in `@mudloom/shared`. | the repository root, for `transports/socketio` |
-| `socket.io-client` | WebSocket client. Shares the typed event interfaces with the server. | `@mudloom/client`, and the repository root as a devDependency, for the test suite |
-| `react` | Component composition for the game UI. | `@mudloom/client` |
-| `react-dom` | DOM renderer for React. | `@mudloom/client` |
+| `socket.io` | WebSocket server: the connection itself, and the automatic reconnection a dropped network needs, typed against the event maps in `@mudloom/shared`. | `@mudloom/transport-socketio` |
+| `socket.io-client` | WebSocket client. Shares the typed event interfaces with the server. | `@mudloom/client` as a devDependency, bundled into the page, and the repository root as a devDependency, for the test suite |
+| `react` | Component composition for the game UI. | `@mudloom/client` as a devDependency, bundled into the page |
+| `react-dom` | DOM renderer for React. | `@mudloom/client` as a devDependency, bundled into the page |
 
 ### Development (4 packages)
 
@@ -114,7 +116,7 @@ The registry holds three commands the engine ships — `help`, `who`, `quit` —
 | `@vitejs/plugin-react` | Vite plugin for JSX/TSX. |
 | `vitest` | Testing. Native TS compatible, same config as Vite. |
 
-There is no `tsx` and no build step for the server side of the repository: Node ≥ 26 runs `app/main.ts`, `transports/`, `storage/` and `game/` as authored through native type stripping (§10), and `node --watch` restarts on change in development.
+There is no `tsx`. Node ≥ 26 runs `app/main.ts`, `scripts/` and `game/` as authored through native type stripping (§10), and `node --watch` restarts on change in development; the engine, the stores and the transports are compiled packages under `packages/`.
 
 ### Types (development)
 
@@ -124,17 +126,17 @@ There is no `tsx` and no build step for the server side of the repository: Node 
 | `@types/react` | React typings. React ships none of its own, and `jsx: react-jsx` does not typecheck without them. |
 | `@types/react-dom` | Typings for the DOM renderer. |
 
-**Total: 4 production + 7 development = 11 packages**, `@types` included: a dependency the build fails without is a dependency.
+**Total: 4 runtime + 7 development = 11 packages**, `@types` included: a dependency the build fails without is a dependency.
 
-**No database package appears anywhere in that list, and no protocol one either.** Persistence runs on `node:sqlite`, which ships with the Node.js this project already requires (§9.1); `@mudloom/server` has no third-party production dependency at all — only `@mudloom/shared`. `socket.io` is `transports/socketio`'s dependency, and it sits in the root `package.json` rather than in any workspace's because that manifest is the creator's, the same one that already owns `app/main.ts`. A creator who replaces `transports/socketio` with a transport of their own, or `storage/` with Postgres, edits their own manifest and a directory beside `game/`; the engine's dependency list moves for neither.
+**No database package appears anywhere in that list, and no protocol one either.** Persistence runs on `node:sqlite`, which ships with the Node.js this project already requires (§9.1); `@mudloom/server` has no third-party production dependency at all — only `@mudloom/shared`. `socket.io` is a dependency of `@mudloom/transport-socketio`, and of nothing else that ships. A creator who replaces that transport with one of their own, or `@mudloom/storage-sqlite` with a store for another database, changes which packages their entry point imports; the engine's dependency list moves for neither. `@mudloom/storage-sqlite` and the three transports declare `@mudloom/server` as a peer dependency, so a game resolves one copy of the engine.
 
-That is why the count above is the *template's* budget rather than the engine's. Somebody who installs `@mudloom/server` from npm, writes their own stores and brings their own transport installs one package: `@mudloom/shared`.
+That is why the count above is the *template's* budget rather than the engine's. Somebody who installs `@mudloom/server` (from npm, once the packages are published), writes their own stores and brings their own transport installs one package: `@mudloom/shared`. The client is the other way round: `@mudloom/client` ships its page already bundled, so a game that serves it installs neither React nor a bundler, and the packages that go into the page are its development dependencies.
 
 ---
 
 ## 5. Monorepo Structure
 
-The tree below is the repository's shape. Every directory and file in it exists, with one exception: under `tests/` it names a representative handful of suites, not all of them. `tests/` holds one `*.test.ts` file per subject, and the file name says which.
+The tree below is the repository's shape. Every directory and file in it exists, with one exception: under `tests/` it names a representative handful of suites, not all of them. `tests/` holds one `*.test.ts` file per subject, and the file name says which. Every package under `packages/` also holds a `LICENSE` and a short `README.md`, which the tree leaves out.
 
 ```
 mudloom/
@@ -175,26 +177,15 @@ mudloom/
 │   ├── tsconfig.json             # Typechecking gate, emits nothing (§10)
 │   └── main.ts                   # Builds transports + engine and starts it
 │
-├── transports/                   # ITransport implementations — outside every package
-│   ├── tsconfig.json             # One project for the whole directory (§7.1, §10)
-│   ├── socketio/                 # The web transport app/main.ts uses
-│   │   ├── index.ts
-│   │   └── SocketIOTransport.ts  # node:http + socket.io + static files + /healthz
-│   ├── memory/                   # No port, no wire — built for the test suite
-│   │   ├── index.ts
-│   │   └── MemoryTransport.ts
-│   └── telnet/                   # A deliberately minimal demonstration, over node:net
-│       ├── index.ts
-│       └── TelnetTransport.ts
-│
-├── storage/                      # The default store implementation — swappable
+├── scripts/                      # The repository's own scripts, run as authored (§10)
 │   ├── tsconfig.json             # Typechecking gate, emits nothing (§10)
-│   └── src/
-│       ├── index.ts              # makeSqliteStores(): the one export app/ needs
-│       ├── migrations.ts         # append-only SQL migrations, applied in order (§9.5)
-│       ├── Database.ts           # open, pragmas, migrations, close
-│       ├── PlayerStore.ts
-│       └── ItemStore.ts
+│   ├── pack-check.ts             # npm run test:pack: packs, installs and boots (§10)
+│   └── pack-fixture/             # A small world and a check, run against the installed tarballs
+│
+├── .github/
+│   └── workflows/
+│       ├── ci.yml                # The commit gate, on every pull request and push to develop or main (§11.3)
+│       └── publish.yml           # Publishes every package when a v* tag is pushed (§11.3)
 │
 ├── data/                         # Runtime state — gitignored; the demo stores its players here by default (§6.6)
 │   └── mudloom.db                # SQLite database, created on first boot unless MUD_DB_PATH names another (§9)
@@ -250,11 +241,45 @@ mudloom/
 │   │               ├── who.ts     #   lists players in the game
 │   │               └── quit.ts    #   closes your own session
 │   │
-│   └── client/                   # @mudloom/client — React UI
-│       ├── package.json          # deps: react, react-dom, socket.io-client, @mudloom/shared
+│   ├── storage-sqlite/           # @mudloom/storage-sqlite — the default store implementation, swappable
+│   │   ├── package.json          # peer: @mudloom/server; dep: @mudloom/shared
+│   │   ├── tsconfig.json
+│   │   └── src/
+│   │       ├── index.ts          # makeSqliteStores(): the one export app/ needs
+│   │       ├── migrations.ts     # append-only SQL migrations, applied in order (§9.5)
+│   │       ├── Database.ts       # open, pragmas, migrations, close
+│   │       ├── PlayerStore.ts
+│   │       └── ItemStore.ts
+│   │
+│   ├── transport-socketio/       # @mudloom/transport-socketio — the web transport app/main.ts uses
+│   │   ├── package.json          # peer: @mudloom/server; deps: @mudloom/shared, socket.io
+│   │   ├── tsconfig.json
+│   │   └── src/
+│   │       ├── index.ts
+│   │       └── SocketIOTransport.ts  # node:http + socket.io + static files + /healthz
+│   │
+│   ├── transport-memory/         # @mudloom/transport-memory — no port, no wire; built for the test suite
+│   │   ├── package.json
+│   │   ├── tsconfig.json
+│   │   └── src/
+│   │       ├── index.ts
+│   │       └── MemoryTransport.ts
+│   │
+│   ├── transport-telnet/         # @mudloom/transport-telnet — a deliberately minimal demonstration, over node:net
+│   │   ├── package.json
+│   │   ├── tsconfig.json
+│   │   └── src/
+│   │       ├── index.ts
+│   │       └── TelnetTransport.ts
+│   │
+│   └── client/                   # @mudloom/client — React UI, shipped prebuilt
+│       ├── package.json          # devDeps: react, react-dom, socket.io-client, @mudloom/shared; no runtime deps
 │       ├── tsconfig.json         # src/, types: ["vite/client"]
 │       ├── tsconfig.node.json    # vite.config.ts alone, types: ["node"]
-│       ├── vite.config.ts
+│       ├── tsconfig.lib.json     # node/ alone, types: ["node"]; emits dist/index.js
+│       ├── node/
+│       │   └── index.ts          # exports clientPath: where dist/web/ is
+│       ├── vite.config.ts        # writes the page to dist/web/
 │       ├── index.html
 │       └── src/
 │           ├── main.tsx
@@ -588,7 +613,7 @@ Failing at load rather than picking a winner is the same rule §6.4 states for t
 
 **The definition side stays a hierarchy; the projection side does not.** `IEnemyDef` still extends `INPCDef` — an enemy has a name, a room, dialogue and an `onInteract` before anything about it differs, and a definition exists to be extended. A projection exists to be told apart, which is what the discriminated union buys on the public side. No `*Def` carries a `kind`: the file's own directory (`game/npcs/` or `game/enemies/`) already says what it is, so a field repeating that would only restate it.
 
-`GameEngineConfig` does **not** live here. It is server-only — the client never sees the game path, a transport's port, or a client build path — so it is exported from `@mudloom/server` (`src/engine/GameEngine.ts`). A transport's own construction options, a port and a client build path among them, live beside that transport instead: `SocketIOTransportOptions` in `transports/socketio` (§7.2), not in `@mudloom/server` at all.
+`GameEngineConfig` does **not** live here. It is server-only — the client never sees the game path, a transport's port, or a client build path — so it is exported from `@mudloom/server` (`src/engine/GameEngine.ts`). A transport's own construction options, a port and a client build path among them, live beside that transport instead: `SocketIOTransportOptions` in `@mudloom/transport-socketio` (§7.2), not in `@mudloom/server` at all.
 
 ### 6.2 Engine API (`engine.ts`)
 
@@ -1241,9 +1266,10 @@ Each is checked rather than believed when read: the files run type-stripped, so 
 ```typescript
 import { join } from 'node:path';
 
+import { clientPath } from '@mudloom/client';
 import { consoleLogger, GameEngine } from '@mudloom/server';
-import { makeSqliteStores } from '../storage/src/index.ts';
-import { SocketIOTransport } from '../transports/socketio/index.ts';
+import { makeSqliteStores } from '@mudloom/storage-sqlite';
+import { SocketIOTransport } from '@mudloom/transport-socketio';
 
 // One logger for the process, handed to the engine and to the stores.
 const logger = consoleLogger;
@@ -1260,7 +1286,7 @@ const engine = new GameEngine({
   transports: [
     new SocketIOTransport({
       port: 3000,
-      clientPath: join(root, 'packages', 'client', 'dist'),
+      clientPath, // from @mudloom/client: the prebuilt page, dist/web/ in that package
     }),
   ],
   stores: makeSqliteStores({ dbPath: join(root, 'data', 'mudloom.db'), logger }), // MUD_DB_PATH=:memory: opens ':memory:'
@@ -1292,7 +1318,7 @@ await engine.start();
 
 **Shutdown is the creator's to wire, and the template wires it.** `main.ts` handles `SIGTERM` and `SIGINT` by calling `engine.stop()` and exiting — once, so a second signal does not start a second teardown, and behind a grace timer after which it exits anyway. The process in production is stopped by a signal from Docker, systemd or an orchestrator; without a handler a deploy kills the queued writes §9.3 promises to drain and leaves the WAL unclosed.
 
-**There is no `dbPath` here.** The engine never opens a database, so a path to one is not its option to take; it belongs to `makeSqliteStores`, which is the only code in the repository that knows SQLite exists. A creator who swaps `storage/` for Postgres passes a connection string to their own factory and this table does not change.
+**There is no `dbPath` here.** The engine never opens a database, so a path to one is not its option to take; it belongs to `makeSqliteStores`, which is the only code in the repository that knows SQLite exists. A creator who swaps `@mudloom/storage-sqlite` for a store for Postgres passes a connection string to their own factory and this table does not change.
 
 **There is no `port` or `clientPath` here either, and for the same reason.** A port belongs to whoever opens one, and `gamePath` aside, the engine opens none: both are construction options of `SocketIOTransport` (§7.2), the transport that has a port and serves a client build. A transport with neither — `MemoryTransport` — takes no such options at all, and one with its own, unrelated pair — `TelnetTransport`'s `port` and `maxLineBytes` — takes those instead. The engine holds a list of `ITransport` and never asks any of them what they were built with.
 
@@ -1310,9 +1336,9 @@ await engine.start();
 
 **`maxPlayers` counts the players seated plus the joins still waiting on the store**, so joins arriving in the same turn cannot all slip under the cap. A player held for reconnection still counts. The template passes `100` from `app/main.ts`; the engine's own default is no limit.
 
-**`gamePath` is expected to be absolute**; a relative value resolves against the process working directory, which is not the same under every launch mode. Anchoring to `import.meta.dirname` is what keeps one expression correct in development and in production: `app/main.ts` runs as authored in every mode (§10), so the module's own location never moves. The `clientPath` passed to `SocketIOTransport` follows the same rule; the default `dbPath`, `data/mudloom.db`, is anchored the same way, and only a path given in `MUD_DB_PATH` is taken verbatim.
+**`gamePath` is expected to be absolute**; a relative value resolves against the process working directory, which is not the same under every launch mode. Anchoring to `import.meta.dirname` is what keeps one expression correct in development and in production: `app/main.ts` runs as authored in every mode (§10), so the module's own location never moves. The default `dbPath`, `data/mudloom.db`, is anchored the same way, and only a path given in `MUD_DB_PATH` is taken verbatim. The `clientPath` passed to `SocketIOTransport` is not anchored here at all: `@mudloom/client` exports it, resolved from its own module to its `dist/web/`, so it is correct wherever the package is installed.
 
-`SocketIOTransport`'s own `clientPath` may legitimately be absent in development, where Vite serves the client on 5173 and proxies `/socket.io` to the port this transport binds; static requests to the transport itself simply 404.
+`SocketIOTransport`'s own `clientPath` may legitimately be absent in development, where Vite serves the client on 5173 and proxies `/socket.io` to the port this transport binds; static requests to the transport itself simply 404. A `clientPath` whose `dist/web/` has not been built serves nothing: `npm run build` has to have run.
 
 `loadWorld()` reads `game/` — including the optional `world.ts` or `world.js` at its root (§8.1) — reads the stores it was given, reconciles stored rows against the world it just read (§9.2), seeds any item prototype that has no instances (§9.5) and reads every stored player value once (§9.3). Opening the database and applying migrations happen inside the store implementation, before it is handed over — by the time the engine has one, it is usable, which is why `loadWorld()` can read it. `start()` is `async`: it calls `open()` on the stores, which does nothing on stores that are already open and reopens ones a `stop()` closed, then starts each transport in turn and resolves once every one is accepting connections, each transport's own `start()` guaranteeing that in turn; an engine given no transports resolves having opened none. `stop()` closes every transport and the stores, and leaves the engine startable again. A transport that has a port — `SocketIOTransport`, `TelnetTransport` — exposes its own `getPort()`, which is how the test suite avoids collisions between parallel test files; the engine itself has no such method, since it may hold several transports or none.
 
@@ -1349,7 +1375,7 @@ Five pieces, all in `transport.ts`:
 
 ### 7.2 The Web Transport (`SocketIOTransport`)
 
-`transports/socketio/SocketIOTransport.ts` is the transport `app/main.ts` runs on. It uses `node:http` directly, with a custom static file middleware, and attaches socket.io to the same server — so the game and the page it is played on share a port and an origin, which is what lets it skip a CORS entry entirely:
+`SocketIOTransport`, in `packages/transport-socketio/src/SocketIOTransport.ts`, is the transport `app/main.ts` runs on. It uses `node:http` directly, with a custom static file middleware, and attaches socket.io to the same server — so the game and the page it is played on share a port and an origin, which is what lets it skip a CORS entry entirely:
 
 ```typescript
 // SocketIOTransport.serveStatic, abridged
@@ -1384,9 +1410,9 @@ One route is answered before the static handler: `/healthz` answers a JSON body 
 
 ### 7.3 Other Transports, and an Open Question
 
-`MemoryTransport` (`transports/memory/`) shares nothing with the socket.io transport beside the interface: no port, no wire, no library underneath. A `send()` is an array append and a client message is a direct call, so a test built on it that fails found a bug in the engine rather than in a network. It is what the seam's own conformance suite runs against, and what most of the test suite drives the engine through.
+`MemoryTransport` (`@mudloom/transport-memory`) shares nothing with the socket.io transport beside the interface: no port, no wire, no library underneath. A `send()` is an array append and a client message is a direct call, so a test built on it that fails found a bug in the engine rather than in a network. It is what the seam's own conformance suite runs against, and what most of the test suite drives the engine through.
 
-`TelnetTransport` (`transports/telnet/`) speaks a stream of text over `node:net`, written for a bare client (`nc localhost <port>`) rather than for a terminal's own telnet, whose option negotiation it discards rather than parses. It exists to demonstrate that the seam holds for a protocol with no framing, no handshake and no rooms of its own — not to be a good way to play, and its own header says so.
+`TelnetTransport` (`@mudloom/transport-telnet`) speaks a stream of text over `node:net`, written for a bare client (`nc localhost <port>`) rather than for a terminal's own telnet, whose option negotiation it discards rather than parses. It exists to demonstrate that the seam holds for a protocol with no framing, no handshake and no rooms of its own — not to be a good way to play, and its own header says so.
 
 **It ends a connection whose line never finishes.** When more than `maxLineBytes` bytes — 4096 unless `TelnetTransport` is built with another value, counted in UTF-8 bytes — are buffered without a line break, it writes `That line is too long. Closing.` and closes the connection. The session's own limit (§13.3) still holds on this transport, but it counts UTF-16 code units, so telnet can stop a line sooner: a line of three-byte characters reaches 4096 bytes at about 1365 characters, short of the 2048 the session allows. A line that arrives whole, line break included, in one read is passed on whatever its size and is answered by the session.
 
@@ -1543,9 +1569,9 @@ Invitations and follow flags are the world's memory and, like the groups they be
 
 ## 9. Persistence (SQLite)
 
-The engine keeps mutable state in whatever it is handed. `storage/` is what this template hands it: a single SQLite file, opened through the built-in `node:sqlite` module. World *definitions* stay in `game/` as TypeScript; storage holds only what changes while the game runs.
+The engine keeps mutable state in whatever it is handed. `@mudloom/storage-sqlite` is what this template hands it: a single SQLite file, opened through the built-in `node:sqlite` module. World *definitions* stay in `game/` as TypeScript; storage holds only what changes while the game runs.
 
-Everything in this section below §9.1 describes `storage/`, not `@mudloom/server`. The engine's side of it is two interfaces and a rule about when it writes — §9.3 and §9.4 — and the rest is one implementation of them, sitting beside `game/` where a creator can replace it.
+Everything in this section below §9.1 describes `@mudloom/storage-sqlite`, not `@mudloom/server`. The engine's side of it is two interfaces and a rule about when it writes — §9.3 and §9.4 — and the rest is one implementation of them, in a package of its own that a creator can replace.
 
 | Authored in `game/` | Stored in SQLite |
 |---|---|
@@ -1560,17 +1586,17 @@ Editing a room file changes the world on the next boot. Deleting the database re
 
 **`node:sqlite`** is the driver: `DatabaseSync`, synchronous and single-connection, shipped with the Node.js this project already requires (≥ 26, §1). It costs zero packages, and with them zero native-module overhead — no prebuilt binary to match the platform and ABI, no toolchain fallback, no Node upgrade held hostage by a binding that has not caught up. It is stable from Node 26, which is one of the two reasons the version floor sits there (§1).
 
-**There is no ORM over it, and that is a decision rather than an economy.** The seam this design swaps databases at is not a query builder: it is the pair of store interfaces the engine declares (§9.3) plus the executable contract any implementation must pass (§9.9). A move to Postgres is a new `storage/` implementing the store interfaces — fourteen store methods and the pair's `open()` and `close()` — against an asynchronous driver — and it was always going to be that, because SQLite's schema does not port across dialects anyway. An ORM inside a directory whose whole purpose is to be replaced wholesale is a seam inside a seam, and the queries it would abstract are a dozen prepared statements over three tables.
+**There is no ORM over it, and that is a decision rather than an economy.** The seam this design swaps databases at is not a query builder: it is the pair of store interfaces the engine declares (§9.3) plus the executable contract any implementation must pass (§9.9). A move to Postgres is a new storage package implementing the store interfaces — fourteen store methods and the pair's `open()` and `close()` — against an asynchronous driver — and it was always going to be that, because SQLite's schema does not port across dialects anyway. An ORM inside a package whose whole purpose is to be replaced wholesale is a seam inside a seam, and the queries it would abstract are a dozen prepared statements over three tables.
 
-**Should `node:sqlite` ever prove insufficient, `better-sqlite3` is the fallback**: the same synchronous, single-connection model behind the same store interfaces, so adopting it is a change inside `storage/` that the engine never sees.
+**Should `node:sqlite` ever prove insufficient, `better-sqlite3` is the fallback**: the same synchronous, single-connection model behind the same store interfaces, so adopting it is a change inside `@mudloom/storage-sqlite` that the engine never sees.
 
-**Nothing here is a dependency of `@mudloom/server`.** `storage/` is a directory beside `game/` and `transports/` rather than a workspace package — the same shape, for the same reason: it is the creator's to replace. The engine depends on `@mudloom/shared` and on nothing that knows what a protocol is or what a database is (§7).
+**Nothing here is a dependency of `@mudloom/server`.** `@mudloom/storage-sqlite` depends on the engine, as a peer, and not the other way round, which is what leaves the creator free to replace it. The engine depends on `@mudloom/shared` and on nothing that knows what a protocol is or what a database is (§7).
 
 **The stores are written `async` over a synchronous driver, deliberately.** Under `DatabaseSync` the promise is already resolved when it is handed back, so nothing waits; the signature exists so that the day the driver is asynchronous — Postgres, MySQL, anything with a network in the middle — the interface is unchanged. §9.3 is where that lands, and it is the whole reason `IEngineAPI` can stay synchronous through a change of database engine.
 
 ### 9.2 Schema
 
-The schema is declared as SQL in `storage/src/migrations.ts` (§9.5), in a single initial entry that creates `players`, `item_instances` with its `data` column and its index, and `player_values`. What follows reproduces it, because the SQL is what a reader needs to understand the storage model.
+The schema is declared as SQL in `packages/storage-sqlite/src/migrations.ts` (§9.5), in a single initial entry that creates `players`, `item_instances` with its `data` column and its index, and `player_values`. What follows reproduces it, because the SQL is what a reader needs to understand the storage model.
 
 ```sql
 PRAGMA journal_mode = WAL;
@@ -1641,7 +1667,7 @@ Both `listAll`s exist for `loadWorld()`: every player row is read to reconcile `
 
 `enqueue` returns a `Promise<void>` that settles once that write has had its turn — succeeded, failed or dropped by a stopped queue — and never rejects. Almost every caller ignores it; the forget path waits on its last write, so that a join under the same name does not find the old row (§9.6).
 
-**The implementation's side is `storage/src/`:**
+**The implementation's side is `packages/storage-sqlite/src/`:**
 
 | File | Responsibility |
 |---|---|
@@ -1699,7 +1725,7 @@ Seeding happens at boot only. A floor that is emptied while the engine runs stay
 
 Seeding is the engine's: it happens during `loadWorld()`, against whatever store it was given, because whether a prototype has instances is a question about the world rather than about SQLite.
 
-**Migrations belong to the implementation.** `storage/src/migrations.ts` exports an ordered, append-only array of SQL strings; `PRAGMA user_version` records how many have been applied, and `Database.ts` runs the tail inside a transaction on open, then bumps the version. The engine never sees any of it — it receives stores that are already migrated, which is why `makeSqliteStores` does the opening rather than the caller. An array in source rather than `.sql` files on disk because the migrations then travel with the code that applies them: nothing to locate at runtime, nothing a deploy can leave behind.
+**Migrations belong to the implementation.** `packages/storage-sqlite/src/migrations.ts` exports an ordered, append-only array of SQL strings; `PRAGMA user_version` records how many have been applied, and `Database.ts` runs the tail inside a transaction on open, then bumps the version. The engine never sees any of it — it receives stores that are already migrated, which is why `makeSqliteStores` does the opening rather than the caller. An array in source rather than `.sql` files on disk because the migrations then travel with the code that applies them: nothing to locate at runtime, nothing a deploy can leave behind.
 
 Migrations stay **append-only**: a schema change is a new entry, never an edit to a shipped one — an edited entry would leave `user_version` counting statements that existing databases never ran.
 
@@ -1763,20 +1789,21 @@ From the monorepo root:
 | Command | What it does |
 |---|---|
 | `npm run dev` | `tsc --build` once (so `node_modules` resolves fresh `dist/`), then `tsc --build --watch` alongside game (`node --watch app/main.ts`) and client (vite dev), all three exiting together. The watch build is what keeps `packages/server`'s `dist/` current while the session runs; without it, editing the engine has no effect until the next `tsc --build`. |
-| `npm run build` | Compiles the TypeScript solution + builds the client with Vite |
-| `npm run start` | Runs `node app/main.ts` (serves the client build as static files). Builds nothing itself — `npm run build` has to have run first, or `@mudloom/server` has no `dist/` to resolve `main` to. |
+| `npm run build` | `tsc --build` over the solution, then the client's own `build` script: `tsc --build` of its `tsconfig.json` and `tsconfig.lib.json`, then `vite build`, which writes the page to `packages/client/dist/web/`. |
+| `npm run start` | Runs `node app/main.ts` (serves the client build as static files). Builds nothing itself — `npm run build` has to have run first, or the packages `app/main.ts` imports have no `dist/` to resolve `main` to. |
 | `npm test` | Runs `vitest run --passWithNoTests`. The suite lives in `tests/`, outside the root solution, and resolves `@mudloom/shared` to source rather than to a build (§10). The flag keeps an empty run from failing a chained command; with a suite present it has nothing to forgive. |
-| `npm run typecheck` | `tsc --build` across every project in the root solution, then `tsc -p` for `app/`, for `storage/`, for `transports/` and for `tests/`. Solution projects are `composite: true` and declare `references` to their workspace dependencies, so the build respects the `shared → server/client` order and is incremental. `app/`, `storage/`, `transports/` and `tests/` each get an invocation of their own, for the reason §10 gives below. |
+| `npm run typecheck` | `tsc --build` across every project in the root solution, then `tsc -p` for `app/`, for `scripts/` and for `tests/`. Solution projects are `composite: true` and declare `references` to their workspace dependencies, so the build respects the `shared → server → storage and transports` order and is incremental. `app/`, `scripts/` and `tests/` each get an invocation of their own, for the reason given below. |
+| `npm run test:pack` | `node scripts/pack-check.ts`. Packs every package under `packages/` with `npm pack`, `prepack` included, installs the tarballs into an empty project in the system's temporary directory, and fails when a package ships no `LICENSE`, `README.md`, `dist/index.js` or `dist/index.d.ts`, ships a `tsconfig.json`, `tests` or `node_modules`, or installs at another version than its source. It also fails when installing the packages pulls in `react`, `react-dom`, `vite` or `socket.io-client`. It then typechecks the world in `scripts/pack-fixture/` against the declarations that shipped, and boots it from the installed packages over the memory, socket.io and telnet transports; a warning or an error logged by any package fails the run. It needs the network once, for `socket.io`. `MUDLOOM_PACK_KEEP=1` leaves the temporary project in place. |
 
 In development, Vite runs on its own port (5173) and proxies `/socket.io` requests to `http://localhost:3000`, the port `app/main.ts`'s `SocketIOTransport` binds by default. The target is written into `packages/client/vite.config.ts` and does not follow `PORT`. In production, that same transport serves the Vite build as static files.
 
-> **Every new project must be added to `references` in the root `tsconfig.json` — or to the `typecheck` script if it lives outside the solution.** `tsc --build` only visits what is listed there, so a missing entry makes `npm run typecheck` exit 0 without checking it. The solution holds five: `packages/shared`, `packages/server`, `packages/client`, `packages/client/tsconfig.node.json`, and `game`. `app/`, `storage/`, `transports/` and `tests/` are each checked by their own `tsc -p` invocation, run by the same script.
+> **Every new project must be added to `references` in the root `tsconfig.json` — or to the `typecheck` script if it lives outside the solution.** `tsc --build` only visits what is listed there, so a missing entry makes `npm run typecheck` exit 0 without checking it. The solution holds ten: `packages/shared`, `packages/server`, `packages/storage-sqlite`, `packages/transport-memory`, `packages/transport-socketio`, `packages/transport-telnet`, `packages/client`, `packages/client/tsconfig.node.json`, `packages/client/tsconfig.lib.json` and `game`. `app/`, `scripts/` and `tests/` are each checked by their own `tsc -p` invocation, run by the same script.
 
 **`prepare` runs on every `npm install`, and is guarded against running outside a git checkout.** `git config core.hooksPath .githooks` exits 128 when there is no `.git` — a Docker build that copies source and the lockfile but not history, a source tarball, a CI cache that drops `.git` — and an unguarded call would take the whole install down with it. The script checks for a git directory first and falls back to a no-op when there is none, so `npm install` still succeeds in a checkout that has no hooks to wire.
 
-**The dependency direction is what the injection buys.** `app/` imports `transports/socketio` and `storage/`; all three import `@mudloom/server` through `node_modules` exactly as a creator outside this repository would, and `server` references only `shared`. Nothing points back down: `transports/` depends on the engine's transport interfaces without the engine depending on socket.io, `storage/` depends on the engine's store interfaces without the engine depending on a database, and nothing under `packages/` can import `app/`, `transports/` or `storage/` without a relative path no review would let stand. Inside the solution the direction is compiler-enforced, since project references reject a cycle rather than merely discouraging one.
+**The dependency direction is what the injection buys.** `app/` imports `@mudloom/client`, `@mudloom/storage-sqlite` and `@mudloom/transport-socketio` by package name; the last two import `@mudloom/server` through `node_modules` exactly as a creator outside this repository would, and `server` references only `shared`. Nothing points back down: the transports depend on the engine's transport interfaces without the engine depending on socket.io, `@mudloom/storage-sqlite` depends on the engine's store interfaces without the engine depending on a database, and nothing in `@mudloom/shared` or `@mudloom/server` imports `app/` or a package that depends on them. Inside the solution the direction is compiler-enforced, since project references reject a cycle rather than merely discouraging one.
 
-**`tests/`, `transports/`, `storage/` and `app/` sit outside the solution, each deliberately.** `tests/` sets `noEmit`, declares `types: ["node"]`, and maps `@mudloom/shared` to source through `paths`: under project references TypeScript would redirect an import of `packages/*/src/**` to the matching `dist/*.d.ts`, so the tests would fail to check before the first build (`TS6305`) and check stale declarations after one. `transports/`, `storage/` and `app/` run as authored under type stripping, so their relative imports carry `.ts` extensions — which requires `allowImportingTsExtensions`, which requires `noEmit`, which a project referenced by another may not set (`TS6310`): `app` could not reference `transports/socketio` or `storage` inside the solution. All four are ordinary `tsc -p` invocations instead, run after `tsc --build` so they check against fresh declarations.
+**`tests/`, `scripts/` and `app/` sit outside the solution, each deliberately.** `tests/` sets `noEmit`, declares `types: ["node"]`, and maps `@mudloom/shared` to source through `paths`: under project references TypeScript would redirect an import of `packages/*/src/**` to the matching `dist/*.d.ts`, so the tests would fail to check before the first build (`TS6305`) and check stale declarations after one. `scripts/` and `app/` run as authored under type stripping, so their relative imports carry `.ts` extensions — which requires `allowImportingTsExtensions`, which requires `noEmit`, which a project referenced by another may not set (`TS6310`): they could not be referenced from inside the solution. All three are ordinary `tsc -p` invocations instead, run after `tsc --build` so they check against fresh declarations.
 
 **That mapping has to be made twice, because it is two resolvers.** `paths` is what `tsc` reads and has no effect at runtime, where Vitest resolves `@mudloom/shared` through `node_modules` and lands on `dist/index.js`. A `resolve.alias` in the root `vitest.config.ts` points the runner at the same source:
 
@@ -1796,25 +1823,27 @@ export default defineConfig({
 
 Without it the suite typechecks against source and runs against the last build — silently, since a stale `dist/` passes.
 
-**Who emits, and who only typechecks.** A project that other projects reference must emit: disabling it fails with `TS6310: Referenced project may not disable emit`. Leaf projects — the ones nobody references — set `noEmit: true`. Being listed in the root solution file does not count as being referenced. `composite` and `declaration` come from `tsconfig.base.json`, so the leaves inside the solution (`packages/client`, its `tsconfig.node.json`, `game/`) stay composite while emitting nothing, and each leaf outside it (`app/`, `storage/`, `transports/`, `tests/`) turns `composite`, `declaration` and `declarationMap` off.
+**Who emits, and who only typechecks.** A project that other projects reference must emit: disabling it fails with `TS6310: Referenced project may not disable emit`. Leaf projects — the ones nobody references — set `noEmit: true`. Being listed in the root solution file does not count as being referenced. `composite` and `declaration` come from `tsconfig.base.json`, so the leaves inside the solution (`packages/client`, its `tsconfig.node.json`, `game/`) stay composite while emitting nothing, and each leaf outside it (`app/`, `scripts/`, `tests/`) turns `composite`, `declaration` and `declarationMap` off.
 
 | Project | Emit | Why |
 |---|---|---|
 | `packages/shared` | `dist/` (JS + `.d.ts`) | Server, client and `game/` all import it. |
-| `packages/server` | `dist/` (JS + `.d.ts`) | `app/`, `transports/` and `storage/` import it through `node_modules`, which resolves to `dist/`. |
-| `packages/client` | nothing | Vite compiles the app; tsc only typechecks it. |
-| `game/`, `transports/`, `storage/`, `app/` | nothing | The creator's side is authored TypeScript, run as it stands: Node strips the types at runtime, so it is never compiled. The projects exist so a malformed `IRoomDef`, transport or store fails the build. |
+| `packages/server` | `dist/` (JS + `.d.ts`) | The storage and transport packages and `app/` import it through `node_modules`, which resolves to `dist/`. |
+| `packages/storage-sqlite`, `packages/transport-memory`, `packages/transport-socketio`, `packages/transport-telnet` | `dist/` (JS + `.d.ts`) | What a game runs and what npm would ship: each package's `exports` point at `dist/`. |
+| `packages/client` (`tsconfig.json`) | nothing | Vite compiles the app into `dist/web/`; tsc only typechecks it. |
+| `packages/client` (`tsconfig.lib.json`) | `dist/` (JS + `.d.ts`) | The package's Node entry, `node/index.ts`, which exports `clientPath`. Vite writes the page to `dist/web/`, a directory of its own, because it empties its output directory before every build. |
+| `game/`, `app/`, `scripts/` | nothing | The creator's side is authored TypeScript, run as it stands: Node strips the types at runtime, so it is never compiled. The projects exist so a malformed `IRoomDef` fails the build, and so that `app/` and `scripts/` typecheck against the packages' fresh declarations. |
 | `tests/` | nothing | Checked against source rather than declarations, run as a separate `tsc` invocation. |
 
-**A project declares exactly the ambient types its own code needs.** Nothing here relies on the compiler sweeping in every package under `node_modules/@types` on its own, so a project that names no typings gets none: `packages/server`, `app/`, `transports/`, `storage/` and `tests/` declare `node`; omitting it fails on the import of the first `node:` module, and on `import.meta.dirname`, which those typings are what supply. `packages/shared` and `game/` declare nothing, because neither touches a Node API.
+**A project declares exactly the ambient types its own code needs.** Nothing here relies on the compiler sweeping in every package under `node_modules/@types` on its own, so a project that names no typings gets none: `packages/server`, the storage and transport packages, `packages/client/tsconfig.lib.json`, `app/`, `scripts/` and `tests/` declare `node`; omitting it fails on the import of the first `node:` module, and on `import.meta.dirname`, which those typings are what supply. `packages/shared` and `game/` declare nothing, because neither touches a Node API.
 
-`packages/client` splits into two projects that each declare a different one. `tsconfig.json`, covering `src/`, declares `vite/client` — the ambient types for CSS side-effect imports and `import.meta.env`; without it a CSS import fails to typecheck (`TS2882`) and the env object is unavailable. `tsconfig.node.json`, covering `vite.config.ts` alone, declares `node`, because Vite's own type declarations carry a `/// <reference types="node" />` that pulls Node's globals in. The two live apart rather than in one project because a config file that runs in Node and application code that runs in a browser are different programs: merged into one `include`, `Buffer` and `process` would typecheck inside browser code that has neither at runtime.
+`packages/client` splits into three projects. `tsconfig.lib.json`, covering `node/` alone, is the Node entry and declares `node` as any Node code does. `tsconfig.json`, covering `src/`, declares `vite/client` — the ambient types for CSS side-effect imports and `import.meta.env`; without it a CSS import fails to typecheck (`TS2882`) and the env object is unavailable. `tsconfig.node.json`, covering `vite.config.ts` alone, declares `node`, because Vite's own type declarations carry a `/// <reference types="node" />` that pulls Node's globals in. The three live apart rather than in one project because a config file that runs in Node and application code that runs in a browser are different programs: merged into one `include`, `Buffer` and `process` would typecheck inside browser code that has neither at runtime.
 
-> **What a type-stripped file may not use** — and `game/`, `transports/`, `storage/` and `app/` all run stripped. Node *erases* types, it does not transform them, so anything needing generated code is out: `enum`, `namespace`, parameter properties (`constructor(private x: T)`) and decorators. Everything that only describes shapes — annotations, `interface`, `type`, `satisfies`, `import type` — is fine. Nor does Node rewrite import specifiers: a relative import between these files names the `.ts` extension the file actually has (`'../enemies/goblin.ts'`), which `allowImportingTsExtensions` admits at typecheck. Use a `const` object with `as const` instead of an `enum`.
+> **What a type-stripped file may not use** — and `game/`, `app/` and `scripts/` all run stripped. Node *erases* types, it does not transform them, so anything needing generated code is out: `enum`, `namespace`, parameter properties (`constructor(private x: T)`) and decorators. Everything that only describes shapes — annotations, `interface`, `type`, `satisfies`, `import type` — is fine. Nor does Node rewrite import specifiers: a relative import between these files names the `.ts` extension the file actually has (`'../enemies/goblin.ts'`), which `allowImportingTsExtensions` admits at typecheck. Use a `const` object with `as const` instead of an `enum`.
 >
 > `tsconfig.base.json` enforces this restriction rather than merely stating it: `erasableSyntaxOnly` rejects `enum`, `namespace`, parameter properties and decorators at the point they are written (`TS1294`), and `verbatimModuleSyntax` rejects a type-only import that does not say `import type` (`TS1484`) — the case that would otherwise leave stripping to erase only the annotation and hand Node an import of a name that was never a value. A green `npm run typecheck` is what it looks like: `tsc` refuses an `enum` in a room file before the server ever gets a chance to import it.
 >
-> Both options sit in `tsconfig.base.json`, which every project extends, so the restriction is repo-wide rather than confined to the files that run stripped. `packages/shared`, `packages/server` and `packages/client` compile to `dist/` and never run under Node's type stripping, and the same syntax is rejected there too — which is why `@mudloom/shared`'s contract is written in literal unions rather than `enum` (§6).
+> Both options sit in `tsconfig.base.json`, which every project extends, so the restriction is repo-wide rather than confined to the files that run stripped. Every package under `packages/` compiles to `dist/` and never runs under Node's type stripping, and the same syntax is rejected there too — which is why `@mudloom/shared`'s contract is written in literal unions rather than `enum` (§6).
 
 ---
 
@@ -1862,7 +1891,7 @@ And a header that does not fit is not a header problem. A change that cannot be 
 
 **No scope.** Conventional Commits allows one and nothing here reads it: no changelog is generated from the log, and no package is released on its own. A hand-written scope would carry inverted information besides. A change confined to one package would be labelled `feat(server):`, while the widest-reaching commit of a feature — the one extending the contract, implementing it in the engine and adding the world verb that calls it, and the one a reader most wants a hint about — would have to be labelled `feat:` or acquire a scope naming three areas at once. Where a change landed is a question the file list already answers: `git log --oneline -- packages/server` derives it from the diff rather than from a label maintained by hand.
 
-**No breaking-change marker yet.** Conventional Commits carries a `!` and a `BREAKING CHANGE:` footer so tooling can derive the next version from the log. Nothing derives one here: every package sits at `0.0.0`, `@mudloom/shared` is consumed across the workspace as `"*"`, and a breaking change to the contract is answered by editing the world files in the same commit. The marker arrives with the versioning that reads it, by the same rule that keeps an unread field out of the contract (§2).
+**No breaking-change marker yet.** Conventional Commits carries a `!` and a `BREAKING CHANGE:` footer so tooling can derive the next version from the log. Nothing derives one here: the version is set by hand in the package manifests (§11.3), packages depend on each other at `^0.1.0`, and a breaking change to the contract is answered by editing the world files in the same commit. The marker arrives with the versioning that reads it, by the same rule that keeps an unread field out of the contract (§2).
 
 **No attribution.** Neither commits nor PRs carry a `Co-Authored-By:` trailer or an agent byline. `.claude/settings.json` sets the attribution fields to empty and is versioned for exactly that reason: this is project policy rather than anybody's preference, and outside the repository the rule would depend on every machine reconfiguring it.
 
@@ -1874,9 +1903,20 @@ Every change reaches `develop` through a pull request, and `develop` reaches `ma
 
 **`develop` into `main`** is a changelog for the deployment record. It aggregates every develop PR merged since the last time, so the merged PR descriptions are its source: the commits are header-only and give subjects, not reasons. Sections: `## Features`, `## Bug Fixes`, `## Performance` — every bullet there carrying a measurement, since one without a number is not worth a line — then `## Testing`, and `## Notes` for anything operational: migrations, downtime, rollback, flags. Each is omitted when it has nothing in it, except `## Testing`. 50 lines.
 
-**No version number anywhere in a release PR**, and no Breaking Changes section. Nothing is published, so nothing downstream can break, and there is no version to bump. Semantic versioning and tags will be applied later, when preparing the npm publication and the scaffolding CLI; until then the project stays at `0.0.0`, and a release PR proposing a number would be making that decision rather than recording it.
+**No version number anywhere in a release PR**, and no Breaking Changes section. Nothing has been published, so nothing downstream can break. The version is the maintainer's decision, made in the package manifests and in the tag (§11.3), and a release PR proposing a number would be making that decision rather than recording it.
 
 Neither PR is ever approved or merged from code. The user reviews, approves and merges on the forge.
+
+### 11.3 Checks and Releases
+
+Two workflows in `.github/workflows/` run on the forge.
+
+| Workflow | Runs when | What it does |
+|---|---|---|
+| `ci.yml` | A pull request into `develop` or `main`, and a push to either | `npm ci`, `npm audit`, `npm run typecheck`, `npm test`, `npm run build`, `npm run test:pack`, on Node 26. A newer push to the same pull request or branch cancels the older run. |
+| `publish.yml` | A tag matching `v*` is pushed | Checks that the tagged commit is an ancestor of `origin/main` and that the tag, read as `v<version>`, equals the `version` of every package under `packages/`; runs the same steps as `ci.yml`; then publishes `@mudloom/shared`, `@mudloom/server`, `@mudloom/storage-sqlite`, `@mudloom/transport-memory`, `@mudloom/transport-socketio`, `@mudloom/transport-telnet` and `@mudloom/client`, in that order, with `--provenance --access public`. A version already on the registry is skipped, so a release that failed partway is finished by re-running the job. |
+
+**A release is a tag, and the tag is the maintainer's.** The maintainer sets the same version in every package manifest, merges that onto `main`, and pushes a `v<version>` tag on it; nothing in the repository creates a tag. All seven packages share one version, and the root `package.json` stays private. `publish.yml` runs in a GitHub environment named `npm`, where an approval can be required, and authenticates through npm trusted publishing (OIDC) once each package has the workflow configured as its trusted publisher on the registry, which needs the package to exist there; the first release authenticates with an `NPM_TOKEN` repository secret instead. Provenance needs a public repository.
 
 ---
 
@@ -1889,8 +1929,8 @@ Development is assisted by a team of specialized agents in `.claude/agents/`. Ea
 | Agent | Scope | Model | Tools | Model Rationale |
 |---|---|---|---|---|
 | **types** | `packages/shared/src/` | `sonnet` | Read, Write, Edit, Grep, Glob | Interface work, well-structured and predictable. |
-| **server** | `packages/server/src/`, `game/`, `storage/`, `app/` | `inherit` | Read, Write, Edit, Bash, Grep, Glob | Complex logic: engine, session handling, persistence, dynamic loading. Requires the most capable model. |
-| **transport** | `transports/` | `inherit` | Read, Write, Edit, Bash, Grep, Glob | Wire protocols: HTTP and static files, websockets, `node:net`, framing, and the six obligations of the transport contract (§7.1). Reads `packages/server` and never writes there. |
+| **server** | `packages/server/src/`, `packages/storage-sqlite/`, `game/`, `app/` | `inherit` | Read, Write, Edit, Bash, Grep, Glob | Complex logic: engine, session handling, persistence, dynamic loading. Requires the most capable model. |
+| **transport** | `packages/transport-*/` | `inherit` | Read, Write, Edit, Bash, Grep, Glob | Wire protocols: HTTP and static files, websockets, `node:net`, framing, and the six obligations of the transport contract (§7.1). Reads `packages/server` and never writes there. |
 | **client** | `packages/client/src/` | `sonnet` | Read, Write, Edit, Bash, Grep, Glob | Established React patterns. Doesn't need complex reasoning. |
 | **test** | `tests/` | `sonnet` | Read, Write, Edit, Bash, Grep, Glob | Test writing follows repetitive, formulaic patterns. |
 | **docs** | `docs/`, `README.md` | `sonnet` | Read, Write, Edit, Grep, Glob | Prose, constrained by an explicit rule set. No Bash: it documents code, it does not run it. |
@@ -1905,7 +1945,7 @@ One agent reviews rather than writes. `lore-reviewer` reads a diff — the stage
 
 None of the three integrates anything. `commit-writer` commits without asking, because a local commit is amended if it is wrong. Publishing is the other case: a push does not come back — it is visible to anyone with access, and a branch published early is not recalled — so it happens only when the user asks for that operation by name, and asking for a PR does not carry it. The PR agents never push at all, and open the PR only when asked; presenting the text is the default. Outside all three in every case: pushing `main` or `develop`, force-pushing in any form, `--no-verify`, amending or rebasing existing commits unasked, creating tags, and merging or approving anything. Merging a PR is the user's, always.
 
-Beside the agents sits one skill, `verify-build`: the gate before any commit touching source. It checks four things in order — the solution typechecks, the suite passes, the engine boots and answers over the wire, the client bundles and is served — with the server gate skipped when the commit leaves `packages/server/`, `game/`, `storage/`, `transports/` and `app/` untouched and the client gate skipped when it leaves `packages/client/` untouched. It is a skill rather than an agent because it is a procedure anybody follows, not a role somebody holds.
+Beside the agents sits one skill, `verify-build`: the gate before any commit touching source. It checks four things in order — the solution typechecks, the suite passes, the engine boots and answers over the wire, the client bundles and is served — with the server gate skipped when the commit leaves `packages/server/`, `packages/storage-sqlite/`, `packages/transport-*/`, `game/` and `app/` untouched and the client gate skipped when it leaves `packages/client/` untouched. It is a skill rather than an agent because it is a procedure anybody follows, not a role somebody holds.
 
 The convention in §11.1 is enforced mechanically at write time by `.githooks/commit-msg`, which rejects a header that breaks its shape before the commit is made. The single-line check is what turns "no body, no footers, no trailers" into a property of the repository rather than a rule someone remembers; imperative mood and whether the description is worth reading stay review's to judge.
 
@@ -1980,8 +2020,9 @@ Everything in this list is intent and none of it is built, except where an item 
 - Authentication: a credential on the `players` table, an `accounts` row above it for several characters per person, and a login handshake ahead of `player:join`. Today a username is the whole of a player's identity (§9.6).
 - Running more than one process: a session index shared across processes, which nothing builds today (§13.4). One process is one world.
 - Containers — a third `holder_kind`, for a world that wants a place to keep things other than a room or a pack. The demo's shop does not need one (§6.5).
-- **A different database engine.** This is the one future item the code is already shaped for rather than merely waiting on: it is a new `storage/` implementing the store interfaces of §9.3, passing the contract suite of §9.9, and `app/main.ts` calling a different factory. Nothing in `GameEngine`, `IEngineAPI`, `game/` or the dependency list of `@mudloom/server` changes. Neither queries nor schema carry across — dialects differ on types SQLite lacks natively (boolean, timestamp, uuid) — which is precisely why no ORM was spent trying (§9.1).
-- Package versioning, npm publication and a scaffolding CLI. Nothing is published today.
+- **A different database engine.** This is the one future item the code is already shaped for rather than merely waiting on: it is a new storage package implementing the store interfaces of §9.3, passing the contract suite of §9.9, and `app/main.ts` calling a different factory. Nothing in `GameEngine`, `IEngineAPI`, `game/` or the dependency list of `@mudloom/server` changes. Neither queries nor schema carry across — dialects differ on types SQLite lacks natively (boolean, timestamp, uuid) — which is precisely why no ORM was spent trying (§9.1).
+- **Publication to npm is prepared and not done.** The seven packages carry the metadata, `exports`, `files` and version `0.1.0` that npm needs; `npm run test:pack` checks that what they ship installs and boots; `publish.yml` publishes them when the maintainer pushes a `v0.1.0` tag on `main` (§11.3). No tag has been pushed and nothing has been published, so a creator today works from a checkout of this repository. Publishing is the maintainer's action.
+- A scaffolding CLI, which would create a world and an entry point outside this repository. Nothing of it exists.
 - Plugin system via EventBus.
 
 ---
@@ -1990,16 +2031,17 @@ Everything in this list is intent and none of it is built, except where an item 
 
 | Area | Built |
 |---|---|
-| Workspace | npm workspaces with `@mudloom/shared`, `@mudloom/server` and `@mudloom/client`; the creator's side (`game/`, `app/`, `transports/`, `storage/`) runs as authored under type stripping |
+| Workspace | npm workspaces with seven packages — `@mudloom/shared`, `@mudloom/server`, `@mudloom/storage-sqlite`, `@mudloom/transport-memory`, `@mudloom/transport-socketio`, `@mudloom/transport-telnet` and `@mudloom/client` — each compiled, or for the client prebuilt, and at version `0.1.0`; the creator's side (`game/`, `app/`) and `scripts/` run as authored under type stripping |
 | Engine | World loading with its consistency checks; the command parser, registry and loader, with `help`, `who` and `quit` built in; `movePlayer` and `movePlayerTo`; room and world lifecycle hooks behind one containment; the pulse, with moves a hook orders deferred to the next beat |
 | Sessions | Username validation, case-folded uniqueness, the protocol handshake, the `not-ready` refusal of a join before the world has loaded, takeover, the reconnect hold, forgetting a player when their session ends (`forgetPlayersOnLeave`), per-session command length and rate limits, the stripping of direction controls, the cap on players (`maxPlayers`, refused as `full`) |
 | Characters | NPCs and enemies, `count`, runtime values, stats, removal and placement, `interactWith` |
 | Items | Prototypes and instances, `takeItem`, `dropItem`, `createItem`, `destroyItem`, item values |
 | Players | Stored identity, room and inventory; player values saved by autosave; player stats |
 | Groups | Membership, leadership and delivery, in memory |
-| Transports | `SocketIOTransport` (HTTP, static files, `/healthz`), `MemoryTransport`, `TelnetTransport`, and the conformance suite they pass |
-| Storage | `makeSqliteStores` over `node:sqlite`, and the store contract suite |
-| Client | The full-viewport React client of §5 |
+| Transports | `SocketIOTransport` (HTTP, static files, `/healthz`), `MemoryTransport`, `TelnetTransport`, each its own package, and the conformance suite they pass |
+| Storage | `makeSqliteStores` over `node:sqlite`, in `@mudloom/storage-sqlite`, and the store contract suite |
+| Client | The full-viewport React client of §5, shipped prebuilt with `clientPath` |
+| Packaging | Per-package manifests, licence and README; `npm run test:pack`, which installs the packed tarballs into an empty project and boots a world on them; `ci.yml` and `publish.yml` (§11.3) |
 | Demo world | Seven rooms, two characters, five enemy definitions, five item prototypes, and the world rules of §6.5 and §8.3: combat, creatures returning after a defeat, equipment, consumables, loot, item restocking, health regeneration, experience and levels, gold, a shop, a party, a boss and a quest |
 
-Authentication, npm publication and running more than one process are not built; §13.5 states them as future work.
+Authentication, a scaffolding CLI and running more than one process are not built, and nothing has been published to npm; §13.5 states each.

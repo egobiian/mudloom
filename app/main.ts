@@ -1,10 +1,10 @@
 import { join } from 'node:path';
 
+import { clientPath } from '@mudloom/client';
 import { consoleLogger, GameEngine } from '@mudloom/server';
 import type { CommandLimit } from '@mudloom/server';
-
-import { makeSqliteStores } from '../storage/src/index.ts';
-import { SocketIOTransport } from '../transports/socketio/index.ts';
+import { makeSqliteStores } from '@mudloom/storage-sqlite';
+import { SocketIOTransport } from '@mudloom/transport-socketio';
 
 // Anchored to the module, not the working directory: the latter changes with
 // the launch mode. This file runs as authored in every mode, so its own
@@ -131,10 +131,10 @@ const engine = new GameEngine({
       // Read one layer out from where it used to be, and otherwise unchanged: a
       // port belongs to whoever opens one, and that is this transport.
       port: envPort('PORT', 3000),
-      // This repository's client build. Resolved from `root` above, because
-      // where this monorepo puts its client is something this file knows and
-      // the engine has no business knowing.
-      clientPath: join(root, 'packages', 'client', 'dist'),
+      // The web client, already built: @mudloom/client knows where its own page
+      // is, so this file names the package rather than a directory, and the
+      // engine, which serves nothing, never learns either.
+      clientPath,
     }),
   ],
 });

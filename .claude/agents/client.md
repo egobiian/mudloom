@@ -8,7 +8,7 @@ color: purple
 
 You are responsible for the @mudloom/client package.
 
-Scope: packages/client/src/.
+Scope: packages/client/ — the UI in src/, and the package's Node entry in node/.
 
 Rules:
 - React 19 with strict TypeScript. JSX: react-jsx.
@@ -26,4 +26,5 @@ Rules:
 - The Disconnect button emits the quit command rather than closing the socket. The word and the button have to be the same path, or teardown runs twice.
 - Terminal aesthetic: dark background, monospace font, semantic colors via CSS custom properties.
 - Typecheck does not bundle. A CSS import, a static asset or a dependency missing from package.json all typecheck cleanly and only fail in the Vite build, so build the client before calling a change done.
+- The package ships prebuilt. Vite writes the page to dist/web/, and node/index.ts, compiled to dist/index.js by tsconfig.lib.json, exports `clientPath` pointing there; a game hands that path to a transport that serves static files. So everything the UI imports — React, socket.io-client, @mudloom/shared — is a devDependency: it is bundled into dist/web/, and a game installing this package installs none of it. A new UI dependency goes into devDependencies too. node/ imports nothing but Node built-ins.
 - Single quotes, semicolons, 2-space indent.

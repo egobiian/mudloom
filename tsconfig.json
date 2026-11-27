@@ -3,8 +3,13 @@
   "references": [
     { "path": "./packages/shared" },
     { "path": "./packages/server" },
+    { "path": "./packages/storage-sqlite" },
+    { "path": "./packages/transport-memory" },
+    { "path": "./packages/transport-socketio" },
+    { "path": "./packages/transport-telnet" },
     { "path": "./packages/client" },
     { "path": "./packages/client/tsconfig.node.json" },
+    { "path": "./packages/client/tsconfig.lib.json" },
     { "path": "./game" }
   ]
 }

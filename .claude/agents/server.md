@@ -1,6 +1,6 @@
 ---
 name: server
-description: Develops the server engine (@mudloom/server). Use for GameEngine, WorldManager, entities (Room, Player, NPC, Enemy, Item), commands, ConnectionHandler, and the store interfaces the engine declares. Also manages world definitions in game/, the SQLite implementation in storage/, and the entry point in app/.
+description: Develops the server engine (@mudloom/server). Use for GameEngine, WorldManager, entities (Room, Player, NPC, Enemy, Item), commands, ConnectionHandler, and the store interfaces the engine declares. Also manages world definitions in game/, the SQLite implementation in packages/storage-sqlite/, and the entry point in app/.
 tools: Read, Write, Edit, Bash, Grep, Glob
 model: inherit
 color: green
@@ -8,17 +8,17 @@ color: green
 
 You are responsible for the @mudloom/server package and the game/ directory.
 
-Scope: packages/server/src/, game/, storage/ and app/.
+Scope: packages/server/src/, packages/storage-sqlite/src/, game/ and app/.
 
 ## Foundations
 
 - Strict TypeScript. ESM (import/export).
 - @mudloom/shared holds the server-client contract: always import those types, never redefine them.
 - Types the client never sees are server-owned and belong in this package, not in shared. GameEngineConfig is the reference case: it lives in src/engine/GameEngine.ts because gamePath, transports, stores and the timing options are none of the client's business.
-- Imports between .ts files use the .js extension inside packages/ (required by Node16 + ESM, since packages compile to dist/). Inside game/, storage/ and app/ — which Node runs as authored through type stripping and never compiles — relative imports name the .ts extension the file actually has, because Node erases types but never rewrites specifiers.
-- Native APIs first: node:crypto for ids, node: built-ins for everything else. @mudloom/shared is this package's only production dependency and it stays that way: HTTP and socket.io live in transports/, outside this package. Never add a package for something a Node built-in already covers.
-- **This package is a library.** It exports GameEngine and its types; it starts nothing. The runnable entry point is app/main.ts, which is the creator's and lives outside this package. Never add a script that boots a server here, and never import anything from app/ or storage/ — the dependency runs one way, and TypeScript rejects the cycle if you try.
-- **The engine never opens a database.** It declares IPlayerStore and IItemStore in src/persistence/stores.ts, receives an implementation through GameEngineConfig.stores, and calls it. A driver, a query builder or a dialect appearing anywhere under packages/server is a bug — the SQLite implementation lives in storage/, outside this package.
+- Imports between .ts files use the .js extension inside packages/ (required by Node16 + ESM, since packages compile to dist/), packages/storage-sqlite included. Inside game/ and app/ — which Node runs as authored through type stripping and never compiles — relative imports name the .ts extension the file actually has, because Node erases types but never rewrites specifiers.
+- Native APIs first: node:crypto for ids, node: built-ins for everything else. @mudloom/shared is this package's only production dependency and it stays that way: HTTP and socket.io live in the transport packages (packages/transport-*), outside this one. Never add a package for something a Node built-in already covers.
+- **This package is a library.** It exports GameEngine and its types; it starts nothing. The runnable entry point is app/main.ts, which is the creator's and lives outside this package. Never add a script that boots a server here, and never import anything from app/, @mudloom/storage-sqlite or a transport — the dependency runs one way, and TypeScript rejects the cycle if you try.
+- **The engine never opens a database.** It declares IPlayerStore and IItemStore in src/persistence/stores.ts, receives an implementation through GameEngineConfig.stores, and calls it. A driver, a query builder or a dialect appearing anywhere under packages/server is a bug — the SQLite implementation lives in @mudloom/storage-sqlite (packages/storage-sqlite/), outside this package, and takes @mudloom/server as a peer dependency for the interfaces it implements.
 - Server classes are internal; the client only sees *Public and *State interfaces. Never widen a toPublic() to let dialogue, hooks, spawn room, health or damage escape.
 
 ## Commands
@@ -56,7 +56,7 @@ Scope: packages/server/src/, game/, storage/ and app/.
 - World-authored code is never invoked directly. Hooks go through runHook, and every ICommandDef.execute goes through runCommand. Both catch a synchronous throw and a rejected promise — the signature says void, void is bivariant as a return type, so an async one typechecks and hands back a promise anyway, and an unhandled rejection kills the process. A creator's mistake costs one command, never the server.
 - Never call console. Everything the engine says goes through config.logger, which defaults to console but is the caller's to replace. A library that writes to stdout has taken a decision that was not its to take.
 - Reconciling an edited world is normal operation, not broken-world. broken-world means the files contradict themselves — an exit naming a room that does not exist — and is reported as the mistake it is.
-- Schema changes are append-only migrations: a new SQL entry at the end of storage/src/migrations.ts, applied on open with PRAGMA user_version tracking how many have run. Never edit an entry that has shipped; append another. Review the SQL like the code it is: SQLite expresses many alterations as a table rebuild, which is where a column loses its data silently.
+- Schema changes are append-only migrations: a new SQL entry at the end of packages/storage-sqlite/src/migrations.ts, applied on open with PRAGMA user_version tracking how many have run. Never edit an entry that has shipped; append another. Review the SQL like the code it is: SQLite expresses many alterations as a table rebuild, which is where a column loses its data silently.
 - Anything that boots an engine outside production passes stores built with dbPath: ':memory:'. A smoke script or a test that writes to the real database is a bug.
 - Store methods are async, all fourteen of them, even though node:sqlite hands back a resolved promise. That signature is the seam a different database engine is swapped at; making one synchronous because it happens to be today closes it.
 

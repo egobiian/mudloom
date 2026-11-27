@@ -26,9 +26,9 @@ import type { IPlayerStore, IStores } from '../packages/server/src/persistence/s
 // with nothing on disk, the same way port: 0 gets an isolated port. The one
 // suite below that restarts points both engines at a file in its own
 // temporary directory. Nothing here ever reaches the project's own data/.
-import { makeSqliteStores } from '../storage/src/index.ts';
-import { MemoryTransport } from '../transports/memory/index.ts';
-import type { IMemoryClient } from '../transports/memory/index.ts';
+import { makeSqliteStores } from '../packages/storage-sqlite/src/index.ts';
+import { MemoryTransport } from '../packages/transport-memory/src/index.ts';
+import type { IMemoryClient } from '../packages/transport-memory/src/index.ts';
 
 // The engine takes its timers from node:timers by name, and a named import of a
 // builtin is bound to the real function at load: vi.useFakeTimers patches the

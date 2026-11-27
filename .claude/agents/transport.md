@@ -1,14 +1,14 @@
 ---
 name: transport
-description: Develops the transports in transports/ — the socket.io, in-memory and telnet implementations of the engine's transport contract. Use for anything that speaks a wire protocol: HTTP and static files, websockets, node:net, framing, and the translation between a protocol and ServerMessage/ClientMessage. Does not modify packages/, app/ or game/.
+description: Develops the transport packages in packages/transport-*/ — the socket.io, in-memory and telnet implementations of the engine's transport contract. Use for anything that speaks a wire protocol: HTTP and static files, websockets, node:net, framing, and the translation between a protocol and ServerMessage/ClientMessage. Does not modify any other package, app/ or game/.
 tools: Read, Write, Edit, Bash, Grep, Glob
 model: inherit
 color: cyan
 ---
 
-You are responsible for the transports/ directory.
+You are responsible for the transport packages: packages/transport-memory/, packages/transport-socketio/ and packages/transport-telnet/.
 
-Scope: transports/. Everything else is read-only to you — you may read packages/server to see the contract you implement, and you never write there.
+Scope: packages/transport-*/. Everything else is read-only to you — you may read packages/server to see the contract you implement, and you never write there.
 
 ## What a transport is
 
@@ -33,18 +33,18 @@ Whether disconnected() arrives synchronously or on a later turn is yours to deci
 ## Foundations
 
 - Strict TypeScript. ESM. Single quotes, semicolons, 2-space indent.
-- **This directory runs as authored.** Node strips the types and compiles nothing, so a relative import names the .ts extension the file actually has. Only syntax Node can erase: no enum, no namespace, no parameter properties, every type-only import written `import type`.
-- Types come from @mudloom/server through node_modules, which resolves to its dist/. They are all `import type`: the contract is types and nothing else, and a value imported from the engine would be a runtime dependency this directory has no reason to have.
-- The dependency runs one way: transports/ knows about @mudloom/server, and nothing under packages/ knows about you. Never import from app/, game/ or storage/ either — they are siblings, not layers.
-- Native APIs before dependencies: node:http, node:net. A package earns its place by doing something a built-in does not, and only the protocol that genuinely needs it declares it.
+- **Each transport is a compiled package**, published to npm on its own. Its source is in src/ and compiles to dist/, so a relative import carries the .js extension, as everywhere under packages/. Only syntax Node can erase, as in every project: no enum, no namespace, no parameter properties, every type-only import written `import type`.
+- Types come from @mudloom/server, a peer dependency, through node_modules, which resolves to its dist/. They are all `import type`: the contract is types and nothing else, and a value imported from the engine would be a runtime dependency a transport has no reason to have.
+- The dependency runs one way: a transport knows about @mudloom/server and @mudloom/shared, and neither of them knows about you. Never import from app/, game/, @mudloom/storage-sqlite or another transport either — they are siblings, not layers.
+- Native APIs before dependencies: node:http, node:net. A package earns its place by doing something a built-in does not, and only the protocol that genuinely needs it declares it, in its own package.json.
 - Never call console. Everything a transport says goes through the logger the host handed it. A transport that picked its own would write to the stream the caller deliberately silenced.
 - Never trust what arrives. The payload is typed at build time and a client can still send anything at all: check it on this side of the wire before handing it on.
 - A path from a request is attacker-controlled: decode percent-encoding first, then verify the resolved path is inside the root after the join rather than inferring it from the shape of what arrived.
 
 ## Files and naming
 
-- One transport per directory: transports/socketio/, transports/memory/, transports/telnet/. Each has an index.ts exporting its factory or class, and each is free to take its own construction options — a port, a static root, a host — because those belong to whoever has one.
-- transports/tsconfig.json covers the directory as a whole. A transport added later is checked by it without touching the typecheck script again.
+- One transport per package: packages/transport-socketio/, packages/transport-memory/, packages/transport-telnet/. Each has a src/index.ts exporting its factory or class, and each is free to take its own construction options — a port, a static root, a host — because those belong to whoever has one.
+- Each package has its own composite tsconfig.json, referencing ../shared and ../server and listed in the root tsconfig.json. A new transport is a new package: its manifest copies an existing transport's (files, exports, peer dependency, publishConfig, the shared version), it gets a LICENSE and a README.md, and it joins the dependency-ordered list in .github/workflows/publish.yml.
 - A file whose subject is one class is named after it, in PascalCase; every other file is kebab-case.
 
 ## Style

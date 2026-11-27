@@ -12,9 +12,9 @@ import { startFight } from '../game/behaviour/combat.ts';
 import { ROUND_PULSES, TICK_PULSES } from '../game/behaviour/rhythm.ts';
 import stillPool from '../game/rooms/still-pool.ts';
 import world from '../game/world.ts';
-import { makeSqliteStores } from '../storage/src/index.ts';
-import { MemoryTransport } from '../transports/memory/index.ts';
-import type { IMemoryClient } from '../transports/memory/index.ts';
+import { makeSqliteStores } from '../packages/storage-sqlite/src/index.ts';
+import { MemoryTransport } from '../packages/transport-memory/src/index.ts';
+import type { IMemoryClient } from '../packages/transport-memory/src/index.ts';
 
 const silentLogger: ILogger = {
   debug: () => {},

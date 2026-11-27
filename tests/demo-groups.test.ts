@@ -19,9 +19,9 @@ import {
 import { INVITE_PULSES, MAX_PARTY_SIZE } from '../game/behaviour/party.ts';
 import { ROUND_PULSES } from '../game/behaviour/rhythm.ts';
 import world from '../game/world.ts';
-import { makeSqliteStores } from '../storage/src/index.ts';
-import { MemoryTransport } from '../transports/memory/index.ts';
-import type { IMemoryClient } from '../transports/memory/index.ts';
+import { makeSqliteStores } from '../packages/storage-sqlite/src/index.ts';
+import { MemoryTransport } from '../packages/transport-memory/src/index.ts';
+import type { IMemoryClient } from '../packages/transport-memory/src/index.ts';
 
 const silentLogger: ILogger = {
   debug: () => {},

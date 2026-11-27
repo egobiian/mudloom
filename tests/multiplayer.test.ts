@@ -20,12 +20,17 @@ import type { ILogger } from '../packages/server/src/logging/logger.ts';
 // nothing on disk, no shared state between test files and no cleanup step, the
 // same way port: 0 gets an isolated port. Nothing here ever reaches the
 // project's own data/.
-import { makeSqliteStores } from '../storage/src/index.ts';
+import { makeSqliteStores } from '../packages/storage-sqlite/src/index.ts';
 
 // The transport this suite actually opens sockets through. Imported by its
 // real .ts extension, the same reasoning as every relative import above: this
 // file runs as authored, and tests/tsconfig.json allows the extension.
-import { SocketIOTransport } from '../transports/socketio/index.ts';
+import { SocketIOTransport } from '../packages/transport-socketio/src/index.ts';
+// This monorepo's own client build, from the client package's Node entry, read
+// as source like the engine is. The path traversal suite below needs a real
+// static root to climb out of, since escaping towards a root that does not
+// exist would 404 whether or not the guard being tested exists at all.
+import { clientPath } from '../packages/client/node/index.ts';
 
 // Injected so the suite never prints the engine's own output — that the
 // engine can be silenced this way is itself part of the contract under test.
@@ -42,13 +47,6 @@ const silentLogger: ILogger = {
 // game/, never a fixture copy — this suite has no world of its own to
 // author, and the real one already has exactly one room marked start: true.
 const gamePath = join(import.meta.dirname, '..', 'game');
-
-// This monorepo's own client build, resolved the same way gamePath above is:
-// anchored to this file's own location rather than the working directory. The
-// path traversal suite below needs a real static root to climb out of, since
-// escaping towards a root that does not exist would 404 whether or not the
-// guard being tested exists at all.
-const clientPath = join(import.meta.dirname, '..', 'packages', 'client', 'dist');
 
 // A socket.io-client Socket typed against the same event maps the server
 // speaks, so a correctly-shaped test reads normally. Several tests below
@@ -607,11 +605,11 @@ describe('multiplayer', () => {
     // The two above would pass without a guard at all: they escape towards
     // paths that do not exist, so readFile fails and the answer is 404
     // either way. This one climbs to a file that is certainly there — the
-    // repository's own package.json, three levels above the default static
-    // root of packages/client/dist — so a 200 here is the guard being
-    // absent rather than the filesystem being lucky.
+    // repository's own package.json, four levels above the static root of
+    // packages/client/dist/web — so a 200 here is the guard being absent
+    // rather than the filesystem being lucky.
     it('answers 404 when the escaped path names a file that really exists', async () => {
-      const response = await rawGet('/../../../package.json');
+      const response = await rawGet('/../../../../package.json');
       expect(response.status).toBe(404);
     });
 

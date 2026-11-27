@@ -32,14 +32,14 @@ import type {
   ITransportHost,
   ServerMessage,
 } from '../packages/server/src/net/transport.ts';
-import { makeSqliteStores } from '../storage/src/index.ts';
+import { makeSqliteStores } from '../packages/storage-sqlite/src/index.ts';
 // The three implementations under test, each imported by its real .ts
 // extension for the same reason as every relative import above: this file
 // runs as authored, and tests/tsconfig.json allows the extension.
-import { MemoryTransport } from '../transports/memory/index.ts';
-import type { IMemoryClient } from '../transports/memory/index.ts';
-import { SocketIOTransport } from '../transports/socketio/index.ts';
-import { TelnetTransport } from '../transports/telnet/index.ts';
+import { MemoryTransport } from '../packages/transport-memory/src/index.ts';
+import type { IMemoryClient } from '../packages/transport-memory/src/index.ts';
+import { SocketIOTransport } from '../packages/transport-socketio/src/index.ts';
+import { TelnetTransport } from '../packages/transport-telnet/src/index.ts';
 
 import { runTransportContractSuite } from './transport-contract.ts';
 import type { TransportContractClient, TransportContractConfig } from './transport-contract.ts';
