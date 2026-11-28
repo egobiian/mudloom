@@ -22,9 +22,16 @@ export function useSocket(): { socket: AppSocket; connected: boolean } {
   // open and leak a second connection. The null check guards the ref
   // against the same double render without that cost, because the ref
   // object — unlike the discarded render — is shared across both calls.
+  //
+  // Created without connecting: the effect below is what connects, and it is
+  // the only place that does. With socket.io's default autoConnect the socket
+  // would start connecting here as well, and the effect's connect() — landing
+  // once the manager had already opened — sent the namespace CONNECT a second
+  // time on the same session, which dropped it as its websocket upgrade began
+  // and left the page reconnecting a second later.
   const socketRef = useRef<AppSocket | null>(null);
   if (socketRef.current === null) {
-    socketRef.current = io();
+    socketRef.current = io({ autoConnect: false });
   }
   const socket = socketRef.current;
 
