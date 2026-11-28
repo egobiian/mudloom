@@ -8,12 +8,14 @@
 # never publishes; only a tag does. GitHub offers the button once this file is
 # on the default branch.
 #
-# Authentication: npm trusted publishing (OIDC) once each package has this
-# workflow configured as its trusted publisher on npmjs.com, which needs the
-# package to exist there. Until then, the first release authenticates with an
-# NPM_TOKEN repository secret. Either way the packages are published with
-# provenance, which ties each tarball to the commit and workflow that built it
-# and requires a public repository.
+# Authentication: npm trusted publishing (OIDC) only. Each package has this
+# workflow and the `npm` environment configured as its trusted publisher on
+# npmjs.com, so no npm token is stored anywhere and none can leak. npm can only
+# trust a package that already exists, so a package's very first version is
+# published by hand with the maintainer's 2FA — a placeholder, withdrawn once
+# the real version is out — and every real version comes from here. Each one
+# is published with provenance, which ties the tarball to the commit and
+# workflow that built it and requires a public repository.
 name: Publish
 
 on:
@@ -85,9 +87,10 @@ jobs:
       # In dependency order, so that no package reaches the registry before one
       # it depends on. A version already there is skipped rather than refused,
       # so a release that failed halfway is finished by re-running this job.
+      #
+      # No NODE_AUTH_TOKEN: npm authenticates with the job's OIDC token
+      # (id-token: write above), as npm's own trusted-publishing example does.
       - name: Publish
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           for name in shared server storage-sqlite transport-memory transport-socketio transport-telnet client; do
             version=$(node -p "require('./packages/$name/package.json').version")
