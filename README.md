@@ -145,6 +145,10 @@ Run from the root.
 
 `npm install` also enables the repository's git hooks.
 
+## Contributing
+
+Mudloom is built by its author for their own games. Pull requests are not accepted, but bug reports are welcome as issues, and you are free to fork it under the license below. See [CONTRIBUTING.md](CONTRIBUTING.md), and [SECURITY.md](SECURITY.md) for reporting a vulnerability.
+
 ## License
 
 [MIT](LICENSE)
