@@ -6,8 +6,8 @@ runs them; the engine imposes no inversion of control.
 
 Requires **Node.js >= 26**. The floor is there because the design leans on two
 native features that are stable at that version: the built-in SQLite module and
-TypeScript type stripping, which is what lets the creator's side of the
-repository run as authored without a build step.
+TypeScript type stripping, which is what lets a creator's world and entry point
+run as authored without a build step.
 
 ## Shape of the repository
 
@@ -15,26 +15,37 @@ A monorepo on native npm workspaces.
 
 | Location | Holds |
 |---|---|
-| `packages/shared/` | The contract shared by both ends of the socket. |
-| `packages/server/` | The engine, as a library. It exports; it starts nothing. |
-| `packages/client/` | The React UI. |
-| `game/` | World content, authored by the creator. |
+| `packages/shared/` | `@mudloom/shared`: the contract shared by both ends of the socket. |
+| `packages/server/` | `@mudloom/server`: the engine, as a library. It exports; it starts nothing. |
+| `packages/storage-sqlite/` | `@mudloom/storage-sqlite`: the SQLite implementation of the stores the engine declares. |
+| `packages/transport-memory/` | `@mudloom/transport-memory`: the in-memory implementation of the engine's transport contract. |
+| `packages/transport-socketio/` | `@mudloom/transport-socketio`: the socket.io implementation, which also serves the client. |
+| `packages/transport-telnet/` | `@mudloom/transport-telnet`: the telnet implementation. |
+| `packages/client/` | `@mudloom/client`: the React UI, shipped prebuilt with the path of its page. |
+| `game/` | World content, authored by the creator. Here, the demo. |
 | `app/` | The runnable entry point that wires a world to the engine. |
-| `transports/` | The socket.io, in-memory and telnet implementations of the engine's transport contract. |
-| `storage/` | The SQLite implementation of the stores the engine declares. |
+| `scripts/` | Repository scripts, such as the pack check. |
 | `docs/` | Project documentation. |
 | `tests/` | The test suite, outside the tsconfig solution on purpose. |
 
-`packages/` is compiled to `dist/`. The creator's side — the world content, the
-entry point, and the transports and storage it chooses — is run as authored: Node
-strips the types, so it is never compiled.
-Those directories exist as TypeScript projects anyway, so that a malformed
-definition fails the build rather than the game.
+Everything under `packages/` is compiled to `dist/` and is what Mudloom
+publishes to npm, so a creator installs everything a game needs to run and
+writes only a world and an entry point. `game/` and `app/` are this repository's instance of that: the
+creator's side, run as authored — Node strips the types, so it is never
+compiled. They exist as TypeScript projects anyway, so that a malformed
+definition fails the build rather than the game. `scripts/` runs as authored
+too.
 
 **Every new project directory goes into `references` in the root `tsconfig.json`,
 or into the `typecheck` script when it lives outside the solution.** The solution
 build only visits what is listed there, so a missing entry means the typecheck
 exits clean without having checked anything — a green light that verified nothing.
+
+**A new package is published like the others or not at all.** It carries the
+same manifest fields (`files`, `exports`, `publishConfig`, the shared version),
+its own `LICENSE` and `README.md`, and a place in the dependency-ordered list in
+`.github/workflows/publish.yml`; `npm run test:pack` is what proves the tarball
+works. Every package moves to a new version together.
 
 ## Commands
 
@@ -48,6 +59,7 @@ Run from the root:
 | `npm start` | Runs the game server, serving the client build as static files. |
 | `npm run typecheck` | Typechecks the solution and each project outside it. |
 | `npm test` | Runs the test suite. |
+| `npm run test:pack` | Packs every package, installs the tarballs into an empty project and boots a world on them. |
 
 ## The contract rule
 
@@ -70,7 +82,7 @@ Both ends import these types. Neither redefines them.
   types on as well. No escape hatches.
 - Only syntax Node can erase: no `enum`, no `namespace`, no parameter property,
   and every type-only import written `import type`. The compiler enforces it
-  everywhere, because the creator's side runs as authored — Node strips types
+  everywhere, because a creator's world runs as authored — Node strips types
   but generates nothing, so anything needing emitted code would typecheck and
   then fail at load. A set of named values is a literal union, or a `const`
   object with `as const` when the values must exist at runtime.
@@ -119,6 +131,11 @@ Pushing a branch and opening a pull request are two separate requests, and each
 has to be asked for by name. A local commit can be amended; a push cannot be
 taken back.
 
+**A release is a `v<version>` tag on `main`**, and pushing it is what makes
+`.github/workflows/publish.yml` publish every package to npm. Creating or
+pushing a tag, running `npm publish` and changing the repository's visibility
+are the user's actions, never done from code.
+
 The full format lives in §11 of `docs/ARCHITECTURE.md`.
 
 ## Tooling
@@ -129,6 +146,8 @@ The full format lives in §11 of `docs/ARCHITECTURE.md`.
   it, read its output, and never report a gate as passing without having run it.
 - `.githooks/` rejects a commit message that breaks the convention above and
   refuses to push an unsigned commit. `npm install` is what wires them up.
+- `.github/workflows/ci.yml` runs the gate — typecheck, tests, build and the
+  pack check — on every pull request into `develop` or `main`.
 
 ## Documentation
 

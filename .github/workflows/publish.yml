@@ -1,0 +1,103 @@
+# Publishes every package to npm when a version tag is pushed, and at no other
+# time. Creating and pushing the tag is a release decision, so it is the
+# maintainer's and never a script's: nothing in this repository creates one.
+#
+# Run by hand from the Actions tab instead, it is a rehearsal: every step runs,
+# on the branch chosen there, and the last one publishes with --dry-run, so the
+# whole release is exercised and nothing reaches the registry. A manual run
+# never publishes; only a tag does. GitHub offers the button once this file is
+# on the default branch.
+#
+# Authentication: npm trusted publishing (OIDC) once each package has this
+# workflow configured as its trusted publisher on npmjs.com, which needs the
+# package to exist there. Until then, the first release authenticates with an
+# NPM_TOKEN repository secret. Either way the packages are published with
+# provenance, which ties each tarball to the commit and workflow that built it
+# and requires a public repository.
+name: Publish
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  # The OIDC token behind trusted publishing and provenance.
+  id-token: write
+
+# Never two releases at once: the second would race the first for the registry.
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # A named environment, so the maintainer can require an approval before
+    # anything reaches the registry, and scope the token to this job alone.
+    environment: npm
+    env:
+      REHEARSAL: ${{ github.event_name == 'workflow_dispatch' }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          # The whole history, so the tag can be checked against main.
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 26
+          registry-url: https://registry.npmjs.org
+
+      # A rehearsal has no tag, so it checks the one the manifests would need:
+      # every package at one version, on main.
+      - name: Check the tag names the version on main
+        run: |
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || {
+            echo "::error::$GITHUB_REF_NAME is not on main"
+            exit 1
+          }
+          node --input-type=module -e '
+            import { readdirSync, readFileSync } from "node:fs";
+            const tag = process.env.REHEARSAL === "true"
+              ? `v${JSON.parse(readFileSync("packages/shared/package.json", "utf8")).version}`
+              : process.env.GITHUB_REF_NAME;
+            const wrong = readdirSync("packages")
+              .map((dir) => JSON.parse(readFileSync(`packages/${dir}/package.json`, "utf8")))
+              .filter((manifest) => `v${manifest.version}` !== tag)
+              .map((manifest) => `${manifest.name} is at ${manifest.version}`);
+            if (wrong.length > 0) {
+              console.error(`::error::${tag} does not match: ${wrong.join(", ")}`);
+              process.exit(1);
+            }
+            console.log(`Releasing ${tag}`);
+          '
+
+      - run: npm ci
+      - run: npm audit
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+      - run: npm run test:pack
+
+      # In dependency order, so that no package reaches the registry before one
+      # it depends on. A version already there is skipped rather than refused,
+      # so a release that failed halfway is finished by re-running this job.
+      - name: Publish
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          for name in shared server storage-sqlite transport-memory transport-socketio transport-telnet client; do
+            version=$(node -p "require('./packages/$name/package.json').version")
+            if npm view "@mudloom/$name@$version" version >/dev/null 2>&1; then
+              echo "@mudloom/$name@$version is already published; skipping"
+              continue
+            fi
+            if [ "$REHEARSAL" = true ]; then
+              npm publish --workspace "@mudloom/$name" --access public --dry-run
+            else
+              npm publish --workspace "@mudloom/$name" --provenance --access public
+            fi
+          done

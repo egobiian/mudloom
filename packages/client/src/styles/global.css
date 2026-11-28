@@ -265,9 +265,15 @@ input:focus-visible {
     overflow: visible;
   }
 
+  /* A fixed height, not a minimum: the page scrolls, but the log must not
+     grow with what it holds, or the command bar below it ends up a whole log
+     away from the top of the screen. Bounded, the log scrolls inside itself
+     like it does on a wide screen, and room bar, log and command bar fit the
+     first screen of a phone together. */
   .game-layout-centre .log {
     flex: none;
-    min-height: 60vh;
+    height: 55dvh;
+    min-height: 240px;
   }
 
   .game-layout-left {

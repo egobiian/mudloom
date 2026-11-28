@@ -20,10 +20,10 @@ import type {
 // nothing on disk, no shared state between test files and no cleanup step, the
 // same way port: 0 gets an isolated port. Nothing here ever reaches the
 // project's own data/.
-import { makeSqliteStores } from '../storage/src/index.ts';
+import { makeSqliteStores } from '../packages/storage-sqlite/src/index.ts';
 
-import { MemoryTransport } from '../transports/memory/index.ts';
-import type { IMemoryClient } from '../transports/memory/index.ts';
+import { MemoryTransport } from '../packages/transport-memory/src/index.ts';
+import type { IMemoryClient } from '../packages/transport-memory/src/index.ts';
 
 // What the conformance suite beside this file does not cover: it checks each
 // transport against the contract on its own, with a recording host standing in

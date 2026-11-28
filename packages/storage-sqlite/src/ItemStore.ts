@@ -4,7 +4,7 @@ import type { SQLOutputValue } from 'node:sqlite';
 import type { IItemStore, INewItem, IStoredItem, ItemHolder } from '@mudloom/server';
 import type { JsonObject, JsonValue } from '@mudloom/shared';
 
-import type { Database } from './Database.ts';
+import type { Database } from './Database.js';
 
 // The engine's IItemStore over SQLite, on the terms PlayerStore.ts already
 // meets: six methods, each one prepared statement with every value bound. No

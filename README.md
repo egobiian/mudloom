@@ -37,17 +37,22 @@ Set `MUD_DB_PATH=:memory:` to keep nothing: no file is created and each player i
 |---|---|
 | `packages/shared/` | Types shared by the server and the client. |
 | `packages/server/` | The engine, as a library. |
-| `packages/client/` | The React client. |
+| `packages/client/` | The React client, prebuilt, and the path a transport serves it from. |
+| `packages/storage-sqlite/` | The SQLite implementation of the engine's stores. |
+| `packages/transport-socketio/` | The web transport: socket.io, and the client's static files. |
+| `packages/transport-telnet/` | The telnet transport. |
+| `packages/transport-memory/` | The in-memory transport, for tests. |
 | `game/` | The world: rooms, characters, items, commands. |
 | `app/` | The entry point that wires the world to the engine. |
-| `transports/` | Socket.IO, telnet and in-memory transports. |
-| `storage/` | The SQLite implementation of the engine's stores. |
+| `scripts/` | The repository's own scripts, such as the pack check. |
 | `tests/` | The test suite. |
 | `docs/` | Documentation. |
 
+Everything a game needs to run is a package under `packages/`, laid out to be published to npm as `@mudloom/*` at one shared version; none has been published yet. A creator writes only a world (`game/`) and an entry point (`app/main.ts`).
+
 ## Writing a world
 
-Every file in `game/` is plain TypeScript, run as authored with no build step. Relative imports there carry the `.ts` extension.
+Every file in `game/` is plain TypeScript, run as authored with no build step, as are `app/` and `scripts/`. Relative imports there carry the `.ts` extension.
 
 | Path | Holds |
 |---|---|
@@ -110,7 +115,7 @@ The world in `game/` is a small demo: seven rooms, characters, enemies, a shop a
 
 ## Transports and storage
 
-The engine is handed the transports it listens on and the stores it writes to. `app/main.ts` uses:
+The engine is handed the transports it listens on and the stores it writes to. `app/main.ts` imports `@mudloom/storage-sqlite` and `@mudloom/transport-socketio` by package name, and takes the client's location from `@mudloom/client`. It uses:
 
 ```ts
 stores: makeSqliteStores({ dbPath, logger }),
@@ -123,7 +128,7 @@ transports: [new SocketIOTransport({ port, clientPath })],
 | `TelnetTransport` | Raw TCP clients. |
 | `MemoryTransport` | Tests. |
 
-To also accept telnet, import `TelnetTransport` from `transports/telnet/index.ts` and add `new TelnetTransport({ port: 4000 })` to the `transports` list. Then connect with `nc localhost 4000`.
+To also accept telnet, `import { TelnetTransport } from '@mudloom/transport-telnet'` in `app/main.ts` and add `new TelnetTransport({ port: 4000 })` to the `transports` list. Then connect with `nc localhost 4000`.
 
 ## Scripts
 
@@ -136,8 +141,13 @@ Run from the root.
 | `npm start` | Runs the game server and serves the client build. Run `npm run build` first. |
 | `npm test` | Runs the test suite. |
 | `npm run typecheck` | Typechecks every project. |
+| `npm run test:pack` | Packs every package, installs the tarballs into an empty project and boots a world on them over the memory, socket.io and telnet transports. Needs the network once, for `socket.io`. |
 
 `npm install` also enables the repository's git hooks.
+
+## Contributing
+
+Mudloom is built by its author for their own games. Pull requests are not accepted, but bug reports are welcome as issues, and you are free to fork it under the license below. See [CONTRIBUTING.md](CONTRIBUTING.md), and [SECURITY.md](SECURITY.md) for reporting a vulnerability.
 
 ## License
 

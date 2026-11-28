@@ -20,13 +20,13 @@ import type { IPlayerStore } from '../packages/server/src/persistence/stores.ts'
 import { WorldManager } from '../packages/server/src/world/WorldManager.ts';
 // The stores every engine below is handed. Nothing here ever reaches the
 // project's own data/.
-import { makeSqliteStores } from '../storage/src/index.ts';
+import { makeSqliteStores } from '../packages/storage-sqlite/src/index.ts';
 // The transport the one describe block below that opens a socket needs.
 // Imported by its real .ts extension, the same reasoning as every relative
 // import above: this file runs as authored, and tests/tsconfig.json allows
 // the extension.
-import { MemoryTransport } from '../transports/memory/index.ts';
-import { SocketIOTransport } from '../transports/socketio/index.ts';
+import { MemoryTransport } from '../packages/transport-memory/src/index.ts';
+import { SocketIOTransport } from '../packages/transport-socketio/src/index.ts';
 
 // This file owns the engine's heartbeat: pulseMs, the loop start() runs and
 // stop() tears down, getPulseCount(), and what a room's onPulse hook is and

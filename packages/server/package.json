@@ -1,12 +1,52 @@
 {
   "name": "@mudloom/server",
-  "version": "0.0.0",
+  "version": "0.1.0",
+  "description": "The Mudloom engine: loads a world written in TypeScript and runs it for many players at once.",
+  "keywords": [
+    "mud",
+    "multiplayer",
+    "text-game",
+    "game-engine",
+    "typescript",
+    "engine",
+    "server"
+  ],
+  "homepage": "https://github.com/egobiian/mudloom/tree/main/packages/server#readme",
+  "bugs": {
+    "url": "https://github.com/egobiian/mudloom/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/egobiian/mudloom.git",
+    "directory": "packages/server"
+  },
+  "license": "MIT",
   "type": "module",
+  "engines": {
+    "node": ">=26"
+  },
+  "sideEffects": false,
   "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "src"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
-    "build": "tsc"
+    "build": "tsc --build",
+    "prepack": "tsc --build"
   },
   "dependencies": {
-    "@mudloom/shared": "*"
+    "@mudloom/shared": "^0.1.0"
   }
 }

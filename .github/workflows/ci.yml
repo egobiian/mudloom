@@ -1,0 +1,41 @@
+# The commit gate, run by the forge on every pull request into develop or main
+# and on every push to them: the same commands a contributor runs locally
+# before committing, plus the pack check, which installs what npm would publish
+# into an empty project and boots a world on it.
+name: CI
+
+on:
+  pull_request:
+    branches: [develop, main]
+  push:
+    branches: [develop, main]
+
+# Reading the repository is all the gate needs.
+permissions:
+  contents: read
+
+# A newer push to the same pull request or branch makes the older run moot.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+
+      # The floor the project requires (CLAUDE.md): Node 26, for node:sqlite
+      # and type stripping.
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 26
+          cache: npm
+
+      - run: npm ci
+      - run: npm audit
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+      - run: npm run test:pack

@@ -4,7 +4,7 @@ import type { SQLOutputValue } from 'node:sqlite';
 import type { INewPlayer, IPlayerStore, IStoredPlayer, IStoredPlayerValue } from '@mudloom/server';
 import type { JsonValue } from '@mudloom/shared';
 
-import type { Database } from './Database.ts';
+import type { Database } from './Database.js';
 
 // The engine's IPlayerStore over SQLite. Eight methods, each one or two prepared
 // statements with every value bound: a name a player typed reaches the database

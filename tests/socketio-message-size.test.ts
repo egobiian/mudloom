@@ -13,8 +13,8 @@ import type { Socket } from 'socket.io-client';
 import { GameEngine } from '../packages/server/src/engine/GameEngine.ts';
 import type { ILogger } from '../packages/server/src/logging/logger.ts';
 // In-memory stores: isolation with nothing on disk, never the project's data/.
-import { makeSqliteStores } from '../storage/src/index.ts';
-import { SocketIOTransport } from '../transports/socketio/index.ts';
+import { makeSqliteStores } from '../packages/storage-sqlite/src/index.ts';
+import { SocketIOTransport } from '../packages/transport-socketio/src/index.ts';
 
 const MAX_COMMAND_LENGTH = 2048;
 const TOO_LONG = 'That command is too long. A command is at most 2048 characters.';

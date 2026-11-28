@@ -1,0 +1,16 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    // The package's Node entry (node/index.ts), compiled beside the page the
+    // bundler writes: dist/index.js here, dist/web/ from Vite. Its own project
+    // because it is the one part of this package that runs under Node rather
+    // than in a browser, so it takes Node's ambient types and nothing of Vite's.
+    "outDir": "./dist",
+    "rootDir": "./node",
+    "types": ["node"],
+    // Outside dist/, like the app project's, and its own file: three projects
+    // share this directory and each needs a cache of its own.
+    "tsBuildInfoFile": "./tsconfig.lib.tsbuildinfo"
+  },
+  "include": ["node"]
+}

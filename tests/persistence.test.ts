@@ -15,21 +15,21 @@ import type { IItemPublic, WelcomePayload } from '@mudloom/shared';
 import { GameEngine } from '../packages/server/src/engine/GameEngine.ts';
 import type { ILogger } from '../packages/server/src/logging/logger.ts';
 import type { ServerMessage } from '../packages/server/src/net/transport.ts';
-// The factory under test, and the one piece of storage/ this file names
-// directly by its real path — everything else about a store's own behaviour
-// is store-contract.ts's job, run against this factory below.
-import { makeSqliteStores } from '../storage/src/index.ts';
+// The factory under test, and the one piece of the SQLite package this file
+// names directly by its real path — everything else about a store's own
+// behaviour is store-contract.ts's job, run against this factory below.
+import { makeSqliteStores } from '../packages/storage-sqlite/src/index.ts';
 // The schema's own length, read rather than hardcoded, so the "database from
 // the future" case below stays correct as the schema grows instead of
 // silently testing a version that is no longer ahead of anything.
-import { MIGRATIONS } from '../storage/src/migrations.ts';
+import { MIGRATIONS } from '../packages/storage-sqlite/src/migrations.ts';
 
 // The one transport this file drives: connect() is a plain function call and
 // send() is a synchronous array push, so a failure here is a bug in the
 // engine or the store, never in a wire — the same reasoning
 // tests/memory-transport-session.test.ts gives for its own import.
-import { MemoryTransport } from '../transports/memory/index.ts';
-import type { IMemoryClient } from '../transports/memory/index.ts';
+import { MemoryTransport } from '../packages/transport-memory/src/index.ts';
+import type { IMemoryClient } from '../packages/transport-memory/src/index.ts';
 
 import { runStoreContractSuite } from './store-contract.ts';
 

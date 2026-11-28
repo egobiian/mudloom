@@ -15,12 +15,12 @@ import { io as ioClient } from 'socket.io-client';
 import { GameEngine } from '../packages/server/src/engine/GameEngine.ts';
 import type { ILogger } from '../packages/server/src/logging/logger.ts';
 import type { ServerMessage } from '../packages/server/src/net/transport.ts';
-import { makeSqliteStores } from '../storage/src/index.ts';
+import { makeSqliteStores } from '../packages/storage-sqlite/src/index.ts';
 import type { ITransport } from '../packages/server/src/net/transport.ts';
-import { MemoryTransport } from '../transports/memory/index.ts';
-import type { IMemoryClient } from '../transports/memory/index.ts';
-import { SocketIOTransport } from '../transports/socketio/index.ts';
-import { TelnetTransport } from '../transports/telnet/index.ts';
+import { MemoryTransport } from '../packages/transport-memory/src/index.ts';
+import type { IMemoryClient } from '../packages/transport-memory/src/index.ts';
+import { SocketIOTransport } from '../packages/transport-socketio/src/index.ts';
+import { TelnetTransport } from '../packages/transport-telnet/src/index.ts';
 
 // This file owns movePlayerTo: reaching a room by its id instead of through an
 // exit, and what that shares with movePlayer — the hooks, the notices, the
